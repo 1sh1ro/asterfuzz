@@ -384,10 +384,64 @@ class SysReplay:
                 return ("path", v.as_str() or "")
             if v.type in (PUCHAR, PVOID):
                 return ("buf", None)
-            return ("lit", v.as_int())
+            return ("lit", self._var_int(v))
         return ("lit", 0)
 
+    def _var_bytes(self, a) -> bytes:
+        """The raw contents of the variable an argument points at.
+
+        An argument that names a variable is not a value, it is an address:
+        the guest passes a pointer into the program's variable area and the
+        kernel then reads whatever interpretation the argument's position
+        calls for -- an integer, or a C string. The declared type is only a
+        hint the generator used when it wrote the variable, and mutation
+        rewrites the bytes without updating it, so the bytes are the only
+        thing both ends can agree on.
+        """
+        vs = self.p.variables
+        i = a.index
+        return bytes(vs[i].value or b"") if 0 <= i < len(vs) else b""
+
+    @staticmethod
+    def _var_int(v) -> int:
+        """The integer a variable holds, decoded from its bytes.
+
+        `Variable.as_int` decodes only LONG variables and answers 0 for every
+        other type, which is defensible for a well-formed program and wrong
+        for a mutated one. Argument mutation rewrites a variable's *contents*
+        without touching its type tag, so an INT variable ends up holding the
+        bytes of a string. The guest does not consult the tag -- it reads the
+        register-width integer out of the buffer -- so the model has to read
+        the bytes too.
+
+        The difference is not academic. `openat` drew its flags word from such
+        a variable holding "user.z61cw3am", which as a little-endian integer is
+        0x72657375 after the syscall's int truncation. The model saw flags=0,
+        opened "f2" as a plain read and predicted success, while the guest
+        opened it as a directory request and answered ENOTDIR. Every such call
+        was reported as a filesystem divergence with the model, not the guest,
+        at fault.
+
+        Zero-extending a short buffer rather than reading past its end is
+        deliberate: the guest would in fact read the following bytes of the
+        blob, but those are program layout the model has no business
+        depending on, and a variable's declared size is the only honest
+        bound available here.
+        """
+        raw = bytes(v.value or b"")[:8]
+        if not raw:
+            return 0
+        return int.from_bytes(raw, "little", signed=True)
+
     def _int(self, a):
+        # An argument naming a variable carries its value in the bytes, not in
+        # the type tag: see `_var_bytes`. Resolving it here rather than in
+        # `_arg` keeps `_arg`'s "lit" kind meaning "a literal really was
+        # written", which is what `_str` needs in order to tell a bad pointer
+        # from a variable holding text.
+        if a.is_variable and a.index not in self.fds:
+            return self._var_int(self.p.variables[a.index]) \
+                if 0 <= a.index < len(self.p.variables) else 0
         k, v = self._arg(a)
         if k == "lit":
             return v
@@ -1114,16 +1168,35 @@ class SysReplay:
                            self._int(self._a(sc, 3)))
 
     def sc_utimensat(self, sc):
-        path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         flags = self._int(self._a(sc, 3))
         # utimensat's flags word is a from_bits over exactly two bits, and
-        # anything else is EINVAL before the path is even resolved. The
-        # generator's UTIME_FLAGS table used to contribute UTIME_NOW and
-        # UTIME_OMIT here, but those are timespec nsec values rather than
-        # flags, so every program drawing one died in flag validation and the
-        # model called it a filesystem divergence.
+        # anything else is EINVAL. The generator's UTIME_FLAGS table used to
+        # contribute UTIME_NOW and UTIME_OMIT here, but those are timespec nsec
+        # values rather than flags, so every program drawing one died in flag
+        # validation and the model called it a filesystem divergence.
+        #
+        # The mask is right, and it is worth keeping narrow: measured on Linux
+        # 5.15, 0x0000, 0x0100, 0x1000 and 0x1100 are the only accepted words
+        # over /tmp. AT_NO_AUTOMOUNT (0x800) is EINVAL here, and so are
+        # UTIME_NOW (0x1000000) and UTIME_OMIT (0x2000000) even though later
+        # kernels document them as flag bits.
         if flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH):
             return E_INVAL
+        # The flag word is checked before the pathname is read: a bad flag
+        # wins over an unreadable path, where every other path-taking call
+        # would fault. Measured:
+        #   utimensat(AT_FDCWD, (void*)4, ts, 0x8000) -> EINVAL
+        #   utimensat(AT_FDCWD, (void*)4, ts, 0)      -> EFAULT
+        # so this has to precede `_str`, not follow it.
+        #
+        # A NULL pathname is then EINVAL rather than the EFAULT the other
+        # fifteen path-taking calls answer -- utimensat rejects the empty name
+        # before copying it. That is the one exception to `_str`'s rule, and
+        # it cannot live in `_str` because `_str` cannot see which call is
+        # asking. Every legal flag word behaves the same way here.
+        if self._arg(self._a(sc, 1)) == ("lit", 0):
+            return E_INVAL
+        path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         e = self._timespec_errno(self._a(sc, 2))
         if e:
             return e
@@ -1414,11 +1487,54 @@ class SysReplay:
 
     # --- helpers -------------------------------------------------------------
     def _str(self, a) -> str:
+        """A path or name argument, as the string the kernel would read.
+
+        A literal in one of these positions is not a path -- it is an address,
+        and one nothing is mapped at, because argument mutation drops integers
+        into every slot equally. Linux copies the C string out of user space
+        before it resolves anything and faults on the copy, so the answer is
+        EFAULT. The model used to stringify the integer instead and look it
+        up, which is how `utimensat` with `path = 4` came back ENOENT for `/4`
+        and was reported as a filesystem divergence: the guest was right and
+        the model was inventing a missing file. Zero was worse still -- it
+        stringified to "", which resolved as the cwd, so the model predicted
+        *success* for every NULL-path call.
+
+        Measured on the reference host (Linux 5.15, glibc wrappers so the
+        syscall numbers cannot be wrong), for a bogus non-NULL address and for
+        NULL alike, across fifteen path-taking calls:
+
+            openat  statx  getxattr  lgetxattr  access  truncate  chdir
+            mkdirat  unlinkat  symlink  rename  link  linkat  readlinkat
+                                            -> EFAULT
+
+        Exactly one call disagrees, and only for NULL: `utimensat` rejects
+        the empty name instead of copying it, so it answers EINVAL. An
+        earlier reading that made `readlink` the second exception was wrong
+        -- `readlink(NULL, buf, 64)` is EFAULT; the EINVAL in the first probe
+        came from the NULL *buffer*, a different argument, and the guard it
+        prompted would have turned a correct prediction into a false finding.
+        That guard lives in `sc_utimensat`, since `_str` cannot see which call
+        is asking.
+
+        Raising rather than returning an errno keeps this in one place: all 22
+        path/name call sites funnel through here, and the replay driver already
+        turns `_FdFault` into a prediction.
+        """
+        # A variable here is an address, and the guest dereferences it, so the
+        # string is whatever the buffer holds -- not "". That distinction was
+        # worth a whole finding class: `openat`'s pathname came from an INT
+        # variable holding "f2", so it used to resolve as the cwd, the model
+        # predicted success on a path the guest opened as a directory request,
+        # and the mismatch was filed as a filesystem divergence.
+        if a.is_variable and a.index not in self.fds:
+            raw = self._var_bytes(a).split(b"\0", 1)[0]
+            return raw.decode("utf-8", "replace")
         k, v = self._arg(a)
         if k == "path":
             return v
         if k == "lit":
-            return "" if v == 0 else str(v)
+            raise _FdFault(E_FAULT)
         return ""
 
     def _repath_fds(self, old, new):

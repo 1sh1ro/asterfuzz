@@ -21,7 +21,10 @@ SB_MAGIC = 0x38
 SB_REV_LEVEL = 0x4C
 SB_INODE_SIZE = 0x58
 SB_FEATURE_INCOMPAT = 0x60
-SB_DESC_SIZE = 0xFC
+# s_desc_size lives at 0xF0, not 0xFC -- 0xFC is s_default_mount_opts' high
+# half. Reading the wrong word made every image report a nonsensical size.
+SB_DESC_SIZE = 0xF0
+INCOMPAT_64BIT = 0x80
 
 # inode field offsets
 I_MODE = 0x00
@@ -70,9 +73,22 @@ class Layout:
         if not 8 <= self.blocks_per_group <= 32768 \
                 or not 8 <= self.inodes_per_group <= self.bs * 8:
             raise ValueError("bad group geometry")
-        desc = u16(img, self.sb + SB_DESC_SIZE) if rev >= 1 else 32
-        if desc not in (32, 64, 128):
-            desc = 32 if self.bs == 1024 else 64
+        # The descriptor stride is 32 unless the filesystem is 64bit, and it
+        # is 32 for 64bit filesystems *too* unless s_desc_size says otherwise
+        # -- which is exactly what the kernel does: it consults s_desc_size
+        # only when INCOMPAT_64BIT is set, and uses EXT2_MIN_DESC_SIZE (32)
+        # otherwise. The old fallback guessed "64 for any block size above
+        # 1K", which is wrong for every ordinary ext2/3 image. A one-group
+        # filesystem hid it, because the stride only matters from group 1 on:
+        # every fixture that parsed was parsed by luck. A multi-group seed
+        # reads group 0 correctly at stride 64 and every later group as noise,
+        # which makes the mutator aim its pokes at the wrong bytes.
+        incompat = u32(img, self.sb + SB_FEATURE_INCOMPAT)
+        desc = 32
+        if incompat & INCOMPAT_64BIT and rev >= 1:
+            raw = u16(img, self.sb + SB_DESC_SIZE)
+            if raw >= 32:
+                desc = raw
         self.gd_block = self.first_data_block + 1
         self.gd_off = self.gd_block * self.bs
         self.desc_size = desc

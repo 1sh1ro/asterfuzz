@@ -88,9 +88,17 @@ class Ext2:
             return
 
 
-def describe(seed_path, img_path):
-    seed = bytearray(seed_path.read_bytes())
-    img = bytearray(img_path.read_bytes())
+def describe_bytes(seed, img):
+    """`seed` and `img` are bytearrays. Field-level diff, as (scope, field,
+    before, after) rows, plus whether the mutated superblock still parses.
+
+    Split out from the path-taking `describe` so the fixture builder can gate
+    on the *same* comparison this tool reports. A gate that disagreed with the
+    analysis would be worse than no gate: it would reject fixtures the report
+    calls meaningful, and accept ones it calls inert.
+    """
+    seed = bytearray(seed)
+    img = bytearray(img)
     out = []
 
     a, b = Ext2(seed), Ext2(img)
@@ -146,6 +154,10 @@ def describe(seed_path, img_path):
             out.append(("dirent:" + n.decode(errors="replace"), "inode",
                         ad.get(n, "-"), bd.get(n, "-")))
     return out, True
+
+
+def describe(seed_path, img_path):
+    return describe_bytes(seed_path.read_bytes(), img_path.read_bytes())
 
 
 def main():

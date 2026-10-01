@@ -1,7 +1,7 @@
 """Offline self-test for the asterfuzz fixes. No QEMU, no Asterinas.
 
 Run from the package parent so `from . import` resolves:
-    python3 -m asterfuzz._selftest      (or adapt the sys.path shim below)
+    python3 -m oracle._selftest      (or adapt the sys.path shim below)
 """
 import sys, types, pathlib
 
@@ -11,10 +11,10 @@ pkg = types.ModuleType("asterfuzz")
 pkg.__path__ = [str(pathlib.Path(__file__).resolve().parent)]
 sys.modules["asterfuzz"] = pkg
 
-from asterfuzz import ops as O
-from asterfuzz import model as M
-from asterfuzz import oracle as OR
-from asterfuzz import config
+from oracle import ops as O
+from oracle import model as M
+from oracle import oracle as OR
+from oracle import config
 
 fails = []
 
@@ -188,7 +188,7 @@ check("replay 长度匹配", len(rep.expects) == len(sq3.ops))
 
 # ---------------------------------------------------------------- ext2 镜像变异
 print("\n[15] ext2 布局解析与定向 poke")
-from asterfuzz.fuzzer import make_image_mutator
+from oracle.fuzzer import make_image_mutator
 
 BS = 4096
 NBLK = 2048                      # 8 MB
@@ -489,8 +489,8 @@ check("rebuild_tree 保留镜像里未被 op 触及的条目", "/z" in sq.tree,
 check("rebuild_tree 应用了 unlink", "/f" not in sq.tree)
 
 print("\n[21] 维度分工:扰动的镜像不参与 L2 判定")
-from asterfuzz.fuzzer import Corpus
-from asterfuzz import main as MAIN
+from oracle.fuzzer import Corpus
+from oracle import main as MAIN
 
 fx = MAIN.build_fixtures(SEED_IMG, mut, n=4)
 check("夹具集以纯净种子开头", fx[0] == SEED_IMG)
@@ -600,7 +600,7 @@ import random as _rnd
 
 
 def changed_count(verb, field, init, trials=300):
-    from asterfuzz.ops import ARG_MUTATORS
+    from oracle.ops import ARG_MUTATORS
     tree = {"/": {"type": "dir"}, "/a": {"type": "file"}, "/b": {"type": "file"},
             "/d": {"type": "dir"}, "/lnk": {"type": "symlink"}}
     fn = ARG_MUTATORS[verb]
@@ -730,7 +730,7 @@ for s in range(300):
 check("role=1000 的 op 变异后能回到 0", _back == {0}, f"got {sorted(_back)}")
 
 print("\n[28] hydra 遗产接入:libafl sidecar + 异常语料夹具")
-from asterfuzz.fuzzer import sidecar_havoc
+from oracle.fuzzer import sidecar_havoc
 if not config.HYDRA_MUTATOR.exists():
     print("  SKIP  hydra-mutator 二进制不存在,sidecar 分支保持沉默")
 else:
