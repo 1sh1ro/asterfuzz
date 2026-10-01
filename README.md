@@ -183,14 +183,101 @@ python tools/seedan.py seed_ext2_v2.img
 
 ## Status
 
-v5 ran to completion at 400 iterations: **398 boots, 27 corpus entries, a union
-of 3493 edges, 9 distinct findings, no hangs, 22.3 s/exec**.
+### Campaign ledger
 
-All 9 findings have been reduced. The result is **one confirmed kernel
-divergence and eight defects on our side**. The reduction method was to take
-every call the findings named, recover the arguments it actually received, and
-then run the same call on the server's own Linux against the same image and the
-same uid as a control.
+| run | seeds | outcome | corpus | edges | findings | hangs | launch failures |
+|---|---|---|---|---|---|---|---|
+| v5 | `seeds_v2` | completed, 400 iterations | 27 | 3493 | 9 | 0 | 0 |
+| v6 | `seeds_v2` | **aborted** at 25 boots | — | — | — | — | 3 |
+| v6b | `seeds_v2` | stopped at 17 | 12 | 3089 | 0 | 5 | 0 |
+| v7 | `seeds_v2` | stopped at 23 | 14 | 3091 | 3 | 2 | 0 |
+| v8 | **`seeds_v4`** | running, 400 iterations | 14 | 3087 | 1 | **0** | **0** |
+
+v5's 9 findings have all been reduced: **one confirmed kernel divergence and
+eight defects on our side**. The reduction method was to take every call the
+findings named, recover the arguments it actually received, and then run the same
+call on the server's own Linux against the same image and the same uid as a
+control.
+
+v8 reproduces the fallocate divergence from a fresh Hydra-style corpus and
+nothing else. Getting to a run that stays clean cost three harness defects,
+described next — two of which had been silently corrupting every earlier run.
+
+### Three harness defects, found while trying to get past v6
+
+v6 aborted after 25 boots. The cause was not a fuzzer bug, and it took three
+separate experiments to pin down.
+
+**1. The workload image could be one sector long.** The engine writes the
+mutated program to `ops.img`, which is a second virtio block device. Sector
+alignment is not enough: Asterinas parses a GPT header at LBA 1 *before* the
+device is handed to the rootfs, and `parse_gpt` unwraps the result of that read
+(`kernel/core/comps/block/src/partition.rs:214`). A mutator that drops ops can
+strip a program down to 512 bytes, so that read lands past the end of the device,
+returns `InvalidArgs`, and the guest panics during device init — before
+`sysexec` runs at all. Since no `[SXBOOT]` is ever printed, such a boot scored as
+a 0-edge success and quietly diluted the corpus.
+
+Varying only the workload length, on one image:
+
+| `ops.img` | exit | console | panic | `[SXBOOT]` |
+|---|---|---|---|---|
+| 4874 B (a real program) | 33 Success | 33 KB | no | yes |
+| **512 B** | **65 Failure** | 8.6 KB | **yes** | no |
+| 4096 B | 33 Success | 32 KB | no | yes |
+
+The payload is now padded to 4 KiB — the smallest size that is both a sector
+multiple and comfortably past the two-sector minimum.
+
+**2. A panic before `[SXBOOT]` was reported as a run, not a failure.** Padding
+closes the hole we hit, but the class of bug is real and could recur. Any
+`Uncaught panic` before the boot marker is now returned as a launch error rather
+than a result, so the run aborts loudly instead of scoring a boot that never
+executed a syscall.
+
+**3. Every "kernel hang" in v6b was the fuzzer blocking on a FIFO, and it was
+costing a third of the campaign.** v6b recorded 5 hangs in 17 iterations at
+63 s/exec against v5's 22 s. Every one was the same call:
+
+```
+openat(AT_FDCWD, "d2/sub/fifo2", O_RDONLY|O_LARGEFILE, 0o41750)
+```
+
+`O_RDONLY` is flags `0` and `32768 & 3 == 0`, so this is a blocking read-only
+open of the FIFO the seed image carries. POSIX says a FIFO opened `O_RDONLY`
+with no peer blocks until someone opens the other end, and nothing ever does.
+Linux blocks identically on the same image, as the same uid — so Asterinas was
+correct and the fuzzer was wrong. It was not a hang; it was a 150-second sleep
+charged to the kernel.
+
+The fix is one bit in both generators (`mutator.rs` and `generator.py`): force
+`O_NONBLOCK` onto every `open`, the same way `O_CREAT`/`O_EXCL` were already
+reconciled against the path it was handed. It costs nothing on a regular file or
+a directory, and v8 has recorded **0 hangs** since.
+
+### A kernel bug with no syscall in it
+
+The padding fix was the wrong place to stop. Chasing it produced something
+cleaner: `parse_gpt` validates nothing, and four different malformed headers each
+panic the guest. Linux attaches all four images and reports "failed to read
+partition table" for every one.
+
+| case | trigger | Asterinas | Linux |
+|---|---|---|---|
+| D (control) | valid signature, in-range fields, **zero CRC** | boots clean | fails to read partition table |
+| A | `size_of_partition_entry = 0` | **panic: divide by zero, partition.rs:223** | fails to read partition table |
+| B | `size_of_partition_entry = 1024` | **panic: divide by zero, partition.rs:224** | fails to read partition table |
+| C | `partition_entry_lba = 0x00FFFFF0` | **panic: `InvalidArgs` unwrap, partition.rs:228** | fails to read partition table |
+| E | device is 1 sector | **panic: `InvalidArgs` unwrap, partition.rs:214** | n/a |
+
+The control row is the informative one. Linux *also* rejects the well-formed
+header, because its CRC is zero — so Linux's validation is stricter than
+Asterinas's. But that is the wrong way round to be wrong. A missing CRC check
+produces a rejected disk; a missing length check produces a guest that panics
+before it runs a single syscall, on any untrusted block device.
+
+Full write-up, verbatim panics, and a three-line fix:
+`docs/github_issue_gpt_partition_parse_panics.md`.
 
 ### The confirmed divergence: `fallocate`
 
@@ -216,6 +303,50 @@ This also corrects a mid-investigation misdiagnosis. The first evidence was
 exactly like `off_t` being handled as 32 bits. A probe sweeping the offset from
 0 to 2³² showed **`offset=0` reports `EINVAL` too**, so the dividing line is the
 mode, not the offset.
+
+A **second** `fallocate` finding surfaced in v8, and that one is entirely ours:
+`fallocate:13:22` — model predicted `EACCES`, guest returned `EINVAL`. The model
+checks inode permission and answers `EACCES` for a descriptor that is not open
+for writing; Linux checks the descriptor first and answers `EBADF`. Measured on
+the same image, as the same uid:
+
+| fd | mode=0 | mode=1 | mode=5 |
+|---|---|---|---|
+| bad fd | `EBADF` | `EBADF` | `EBADF` |
+| `O_RDONLY` | **`EBADF`** | **`EBADF`** | `EOPNOTSUPP` |
+| `O_RDWR` | `EOPNOTSUPP` | `EOPNOTSUPP` | `EOPNOTSUPP` |
+
+Linux never returns `EACCES` for `fallocate` at all. Linux and the guest both
+refuse here, so there is no privilege problem — it is a minor errno mismatch in
+the guest plus a wrong model on our side. `sc_fallocate` still needs the fix; it
+was left alone deliberately, because the oracle calls `model.py` on every run
+and editing it mid-campaign would make v8's own results incomparable.
+
+### Guest errno distribution, v5 against v8
+
+Counted from the `[SX n] <name> r=<ret> e=<errno>` lines the guest prints. This
+is model-independent — it records what the kernel said, not what we predicted.
+
+| | v5 | v8 |
+|---|---|---|
+| boots with a workload | 377 | 57 |
+| calls | 10423 | 1425 |
+| success | 60.0% | 35.9% |
+| `EINVAL` | 22.6% | 17.8% |
+| `EBADF` | 5.8% | 11.2% |
+| `EACCES` | 1.7% | 10.4% |
+| `EPERM` | 3.0% | 9.1% |
+| `EISDIR` | 0.6% | 3.3% |
+| `EOPNOTSUPP` | 1.7% | 3.2% |
+| `ENOTDIR` | 0.8% | 2.9% |
+| `ENOSPC` | 1.2% | 0% |
+
+The seeds differ between the two runs — v8 uses the Hydra-style path-aware
+`seeds_v4` — so this is not a controlled comparison, and the shift should not be
+read as the generator being six times better. What it does show is breadth. v5
+spent 60% of its calls on calls that simply succeeded, which gives the oracle
+almost nothing to discriminate on; v8 pushes most of its calls down error paths
+that have to be modelled correctly or they become findings.
 
 ### Where the kernel is right
 
@@ -258,8 +389,11 @@ path. Fixed.
 
 `readv:0:22` was an engine defect: a buffer argument was re-pointed at a string
 variable, turning the call into `readv(fd, <address of "d1/a_rw">, 64)`. Buffer
-indices now filter out `T_STRING`. This one is fixed in the engine v6 is
-running.
+indices now filter out `T_STRING`. Fixed in the engine, and confirmed gone in
+v5 and every run since.
+
+`sc_fallocate` is the one known model defect still open; it is described above
+and is deferred only so that v8's results stay internally consistent.
 
 The known next bottleneck is documented rather than hidden: every execution is a
 full QEMU boot, ~22 seconds, with no snapshot restore. See the throughput ceiling
@@ -267,7 +401,10 @@ section of `engine/README.md`.
 
 `docs/DESIGN_AND_ROADMAP.md` covers the technical lineage from Hydra and LFUZZ,
 the full campaign data, and the planned diff-aware routing and snapshot work.
-`docs/` also carries the written-up xattr ordering bug and its patch.
+`docs/` also carries four written-up kernel bugs with reproducers, plus the patch
+for one of them: the GPT partition parser panics, `fallocate` returning success
+on ext2, `removexattr` mishandling POSIX ACL names, and the xattr name-before-path
+ordering bug.
 
 ## Note on configuration
 

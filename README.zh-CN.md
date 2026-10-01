@@ -110,9 +110,63 @@ python3 tools/seedan.py seed_ext2_v2.img
 
 ## 当前状态
 
-v5 跑满了 400 轮：**398 次启动、留存 27 条、并集 3493 条边、9 个不同的发现项、无挂起、22.3 秒/次**。
+### 战役台账
+
+| 轮次 | 种子 | 结果 | 留存 | 边 | 发现项 | 挂起 | 启动失败 |
+|---|---|---|---|---|---|---|---|
+| v5 | `seeds_v2` | 跑满 400 轮 | 27 | 3493 | 9 | 0 | 0 |
+| v6 | `seeds_v2` | **25 次启动后中止** | — | — | — | — | 3 |
+| v6b | `seeds_v2` | 17 轮停止 | 12 | 3089 | 0 | 5 | 0 |
+| v7 | `seeds_v2` | 23 轮停止 | 14 | 3091 | 3 | 2 | 0 |
+| v8 | **`seeds_v4`** | 进行中，400 轮 | 14 | 3087 | 1 | **0** | **0** |
 
 9 个发现项已经逐个归约过，结果是**一个确认的内核行为分歧，八个自己这边的缺陷**。归约的方法是把每一次被点名的调用拆回到它实际收到的参数，再用同一个镜像、同一个 uid 在服务器自己的 Linux 上跑一遍做对照。
+
+v8 用全新的 Hydra 式语料重现了 fallocate 那一处分歧，此外什么都没有。为了让这一轮能干净地跑下去，先排掉了三个 harness 缺陷——其中两个一直在悄悄污染前面每一轮的结果。
+
+### 为了越过 v6 而挖出的三个 harness 缺陷
+
+v6 在 25 次启动后中止。这不是 fuzzer 的 bug，前后花了三次独立实验才定位清楚。
+
+**1. 负载镜像可能只有一个扇区长。** 引擎把变异后的程序写进 `ops.img`，那是第二块 virtio 块设备。只做扇区对齐是不够的：Asterinas 在把设备交给 rootfs **之前**就会解析 LBA 1 处的 GPT 头，而 `parse_gpt` 把那次读取的结果直接 `.unwrap()`（`kernel/core/comps/block/src/partition.rs:214`）。变异体一旦删掉若干 op，程序就可能被剥到 512 字节，于是那次读取落到设备末尾之外、返回 `InvalidArgs`，guest 在设备初始化阶段就 panic——`sysexec` 根本没跑起来。而因为 `[SXBOOT]` 从未打印，这样一次启动会被记成 0 边的成功，悄悄稀释语料。
+
+只改负载长度，镜像固定不变：
+
+| `ops.img` | 退出码 | console | panic | `[SXBOOT]` |
+|---|---|---|---|---|
+| 4874 字节（一个真实程序） | 33 Success | 33 KB | 无 | 有 |
+| **512 字节** | **65 Failure** | 8.6 KB | **有** | 无 |
+| 4096 字节 | 33 Success | 32 KB | 无 | 有 |
+
+现在负载统一补齐到 4 KiB——既是扇区的整数倍，也稳稳越过两扇区的下限。
+
+**2. `[SXBOOT]` 之前的 panic 被当成了一次正常运行。** 补齐堵住了我们这次踩的洞，但这一类 bug 是真实存在的、也可能复发。现在只要 boot 标记之前出现 `Uncaught panic`，就直接作为启动错误抛出，让整轮响亮地中止，而不是给一次压根没执行过系统调用的启动记上一分。
+
+**3. v6b 里每一条"内核挂起"都是 fuzzer 自己阻塞在 FIFO 上，而且吃掉了三分之一的时间。** v6b 在 17 轮里记了 5 次挂起、63 秒/次，而 v5 是 22 秒/次。每一次都是同一个调用：
+
+```
+openat(AT_FDCWD, "d2/sub/fifo2", O_RDONLY|O_LARGEFILE, 0o41750)
+```
+
+`O_RDONLY` 就是 flags `0`，而 `32768 & 3 == 0`，所以这是一次以只读方式阻塞地打开镜像自带的那个 FIFO。POSIX 规定 FIFO 以 `O_RDONLY` 打开、且对端没人打开时会一直阻塞，而这里永远没有人来开。Linux 在同一张镜像、同一个 uid 上阻塞得一模一样——所以 Asterinas 是对的，fuzzer 是错的。这不是挂起，这是一段 150 秒的睡眠被记在了内核账上。
+
+修法是两个生成器（`mutator.rs` 和 `generator.py`）里各加一个位：对每一次 `open` 强制加上 `O_NONBLOCK`，和 `O_CREAT`/`O_EXCL` 本来就在跟路径名对账的做法一致。对普通文件和目录没有任何代价，从那以后 v8 的挂起数是 **0**。
+
+### 一个跟系统调用无关的内核 bug
+
+停在"补齐长度"这一步其实停早了。顺着查下去得到一个更干净的东西：`parse_gpt` 什么都不校验，四种不同的畸形 GPT 头各自能把 guest 打崩。Linux 能挂上这四张镜像，并且每张都只报一句 "failed to read partition table"。
+
+| 样本 | 触发条件 | Asterinas | Linux |
+|---|---|---|---|
+| D（对照） | 签名合法、字段在范围内、**CRC 为零** | 正常启动 | failed to read partition table |
+| A | `size_of_partition_entry = 0` | **panic：除零，partition.rs:223** | failed to read partition table |
+| B | `size_of_partition_entry = 1024` | **panic：除零，partition.rs:224** | failed to read partition table |
+| C | `partition_entry_lba = 0x00FFFFF0` | **panic：`InvalidArgs` unwrap，partition.rs:228** | failed to read partition table |
+| E | 设备只有一个扇区 | **panic：`InvalidArgs` unwrap，partition.rs:214** | 不适用 |
+
+对照样本那一行才是有信息量的。Linux **也**拒绝了这个格式完全正确的头，原因是它的 CRC 是零——也就是说 Linux 的校验比 Asterinas 更严。但错的偏的方向不对：少了 CRC 校验，后果是一块盘被拒绝；少了长度校验，后果是 guest 在执行第一个系统调用之前就 panic，而这在任何一块不可信的块设备上都会发生。
+
+完整报告、逐字 panic 原文和三行修复方案见 `docs/github_issue_gpt_partition_parse_panics.md`。
 
 ### 确认的分歧：`fallocate`
 
@@ -129,6 +183,36 @@ v5 跑满了 400 轮：**398 次启动、留存 27 条、并集 3493 条边、9 
 ext2 根本没有实现 `fallocate`，Linux 对每一种 mode 都答 `ENOTSUP`，文件大小始终是 100。Asterinas 对 mode 0 答 `EINVAL`，对带标志位的 mode **答成功**。返回成功而没有真正预留块，是这里最严重的一处：依赖预分配保证后续写入不会 `ENOSPC` 的程序会被静默骗过。
 
 顺带纠正一个中途的误判：这个分歧跟 32 位边界**无关**。最早看到 `offset=2147483648` 报 `EINVAL` 而 `offset=2769` 报 `ENOTSUP`，很像 `off_t` 被当成 32 位。探针把 offset 从 0 扫到 2³²，**offset=0 同样报 `EINVAL`**，所以真正的分界线是 mode 而不是 offset。
+
+v8 里又冒出来**第二条** `fallocate` 发现项，而这一条完全是我们自己的问题：`fallocate:13:22`——模型预期 `EACCES`，guest 给了 `EINVAL`。模型是去查 inode 权限，对一个没有以写方式打开的描述符回了 `EACCES`；Linux 先查描述符本身，回的是 `EBADF`。同一张镜像、同一个 uid 上实测：
+
+| fd | mode=0 | mode=1 | mode=5 |
+|---|---|---|---|
+| 无效 fd | `EBADF` | `EBADF` | `EBADF` |
+| `O_RDONLY` | **`EBADF`** | **`EBADF`** | `EOPNOTSUPP` |
+| `O_RDWR` | `EOPNOTSUPP` | `EOPNOTSUPP` | `EOPNOTSUPP` |
+
+Linux 对 `fallocate` 从来不返回 `EACCES`。这里 Linux 和 guest 都拒绝了，所以不存在权限问题——是 guest 的 errno 有一点偏差，外加我们模型判错了依据。`sc_fallocate` 仍然要修；只是特意先放着，因为 oracle 每次运行都会调用 `model.py`，战役进行中改它会让 v8 自己的结果前后不可比。
+
+### guest errno 分布：v5 对 v8
+
+从 guest 打印的 `[SX n] <name> r=<ret> e=<errno>` 行统计。这一项与模型无关——它记的是内核说了什么，不是我们预测了什么。
+
+| | v5 | v8 |
+|---|---|---|
+| 带负载的启动次数 | 377 | 57 |
+| 调用数 | 10423 | 1425 |
+| 成功 | 60.0% | 35.9% |
+| `EINVAL` | 22.6% | 17.8% |
+| `EBADF` | 5.8% | 11.2% |
+| `EACCES` | 1.7% | 10.4% |
+| `EPERM` | 3.0% | 9.1% |
+| `EISDIR` | 0.6% | 3.3% |
+| `EOPNOTSUPP` | 1.7% | 3.2% |
+| `ENOTDIR` | 0.8% | 2.9% |
+| `ENOSPC` | 1.2% | 0% |
+
+两轮的种子不同——v8 用的是照 Hydra 做法、路径感知的 `seeds_v4`——所以这不是受控对比，这个偏移不该被读成"生成器好了六倍"。它真正说明的是广度：v5 有 60% 的调用是直接成功的，这让 oracle 几乎无从判别；而 v8 把大部分调用推进了错误路径，那些路径要么被模型算对，要么就变成发现项。
 
 ### 没有分歧的地方
 
@@ -148,11 +232,13 @@ ext2 根本没有实现 `fallocate`，Linux 对每一种 mode 都答 `ENOTSUP`�
 
 `mknodat` 的 `S_IFMT` 之前不做校验，任何 mode 都建出一个节点。Linux 只接受 `S_IFREG`、`S_IFIFO`、`S_IFSOCK` 和两种设备类型，缺省类型按 `S_IFREG` 处理，`S_IFLNK` 和 `0o110000` 一律 `EINVAL`。语料里靠变异 mode 撞出 `0o110000`，于是模型建了一个内核从未创建的文件，L3 报成"路径缺失"。这一条已修。
 
-`readv:0:22` 是引擎缺陷：缓冲区参数被重新指向了字符串变量，于是变成 `readv(fd, <"d1/a_rw" 的地址>, 64)`。缓冲区下标现在会过滤掉 `T_STRING`。这个缺陷已经由 v6 的引擎带上了。
+`readv:0:22` 是引擎缺陷：缓冲区参数被重新指向了字符串变量，于是变成 `readv(fd, <"d1/a_rw" 的地址>, 64)`。缓冲区下标现在会过滤掉 `T_STRING`。这个缺陷已修，v5 以及之后的每一轮里都不再复现。
+
+`sc_fallocate` 是目前唯一还没修的已知模型缺陷，上面已经写清楚了；只是推迟到 v8 跑完再动，以免它自己那一轮的结果前后不一致。
 
 已知但尚未解决的瓶颈写在明处而不是藏起来：见 [engine/README.zh-CN.md](engine/README.zh-CN.md) 的"吞吐上限"一节——每次执行都是一次完整的 Asterinas QEMU 启动，约 22 秒，没有快照恢复。
 
-`docs/DESIGN_AND_ROADMAP.md` 覆盖了从 Hydra 和 LFUZZ 延伸出来的技术脉络、完整的 campaign 数据，以及计划中的 diff 感知路由和快照加速工作。该文档是中文的。`docs/` 里还放着 xattr 顺序那个 bug 的报告和补丁。
+`docs/DESIGN_AND_ROADMAP.md` 覆盖了从 Hydra 和 LFUZZ 延伸出来的技术脉络、完整的 campaign 数据，以及计划中的 diff 感知路由和快照加速工作。该文档是中文的。`docs/` 里还放着四个已写成报告的内核 bug（各自带复现方法，其中一个还带补丁）：GPT 分区解析 panic、ext2 上 `fallocate` 返回成功、`removexattr` 对 POSIX ACL 名字处理有误、以及 xattr 名字先于路径的顺序 bug。
 
 ## 配置说明
 
