@@ -1,0 +1,277 @@
+//! Bridge to the Python oracle.
+//!
+//! The Rust side owns exploration -- it decides what to run next, from the
+//! coverage bitmap. The Python side owns judgement: the symbolic model, the
+//! errno comparison and the finding dedup are all there, and duplicating them
+//! in Rust would mean two implementations of the same specification drifting
+//! apart. So every input that reaches new coverage is written out and handed to
+//! `_oracle_bridge.py`, which returns the findings as JSON on stdout.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::input::SysInput;
+
+#[derive(Clone, Debug, Default)]
+pub struct Finding {
+    pub kind: String,
+    pub layer: String,
+    pub dedup: String,
+    pub detail: String,
+}
+
+pub struct Oracle {
+    script: PathBuf,
+    workdir: PathBuf,
+    pub calls: u64,
+}
+
+/// Minimal JSON string-array reader. The bridge's output is a flat array of
+/// objects with four known string fields, so pulling it apart by hand avoids
+/// adding serde_json for the sake of forty lines.
+/// Parse the bridge's flat JSON array of findings.
+///
+/// Hand-rolled rather than pulled from `serde_json`: this crate deliberately
+/// carries no JSON dependency, and the shape is fixed by `_oracle_bridge.py` --
+/// an array of flat objects with string values only.
+///
+/// Two things this has to get right, both of which a first cut got wrong:
+/// the object ends at `}`, and every field must be *assigned* when its closing
+/// quote arrives. Keying object termination off "dedup was the last field"
+/// looked attractive because the field order is stable, but `dedup` is written
+/// third of four -- `detail` follows it -- so that both dropped `detail` and
+/// cut the object short. Termination is now structural.
+fn parse_findings(out: &str) -> Vec<Finding> {
+    let mut fs = Vec::new();
+    let mut cur: Option<Finding> = None;
+    let mut key: Option<String> = None;
+    let mut chars = out.chars().peekable();
+    let mut buf = String::new();
+    let mut in_str = false;
+    let mut escaped = false;
+    while let Some(c) = chars.next() {
+        if in_str {
+            if escaped {
+                // Only \" and \\ reach the output; the detail text carries no
+                // other escapes, and passing them through verbatim would put
+                // the backslash into the finding.
+                if c != '"' && c != '\\' {
+                    buf.push('\\');
+                }
+                buf.push(c);
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+                if let (Some(k), Some(f)) = (key.take(), cur.as_mut()) {
+                    match k.as_str() {
+                        "kind" => f.kind = std::mem::take(&mut buf),
+                        "layer" => f.layer = std::mem::take(&mut buf),
+                        "dedup" => f.dedup = std::mem::take(&mut buf),
+                        "detail" => f.detail = std::mem::take(&mut buf),
+                        _ => {}
+                    }
+                }
+            } else {
+                buf.push(c);
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_str = true;
+                buf.clear();
+            }
+            ':' => {
+                key = if buf.is_empty() { None } else { Some(std::mem::take(&mut buf)) };
+                buf.clear();
+            }
+            '{' => {
+                if cur.is_none() {
+                    cur = Some(Finding::default());
+                }
+                buf.clear();
+            }
+            '}' => {
+                // Structural end of the current object.
+                if let Some(f) = cur.take() {
+                    fs.push(f);
+                }
+                buf.clear();
+            }
+            ',' | '[' | ']' => {
+                buf.clear();
+            }
+            _ => buf.push(c),
+        }
+    }
+    // A trailing object with no closing brace (truncated bridge output) still
+    // carries real information; keeping it beats discarding the round.
+    if let Some(f) = cur.take() {
+        if !f.kind.is_empty() || !f.dedup.is_empty() {
+            fs.push(f);
+        }
+    }
+    fs
+}
+
+impl Oracle {
+    pub fn new(script: &str, workdir: &str) -> Self {
+        let wd = PathBuf::from(workdir);
+        let _ = std::fs::create_dir_all(&wd);
+        // The bridge is spawned with a fixed cwd (/home/ubuntu), so a relative
+        // -out would hand it paths that resolve somewhere else: the engine
+        // writes wd2out/int5.prog relative to its own cwd, and the bridge then
+        // looks for /home/ubuntu/wd2out/int5.prog, which does not exist. An
+        // absolute workdir makes the engine's own cwd irrelevant to the oracle.
+        let wd = std::fs::canonicalize(&wd).unwrap_or(wd);
+        Oracle { script: PathBuf::from(script), workdir: wd, calls: 0 }
+    }
+
+    /// Run the bridge over one program + console.
+    ///
+    /// `timed_out` and `dur` are not optional extras. A boot that had to be
+    /// killed never reached `umount`/`sync`, so its serial log stops mid-op-list
+    /// and its remount dump describes a filesystem that was never unmounted.
+    /// Handing that to the oracle without the hang flag makes every path look
+    /// missing -- a flood of phantom integrity findings for what is really one
+    /// L1 hang. The `dur`/`timeout_s` pair is the backstop for when the exit
+    /// code alone would miss it.
+    pub fn check(
+        &mut self,
+        input: &SysInput,
+        console: &str,
+        tag: &str,
+        timed_out: bool,
+        dur: f64,
+        image: Option<&std::path::Path>,
+        dirty: bool,
+    ) -> Vec<Finding> {
+        let stem = format!("{tag}");
+        let prog_path = self.workdir.join(format!("{stem}.prog"));
+        let con_path = self.workdir.join(format!("{stem}.console"));
+        if std::fs::write(&prog_path, input.prog.serialize()).is_err() {
+            return Vec::new();
+        }
+        let mut cf = match std::fs::File::create(&con_path) {
+            Ok(f) => f,
+            Err(_) => return Vec::new(),
+        };
+        let _ = cf.write_all(console.as_bytes());
+        drop(cf);
+
+        let out = Command::new("python3")
+            .arg(&self.script)
+            .arg(&prog_path)
+            .arg(&con_path)
+            .arg(if timed_out { "1" } else { "0" })
+            .arg(format!("{dur:.3}"))
+            // The image this boot actually ran against, and whether it was a
+            // dirty fixture. The bridge reads the same bytes the guest did --
+            // on a dirty image the model's parse is partial, and the oracle
+            // must then skip the errno matrix the same way the Python
+            // campaign does (strict_image = not dirty).
+            .arg(image.map(|p| p.display().to_string()).unwrap_or_default())
+            .arg(if dirty { "1" } else { "0" })
+            .current_dir("/home/ubuntu")
+            .stdin(Stdio::null())
+            .output();
+        self.calls += 1;
+        match out {
+            Ok(o) if o.status.success() => {
+                parse_findings(&String::from_utf8_lossy(&o.stdout))
+            }
+            Ok(o) => {
+                eprintln!(
+                    "[afl] oracle failed rc={}: {}",
+                    o.status,
+                    String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
+                );
+                Vec::new()
+            }
+            Err(e) => {
+                eprintln!("[afl] oracle spawn failed: {e}");
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// Deduplicates findings across the whole run by their `dedup` key, so the
+/// report counts distinct kernel behaviours rather than how many times the
+/// fuzzer rediscovered the same one.
+#[derive(Default)]
+pub struct Dedup {
+    seen: std::collections::HashMap<String, usize>,
+}
+
+impl Dedup {
+    pub fn add(&mut self, f: &Finding) -> bool {
+        let e = self.seen.entry(f.dedup.clone()).or_insert(0);
+        *e += 1;
+        *e == 1
+    }
+    pub fn distinct(&self) -> usize {
+        self.seen.len()
+    }
+    pub fn counts(&self) -> &std::collections::HashMap<String, usize> {
+        &self.seen
+    }
+}
+
+pub fn write_json(path: &Path, findings: &[Finding]) -> std::io::Result<()> {
+    let mut s = String::from("[");
+    for (i, f) in findings.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!(
+            "{{\"kind\":\"{}\",\"layer\":\"{}\",\"dedup\":\"{}\",\"detail\":\"{}\"}}",
+            f.kind.replace('"', "'"),
+            f.layer.replace('"', "'"),
+            f.dedup.replace('"', "'"),
+            f.detail.replace('"', "'")
+        ));
+    }
+    s.push(']');
+    std::fs::write(path, s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The field order the Python bridge actually emits. `dedup` is third of
+    /// four, so anything keying object termination off it loses `detail`.
+    #[test]
+    fn parses_all_four_fields() {
+        let out = r#"[{"kind": "errno", "layer": "L2", "dedup": "openat:2:21", "detail": "want 21 got 13"}]"#;
+        let fs = parse_findings(out);
+        assert_eq!(fs.len(), 1);
+        assert_eq!(fs[0].kind, "errno");
+        assert_eq!(fs[0].layer, "L2");
+        assert_eq!(fs[0].dedup, "openat:2:21");
+        assert_eq!(fs[0].detail, "want 21 got 13");
+    }
+
+    #[test]
+    fn parses_multiple_and_empty() {
+        let out = r#"[{"kind":"a","layer":"L1","dedup":"d1","detail":"x"},{"kind":"b","layer":"L2","dedup":"d2","detail":"y"}]"#;
+        let fs = parse_findings(out);
+        assert_eq!(fs.len(), 2);
+        assert_eq!(fs[1].dedup, "d2");
+        assert_eq!(fs[1].detail, "y");
+        assert!(parse_findings("[]").is_empty());
+    }
+
+    /// A detail containing an escaped quote and braces must not end the object.
+    #[test]
+    fn handles_escapes_and_braces() {
+        let out = r#"[{"kind":"integrity","layer":"L3","dedup":"integrity:x","detail":"say \"hi\" {ok}"}]"#;
+        let fs = parse_findings(out);
+        assert_eq!(fs.len(), 1);
+        assert_eq!(fs[0].detail, "say \"hi\" {ok}");
+    }
+}

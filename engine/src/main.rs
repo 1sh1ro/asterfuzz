@@ -1,0 +1,489 @@
+//! asterafl: coverage-guided syscall-sequence fuzzing for Asterinas.
+//!
+//! The test case is a syscall program, not a byte blob. The image is mounted
+//! and the program is executed against it, which is a complete seed; LibAFL's
+//! job is to decide what to run next from the coverage the guest reports, and
+//! the Python oracle's job is to say whether the kernel's answers matched the
+//! model.
+//!
+//! LibAFL owns the feedback here for real: `MaxMapFeedback` over an
+//! `StdMapObserver` holding the plugin's bitmap decides what is interesting,
+//! and `StdState` keeps the novelty history. The QEMU loop is written out
+//! rather than going through libAFL's `Executor` trait because that trait's
+//! signature wants an observer tuple, an event manager and an exit-kind
+//! plumbing that a 25-second full-system boot does not actually use -- the
+//! executor here does one thing, and does it directly.
+
+mod executor;
+mod input;
+mod mutator;
+mod oracle;
+mod prog;
+mod syscalls;
+
+use std::collections::HashSet;
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+use libafl::corpus::{Corpus, InMemoryCorpus, Testcase};
+use libafl::inputs::Input;
+use libafl::events::NopEventManager;
+use libafl::executors::ExitKind;
+use libafl::feedbacks::{Feedback, MapFeedbackMetadata, MaxMapFeedback};
+use libafl::observers::StdMapObserver;
+use libafl::state::{HasCorpus, StdState};
+use libafl_bolts::ownedref::OwnedMutSlice;
+use libafl_bolts::tuples::tuple_list;
+use libafl_bolts::rands::StdRand;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
+use executor::{QemuCfg, QemuExec};
+use input::SysInput;
+use mutator::SysMutator;
+use oracle::{Dedup, Finding, Oracle};
+use syscalls::SysTable;
+
+/// Coverage map width in bytes.
+///
+/// The plugin's bitmap is `config.MAP_SIZE * 8` bytes, and the Python campaign
+/// reads exactly that (`shm.read_bytes()[:config.MAP_SIZE * 8]`). Reading only
+/// the first 65536 bytes sees one eighth of the map -- which is why an early
+/// run reported a frozen 294 edges against the Python campaign's 2366, the
+/// ratio being almost exactly 8. The whole map has to be observed or the
+/// feedback is blind to seven eighths of what the guest executes.
+const MAP_SIZE: usize = 65536 * 8;
+
+/// Load the seed corpus: programs the Python side already found interesting,
+/// one serialized program per file.
+fn load_seeds(dir: &str) -> Vec<SysInput> {
+    let mut v = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else { return v };
+    let mut paths: Vec<_> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        if p.extension().and_then(|e| e.to_str()) != Some("prog") {
+            continue;
+        }
+        if let Ok(blob) = std::fs::read(&p) {
+            if let Ok(pr) = prog::Prog::deserialize(&blob) {
+                v.push(SysInput::new(pr));
+            }
+        }
+    }
+    v
+}
+
+fn main() {
+    // libAFL is built without `serdeany_autoreg`, so the feedback's history
+    // type has to be registered by hand or every `is_interesting` call aborts
+    // on an empty type registry. The returned token must outlive main.
+    let _registry_token = unsafe { MapFeedbackMetadata::<u8>::register() };
+
+    let a: Vec<String> = std::env::args().collect();
+    let arg = |k: &str, d: &str| -> String {
+        a.iter()
+            .position(|x| x == k)
+            .and_then(|i| a.get(i + 1))
+            .cloned()
+            .unwrap_or_else(|| d.to_string())
+    };
+    let iters: u64 = arg("-n", "60").parse().unwrap_or(60);
+    let seed: u64 = arg("-seed", "0").parse().unwrap_or(0);
+    let table_path = arg("-table", "/home/ubuntu/asterafl/syscalls.txt");
+    let seed_dir = arg("-seeds", "/home/ubuntu/asterafl/seeds");
+    let oracle_script = arg("-oracle", "/home/ubuntu/asterafl/oracle_bridge.py");
+    let out_dir = arg("-out", "/home/ubuntu/asterafl/out");
+
+    let table = match SysTable::load(&table_path) {
+        Ok(t) => {
+            eprintln!("[afl] syscall table: {} templates", t.tmpls.len());
+            t
+        }
+        Err(e) => {
+            eprintln!("[afl] FATAL {e}");
+            std::process::exit(2);
+        }
+    };
+
+    let cfg = QemuCfg::from_env();
+    let mut exec = QemuExec::new(cfg);
+    let mut oracle = Oracle::new(&oracle_script, &out_dir);
+    let mut dedup = Dedup::default();
+    let mut all_findings: Vec<Finding> = Vec::new();
+
+    // The image dimension, settled first and then frozen.
+    //
+    // A test case here is (image, syscall program), and the image comes
+    // first: a fixed set of fixtures is built once at startup -- index 0 the
+    // pristine seed, the rest perturbed by the Python campaign's ext2-aware
+    // mutator under its mountable() gate -- and after that no image is ever
+    // touched again during the run. Per iteration the engine draws which
+    // filesystem the program runs against BEFORE the program's mutation steps
+    // run, and those steps then never move the image. Building via the Python
+    // mutator keeps one source of truth for image semantics; its pokes encode
+    // months of measured corrections that a Rust port would get wrong first.
+    const P_DIRTY: f64 = 0.25;
+    const N_FIXTURES: usize = 4;
+    let fixdir = std::path::PathBuf::from("/home/ubuntu/asterfuzz/fixtures");
+    let built = Command::new("python3")
+        .args([
+            "-m", "asterfuzz.fixtures",
+            exec.cfg.seed_image.display().to_string().as_str(),
+            fixdir.display().to_string().as_str(),
+            &N_FIXTURES.to_string(),
+        ])
+        .current_dir("/home/ubuntu")
+        .stdin(Stdio::null())
+        .status();
+    let mut fixtures: Vec<std::path::PathBuf> = match std::fs::read_dir(&fixdir) {
+        Ok(rd) => rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().contains("fix"))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    fixtures.sort();
+    if built.map(|s| s.success()).unwrap_or(false) && !fixtures.is_empty() {
+        eprintln!("[afl] image fixtures: {} (fix0 pristine, frozen)", fixtures.len());
+    } else {
+        eprintln!("[afl] WARNING: fixture build failed, running pristine-only");
+        fixtures = vec![exec.cfg.seed_image.clone()];
+    }
+
+    // The coverage bitmap.
+    //
+    // Two things here are deliberate. The map is *owned* by the observer rather
+    // than borrowed from a local `Vec`, because `OwnedMutSlice: Clone` deep
+    // copies -- so any scheme that clones the observer to get a second handle
+    // silently gives the two handles different buffers and the feedback reads a
+    // map nobody ever writes. And it is *not* wrapped in `track_indices()`:
+    // that exists for `IndexesLenTimeMinimizerScheduler`, which this engine
+    // does not use, and the wrapper hides the inner observer, leaving no way to
+    // load a run's edges into it. The feedback is built from this same instance
+    // so its handle resolves against this tuple.
+    let mut obs_tuple = tuple_list!(StdMapObserver::from_ownedref(
+        "edges",
+        OwnedMutSlice::from(vec![0u8; MAP_SIZE]),
+    ));
+    let mut feedback = MaxMapFeedback::new(&obs_tuple.0);
+
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut mutator = SysMutator::new(table, 96);
+
+    let mut state: StdState<_, _, _, _> = StdState::new(
+        StdRand::with_seed(seed ^ 0x5DEECE66D),
+        InMemoryCorpus::<SysInput>::new(),
+        InMemoryCorpus::new(),
+        &mut feedback,
+        &mut (),
+    )
+    .expect("state");
+    feedback.init_state(&mut state).expect("feedback init");
+
+    let seeds = load_seeds(&seed_dir);
+    eprintln!(
+        "[afl] seeds={} iters={} boot_timeout={}s",
+        seeds.len(),
+        iters,
+        exec.cfg.boot_timeout_s
+    );
+    if seeds.is_empty() {
+        eprintln!("[afl] WARNING: no seeds in {seed_dir}; starting from one built-in");
+    }
+
+    // Union of every edge seen so far, so the progress line reports the
+    // campaign's coverage rather than whichever map happened to be loaded last.
+    // A boot that dies before the guest touches the filesystem leaves an
+    // all-zero map, and counting the observer alone makes that look like the
+    // campaign lost all its coverage.
+    let mut seen_edges: HashSet<u32> = HashSet::new();
+    let absorb = |edges: Option<&[u8]>, seen: &mut HashSet<u32>| {
+        if let Some(e) = edges {
+            for (i, v) in e.iter().enumerate().take(MAP_SIZE) {
+                if *v != 0 {
+                    seen.insert(i as u32);
+                }
+            }
+        }
+    };
+
+    // Evaluate the seeds first: they are the inputs most likely to produce
+    // coverage the fuzzer has never seen, and running them through the loop
+    // means the feedback starts with a real novelty history instead of zeros.
+    let mut pool: Vec<SysInput> = Vec::new();
+    let mut launch_failures = 0u32;
+    for (si, s) in seeds.into_iter().enumerate() {
+        if exec.reset_image().is_err() {
+            eprintln!("[afl] FATAL: cannot stage {}", exec.cfg.seed_image.display());
+            std::process::exit(2);
+        }
+        let r = match exec.run(&s) {
+            Ok(r) => r,
+            Err(e) => {
+                // Consecutive launch failures mean the environment is broken
+                // (an image still locked, say), not that the seeds are bad.
+                // Bailing beats grinding the budget through boots that never
+                // happened and reporting the result as a coverage plateau.
+                launch_failures += 1;
+                eprintln!("[afl] run failed ({launch_failures} in a row): {e}");
+                if launch_failures >= 3 {
+                    eprintln!("[afl] FATAL: {launch_failures} consecutive launch failures, aborting");
+                    std::process::exit(2);
+                }
+                continue;
+            }
+        };
+        launch_failures = 0;
+        load_edges(&mut obs_tuple.0, r.edges.as_deref());
+        let before = seen_edges.len();
+        absorb(r.edges.as_deref(), &mut seen_edges);
+        let interesting = feedback
+            .is_interesting(
+                &mut state,
+                &mut NopEventManager::new(),
+                &s,
+                &obs_tuple,
+                &ExitKind::Ok,
+            )
+            .unwrap_or(false);
+        // Per-seed tags rather than one shared "seed": a shared tag makes each
+        // seed's console overwrite the previous one's, after which no claim
+        // about an individual seed can be checked against what it printed.
+        let tag = format!("seed{si}");
+        let _ = oracle.check(&s, &r.console, &tag, r.timed_out, r.dur, None, false);
+        if let Some(e) = &r.edges {
+            let _ = std::fs::write(
+                std::path::Path::new(&out_dir).join(format!("{tag}.edges")),
+                e,
+            );
+        }
+        eprintln!(
+            "[afl] seed{si} ops={} +edges={} kept={}",
+            s.prog.syscalls.len(),
+            seen_edges.len() - before,
+            interesting
+        );
+        if interesting {
+            // append_metadata is the only place LibAFL folds the observer into
+            // the feedback's history map; the normal loop calls it inside
+            // evaluate_input, which this hand-rolled loop bypasses. Skipping it
+            // left the history all-zero forever, so every input with any
+            // coverage at all looked novel: 12/12 seeds, 8/8 demo iterations,
+            // and 358 of 400 campaign inputs joined the corpus on a broken
+            // verdict while the coverage curve barely moved.
+            let mut tc = Testcase::new(s.clone());
+            let _ = feedback.append_metadata(
+                &mut state,
+                &mut NopEventManager::new(),
+                &obs_tuple,
+                &mut tc,
+            );
+            let _ = state.corpus_mut().add(tc);
+        }
+        pool.push(s);
+    }
+    if pool.is_empty() {
+        eprintln!("[afl] FATAL: nothing to mutate");
+        std::process::exit(2);
+    }
+    eprintln!(
+        "[afl] seed pass done: corpus={} edges={}",
+        state.corpus().count(),
+        seen_edges.len()
+    );
+
+    let t0 = Instant::now();
+    let mut hangs = 0u64;
+    let mut keys: HashSet<u64> = HashSet::new();
+    keys.insert(pool[0].key());
+
+    for i in 0..iters {
+        // Image first: which filesystem this input runs against is drawn
+        // before the program is mutated, and it stays fixed while the
+        // program's mutation steps run. Zero means the pristine seed; anything
+        // else is one of the frozen fixtures.
+        let fx = if fixtures.len() > 1 && rng.random_bool(P_DIRTY) {
+            1 + rng.random_range(0..(fixtures.len() - 1) as u64) as usize
+        } else {
+            0
+        };
+        // Energy-directed selection: an input that produced a lot of new
+        // coverage gets more attempts. Uniform selection over the corpus
+        // spends most of its budget re-running whatever was added first.
+        let (parent_idx, base) = pick(&pool, &mut rng);
+        let mut inp = base.clone();
+        let nsteps = 1 + rng.random_range(0..3);
+        let mut changed = false;
+        for _ in 0..nsteps {
+            if mutator.mutate_once(&mut rng, &mut inp.prog) == libafl::mutators::MutationResult::Mutated {
+                changed = true;
+            }
+        }
+        if !changed {
+            continue;
+        }
+        // A program identical to one already in the pool costs a 25-second
+        // boot and teaches the feedback nothing.
+        if !keys.insert(inp.key()) {
+            continue;
+        }
+        if exec.stage_image(&fixtures[fx]).is_err() {
+            eprintln!("[afl] FATAL: cannot stage image");
+            break;
+        }
+        let r = match exec.run(&inp) {
+            Ok(r) => r,
+            Err(e) => {
+                launch_failures += 1;
+                eprintln!("[afl] run failed ({launch_failures} in a row): {e}");
+                if launch_failures >= 3 {
+                    eprintln!("[afl] FATAL: {launch_failures} consecutive launch failures, aborting");
+                    break;
+                }
+                continue;
+            }
+        };
+        launch_failures = 0;
+        if r.timed_out {
+            hangs += 1;
+        }
+        load_edges(&mut obs_tuple.0, r.edges.as_deref());
+        let before = seen_edges.len();
+        absorb(r.edges.as_deref(), &mut seen_edges);
+        let gained = seen_edges.len() - before;
+
+        let interesting = feedback
+            .is_interesting(
+                &mut state,
+                &mut NopEventManager::new(),
+                &inp,
+                &obs_tuple,
+                &ExitKind::Ok,
+            )
+            .unwrap_or(false);
+
+        // Forensics for every executed input, kept or not: the program and the
+        // console so a behaviour claim can be checked against what the guest
+        // actually printed, and the raw edge map for kept ones so a coverage
+        // claim can be checked against the bitmap rather than trusted.
+        let tag = format!("int{i}");
+        let _ = inp.to_file(std::path::Path::new(&out_dir).join(format!("{tag}.prog")));
+        let _ = std::fs::write(
+            std::path::Path::new(&out_dir).join(format!("{tag}.console")),
+            &r.console,
+        );
+        if interesting {
+            if let Some(e) = &r.edges {
+                let _ = std::fs::write(
+                    std::path::Path::new(&out_dir).join(format!("{tag}.edges")),
+                    e,
+                );
+            }
+        }
+        eprintln!(
+            "[afl] it{} parent=pool[{}] steps={} img={} +edges={} kept={}",
+            i, parent_idx, nsteps, fx, gained, interesting
+        );
+
+        if interesting {
+            // Same as the seed pass: without append_metadata the history map
+            // never learns what this input covered, and the next comparison is
+            // against zeros again.
+            let mut tc = Testcase::new(inp.clone());
+            let _ = feedback.append_metadata(
+                &mut state,
+                &mut NopEventManager::new(),
+                &obs_tuple,
+                &mut tc,
+            );
+            let _ = state.corpus_mut().add(tc);
+            pool.push(inp.clone());
+            let fs = oracle.check(
+                &inp,
+                &r.console,
+                &format!("int{i}"),
+                r.timed_out,
+                r.dur,
+                Some(&fixtures[fx]),
+                fx != 0,
+            );
+            for f in &fs {
+                if dedup.add(f) {
+                    eprintln!("[afl] FINDING {} :: {}", f.dedup, f.detail);
+                }
+                all_findings.push(f.clone());
+            }
+            let _ = oracle::write_json(&std::path::Path::new(&out_dir).join("findings.json"), &all_findings);
+            let _ = inp.to_file(std::path::Path::new(&out_dir).join(format!(
+                "{}_{}.prog",
+                dedup.distinct(),
+                inp.prog.syscalls.len()
+            )));
+        }
+
+        if (i + 1) % 5 == 0 || i + 1 == iters {
+            let secs = t0.elapsed().as_secs_f64();
+            eprintln!(
+                "[afl] [{:>4}/{}] corpus={} findings={} edges={} hangs={} {:.1}s/exec",
+                i + 1,
+                iters,
+                state.corpus().count(),
+                dedup.distinct(),
+                seen_edges.len(),
+                hangs,
+                secs / (i + 1) as f64
+            );
+        }
+    }
+
+    eprintln!("\n[afl] done: boots={} corpus={} distinct_findings={}",
+        exec.boots, state.corpus().count(), dedup.distinct());
+    for (k, v) in dedup.counts() {
+        eprintln!("      {k}  x{v}");
+    }
+}
+
+/// Pick a parent. Later entries are the ones that found coverage recently, so
+/// bias toward the tail -- a cheap stand-in for an energy schedule that does not
+/// need the full scheduler machinery for a corpus this size.
+fn pick(pool: &[SysInput], rng: &mut StdRng) -> (usize, SysInput) {
+    if pool.len() <= 4 {
+        let i = rng.random_range(0..pool.len());
+        return (i, pool[i].clone());
+    }
+    let tail = pool.len() - 4;
+    let i = tail + rng.random_range(0..4);
+    (i, pool[i].clone())
+}
+
+/// Copy a run's edges into the observer's map, zero-padding a short read.
+///
+/// A boot that died before the plugin wrote anything leaves the shm file
+/// absent rather than short, but a plugin that was killed mid-flush can leave
+/// it partial. Padding with zeros is the right answer in both cases: a zero slot
+/// is exactly what `MaxMapFeedback` treats as "this edge was not hit".
+fn load_edges(obs: &mut StdMapObserver<'_, u8, false>, edges: Option<&[u8]>) {
+    let mut it = obs.iter_mut();
+    match edges {
+        None => for d in it.by_ref() { *d = 0; },
+        Some(e) => {
+            let n = e.len().min(MAP_SIZE);
+            // Binarize on the way in. The plugin's counters reset every boot,
+            // so a raw count is a sample of "how many times this boot", and
+            // MaxMapFeedback then calls an input novel because a familiar edge
+            // was hit one more time than some earlier boot happened to -- the
+            // demo run kept 8 of 8 inputs on that noise, 6 of them with zero
+            // new slots, and the main campaign grew its corpus to 358 on a
+            // coverage curve that barely moved. Clamping to "hit or not" turns
+            // the feedback into AFL-stable novelty: an input is kept exactly
+            // when it reached a transition nothing had reached before. The raw
+            // counts still go to disk with the per-input .edges dump for anyone
+            // who wants the intensities back.
+            for (d, s) in it.by_ref().zip(e[..n].iter()) { *d = (*s != 0) as u8; }
+            for d in it { *d = 0; }
+        }
+    }
+}
+

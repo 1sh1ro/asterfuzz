@@ -1,0 +1,46 @@
+# Rust build artifacts
+target/
+**/target/
+Cargo.lock.orig
+
+# Vendored dependencies (re-vendor with `cargo vendor` if needed)
+vendor/
+
+# Fuzzing run outputs: images, console logs, coverage dumps, corpora.
+# These are large, regenerable, and full of guest memory contents.
+out_*/
+fixtures/
+work/
+*.img
+*.iso
+console.log
+corpus/
+crashes/
+*.cov
+*.bin
+
+# Coverage shared memory
+*.shm
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local scratch: the throwaway probe and analysis scripts this project grew by
+# (_r.py and friends hold a plaintext server password; they must never be
+# committed). Anchored to the repo root on purpose -- an unanchored `_*.py`
+# would also swallow oracle/__init__.py, which the package needs.
+# These are not in the tree at all; this rule is defence in depth for anyone
+# who drops a scratch script in later.
+/_*.py
+/_*.sh
+/_*.c

@@ -1,0 +1,339 @@
+"""Three-layer oracle: crash markers, errno matrix, integrity.
+
+L1: crash/hang detection from serial console (panic signatures, timeout).
+L2: errno matrix — the model replay (model.py) derives an expected errno for
+    every syscall in the program; a syscall the kernel answered differently is
+    a finding. This is the layer that carries the campaign: the confirmed bugs
+    are all errno divergences (a permission check answered the wrong way, a
+    flag word accepted that Linux rejects).
+L3: persistence — after remount, the `ls -laR` dump is compared with the
+    model's final tree (type/size per path).
+
+L2 is deliberately fussy about when it is allowed to speak. A syscall the
+model has no handler for, a syscall the kernel does not implement, and every
+syscall after a divergence that moved the filesystem are all cases where the
+model has nothing to say, and reporting them anyway is how an oracle that
+finds nothing gets talked into finding something.
+"""
+import re
+import hashlib
+
+from . import config
+from .model import E_NOSYS, E_PERM, STRING, canon
+
+PANIC_SIGNS = ["Uncaught panic", "Kernel panic", "not yet implemented",
+               "attempt to divide by zero", "Triple fault"]
+
+# sysexec prints one line per syscall it issued:
+#   [SX 7] openat r=3 e=0
+# `r` is the raw return value, `e` the errno (-errno) or 0 on success. Both
+# are printed because they answer different questions: `e` is what L2 compares,
+# and `r` is what L3 needs for the ops whose return value is data (open's
+# descriptor, read's byte count) rather than a status.
+SX_RE = re.compile(r"\[SX\s+(\d+)\]\s+(\w+)\s+r=(-?\d+)\s+e=(-?\d+)")
+
+
+def _digest(messages) -> str:
+    """A stable 12-hex-character identity for a set of finding messages.
+
+    This cannot be `hash()`. Python randomises string hashing per process, and
+    the engine runs this bridge as a fresh `python3` for every single exec, so
+    two runs that report byte-identical mismatches got unrelated keys and the
+    run's "distinct findings" count counted rediscoveries rather than distinct
+    kernel behaviours. One real divergence was reported as 34.
+
+    Hashing a digest of the sorted, newline-joined text makes the key a
+    function of the finding's content, which is what a dedup key is supposed
+    to be.
+    """
+    blob = "\n".join(sorted(messages)).encode("utf-8", "replace")
+    return hashlib.sha1(blob).hexdigest()[:12]
+
+# Calls whose effect is a persistent attribute of an inode rather than a
+# descriptor or a return value. A divergence in one of these desyncs the
+# model from the kernel even when the model believed it changed nothing --
+# see the note at the `moved` computation below.
+ATTRIBUTE_MUTATORS = frozenset({
+    "fchmod", "fchmodat", "fchmodat2", "chmod",
+    "fchown", "fchownat", "lchown", "chown",
+    "utimensat", "futimesat", "utimes", "utime",
+    "truncate", "ftruncate", "fallocate",
+    "setxattr", "lsetxattr", "fsetxattr", "removexattr", "lremovexattr",
+    "fremovexattr",
+})
+
+
+def parse_sx(console: str, n_ops: int) -> list[dict | None]:
+    """Per-syscall {name, ret, errno} from the executor's own trace."""
+    out: list[dict | None] = [None] * n_ops
+    for m in SX_RE.finditer(console):
+        i = int(m.group(1))
+        if 0 <= i < n_ops:
+            out[i] = {"name": m.group(2), "ret": int(m.group(3)),
+                      "errno": int(m.group(4))}
+    return out
+
+
+def executor_reached_end(console: str) -> bool:
+    """True when the executor ran to completion rather than dying partway.
+
+    Without this a crash mid-program looks like "every later syscall returned
+    nothing", and the oracle has to guess whether that is the finding or just
+    the end of the log. `[SXEND]` is printed after the last syscall and before
+    teardown, so its absence is a real signal and its presence is a promise
+    that the op list was executed in full.
+    """
+    return "[SXEND]" in console
+
+
+def parse_ls(console: str, begin: str = "[LS_START]", end: str = "[LS_END]") -> dict:
+    """Parse `ls -laR` between two markers into {path: (mode, uid, size)}."""
+    out = {}
+    if begin not in console:
+        return out
+    body = console.split(begin, 1)[1].split(end, 1)[0]
+    cwd = "/"
+    for line in body.splitlines():
+        line = line.rstrip()
+        if line.endswith(":"):
+            d = line[:-1].strip()
+            if d in ("/mnt", "/mnt/"):
+                cwd = "/"
+            elif d.startswith("/mnt/"):
+                cwd = "/" + d[len("/mnt/"):].strip("/")
+            else:
+                cwd = "/"
+            continue
+        if " -> " in line:
+            line = line.split(" -> ", 1)[0]
+        m = re.match(
+            r"([-bcdlps])[rwxstST-]{9}\s+\d+\s+\S+\s+\S+\s+(\d+)\s+.*?\s(\S+)$",
+            line)
+        if not m:
+            continue
+        typ, size, name = m.group(1), int(m.group(2)), m.group(3)
+        if name in (".", ".."):
+            continue
+        # The full set, not just the three shapes the seed image is built from:
+        # a fifo shows up as "p" and a device as "c"/"b", and a parser that
+        # does not know those letters returns the raw character as the type.
+        # L3 then compares it against a real type name and calls the node a
+        # mismatch, or fails to match it at all and reports the guest's own
+        # file as "extra".
+        tmap = {"-": "file", "d": "dir", "l": "symlink", "p": "fifo",
+                "c": "chr", "b": "blk", "s": "sock"}
+        out[(cwd.rstrip("/") + "/" + name).replace("//", "/")] = {
+            "type": tmap.get(typ, typ), "size": size}
+    return out
+
+
+L3_SIZE_TOLERANCE = 512  # one block; anything larger hides wrong-length writes
+
+
+def check(console: str, ops, model_replay, strict_image: bool,
+          dur: float | None = None, timeout_s: int | None = None,
+          timed_out: bool = False) -> dict:
+    """Returns findings + per-op verdicts.
+
+    strict_image: True when the guest mounted a filesystem the symbolic model
+    read in full. Only then is L2 (per-op errno) and the model-derived half of
+    L3 sound -- on a perturbed image the model and the guest are working from
+    the same damaged bytes, so any structure the parser declines to model
+    becomes a divergence we manufactured. A perturbed round still gets L1 and
+    the kernel-view preservation check.
+
+    timed_out: `timeout` had to kill QEMU, i.e. the guest hung. Its serial log
+    is truncated mid-op-list, so every unreached op is skipped below, and the
+    L3 dump reflects a filesystem that was never unmounted. dur/timeout_s are
+    the wall-clock backstop for when that exit code is unavailable.
+    """
+    findings = []
+    crashed = False
+    for sig in PANIC_SIGNS:
+        if sig in console:
+            crashed = True
+            findings.append({"kind": "crash", "layer": "L1",
+                             "dedup": "crash:" + sig,
+                             "detail": f"panic signature: {sig}"})
+            break
+
+    hung = bool(timed_out)
+    if hung:
+        findings.append({
+            "kind": "hang", "layer": "L1", "dedup": "hang:timeout",
+            "detail": (f"guest did not finish before the "
+                       f"{config.BOOT_TIMEOUT_S}s QEMU timeout (killed after "
+                       f"{dur:.1f}s); boot was cut mid-op-list, so the L2 tail "
+                       f"and the L3 remount dump are discarded for this round")})
+    elif dur is not None and timeout_s and dur >= timeout_s + config.BOOT_TIMEOUT_GRACE_S:
+        # Wall-clock backstop for the case where the exit code was lost (e.g.
+        # the shell wrapper was replaced). Kept as a fallback, not the primary
+        # signal, because a real timeout lands at timeout_s + teardown, well
+        # inside any margin wide enough to avoid false positives.
+        hung = True
+        findings.append({
+            "kind": "hang", "layer": "L1", "dedup": "hang:timeout",
+            "detail": (f"guest ran {dur:.1f}s, past the "
+                       f"{timeout_s + config.BOOT_TIMEOUT_GRACE_S}s ceiling; "
+                       f"L2 tail and L3 result discarded for this round")})
+
+    prog = ops
+    ops = ops.syscalls
+    trace = parse_sx(console, len(ops))
+    enabled = model_replay.enabled
+    stateful = model_replay.stateful
+    exp = model_replay.expects
+    n_matrix = 0
+    # L2 is only sound when the filesystem going in is one the symbolic model
+    # fully understands. The model builds its tree by parsing the same image
+    # the guest mounts, and a perturbed image can contain structures the parser
+    # declines to model (a directory block whose rec_len does not validate, a
+    # redirected block pointer). The model then silently drops a subtree the
+    # kernel still sees, and every op touching it is reported as a divergence
+    # we caused ourselves. Those rounds keep L1 and the preservation check
+    # below, both of which do not consult the model.
+    stop_at = -1           # first divergence that moved the filesystem
+    if strict_image:
+        for i, sc in enumerate(ops):
+            row = trace[i]
+            if row is None:
+                break       # executor died before this call; nothing to judge
+            if stop_at >= 0:
+                break       # the model is no longer describing the kernel
+            if not enabled[i]:
+                continue    # no model for this syscall, so no claim to judge
+            if row["errno"] == E_NOSYS:
+                # Asterinas does not implement this call. That is a gap, not
+                # a wrong answer, and calling it a divergence would report
+                # every unimplemented syscall in the vocabulary on every round.
+                continue
+            want = exp[i]
+            if row["errno"] == want:
+                continue
+            moved = stateful[i] if i < len(stateful) else True
+            # `stateful` says whether the MODEL mutated its own state. That is
+            # not the same question as whether the kernel did, and on a
+            # divergent call the two answers come apart: ext2's chmod applies
+            # the new mode with no ownership check, so the model records EPERM
+            # and leaves its tree alone while the kernel goes ahead and
+            # changes the inode. The fingerprint -- which only the model
+            # updates -- sees nothing, so `moved` is false and every later op
+            # is judged against a filesystem state that no longer exists.
+            #
+            # So: a call that *can* change a persistent attribute and did
+            # diverge desyncs the two worlds regardless of what the model
+            # thought it did. Reporting the first divergence and stopping is
+            # strictly more informative than reporting a cascade of our own
+            # making on top of it.
+            if sc.name in ATTRIBUTE_MUTATORS:
+                moved = True
+            kind = ("permission" if want == E_PERM or row["errno"] == E_PERM
+                    else "errno")
+            findings.append({
+                "kind": kind, "layer": "L2",
+                "dedup": f"{sc.name}:{want}:{row['errno']}",
+                "detail": (f"op{i} {sc.name} expect errno={want} "
+                           f"got errno={row['errno']} (r={row['ret']})"
+                           + ("  [model state differs from here on]"
+                              if moved else ""))})
+            n_matrix += 1
+            if moved:
+                # This call moved the tree, the descriptor table or the uid the
+                # model believes in, so the model and the kernel are now on
+                # different states. Every prediction after this point is
+                # arithmetic on a fiction; keep the first divergence and drop
+                # the rest rather than reporting a cascade of our own making.
+                stop_at = i
+
+    real = parse_ls(console)
+
+    # Kernel-view preservation, sound on any fixture: compare the guest's own
+    # pre-op listing (LS0) with its post-remount listing (LS), minus the paths
+    # the op list itself declares destructive. Neither side consults the
+    # symbolic model, so a perturbed image cannot manufacture a divergence the
+    # way the parser could: on a fixture whose /lost+found dirent was crossed,
+    # the parser swore the path existed while the kernel dropped it at mount,
+    # and that disagreement used to be reported as a finding.
+    lost = []
+    if not hung and not crashed and "[LS0_START]" in console and "[LS_START]" in console:
+        pre = parse_ls(console, "[LS0_START]", "[LS0_END]")
+        # Every path the program names at all is excluded from the check.
+        # That is a much wider exclusion than the old one -- a verb-keyed op
+        # list had a source and a target, a syscall program names a dozen
+        # strings of which most are never acted on -- and that is the right
+        # trade. The check exists to catch "the kernel dropped a directory the
+        # guest itself listed before the program ran", and a name the program
+        # never mentions cannot explain any disappearance. It also cannot
+        # manufacture a finding.
+        touched = {"/" + canon(v.as_str() or "") for v in prog.variables
+                   if v.type == STRING}
+        for p, node in pre.items():
+            if p == "/" or p in touched:
+                continue
+            if p not in real:
+                lost.append(f"vanished {p}")
+            elif real[p]["type"] != node["type"]:
+                lost.append(f"retyped {p}: {real[p]['type']} != {node['type']}")
+    if lost:
+        findings.append({
+            "kind": "integrity", "layer": "L3",
+            "dedup": "preserved:" + _digest(lost),
+            "detail": (f"{len(lost)} path(s) the kernel itself listed before "
+                       f"the program ran are gone or retyped after the remount, "
+                       f"and no string variable names them: "
+                       + "; ".join(lost[:6])
+                       + ("; ..." if len(lost) > 6 else ""))})
+
+    # L3: persistence/integrity — compare remounted tree with model final
+    # tree. The model's tree is keyed *relative* to the mount point ("" is the
+    # mount point itself, which is how the generator and the image parser both
+    # speak about paths) while parse_ls keys from the ls listing root, so both
+    # sides are lifted to absolute before they are compared. Skipping this is
+    # not cosmetic: it reports every path in the image as missing and every
+    # path the guest listed as extra.
+    want_tree = {("/" + k if k else "/"): v
+                 for k, v in model_replay.final_tree.items()}
+    mism = []
+    for p, node in want_tree.items():
+        if p == "/":
+            continue
+        if p not in real:
+            mism.append(f"missing {p}")
+            continue
+        r = real[p]
+        if r["type"] != node["type"]:
+            mism.append(f"type {p}: {r['type']} != {node['type']}")
+        elif node["type"] == "file" and abs(r["size"] - node["size"]) > L3_SIZE_TOLERANCE:
+            mism.append(f"size {p}: {r['size']} != {node['size']}")
+    for p in real:
+        if p not in want_tree and p not in ("/", "/lost+found", "/mnt", "/mnt/lost+found"):
+            mism.append(f"extra {p}")
+
+    # A hung or crashed boot never reached umount/sync, so the remounted dump
+    # describes a dirty filesystem rather than a divergent one -- and in the
+    # crash case it usually describes no dump at all, so every path in the
+    # image reads as "missing". Report the L1 hang/crash instead of letting L3
+    # misattribute the damage. A crash needs this exactly as much as a hang
+    # does: the kernel panicked partway through the op list, which is the same
+    # "the boot never finished" situation arriving by a different door.
+    l3_skipped = False
+    if hung or crashed:
+        l3_skipped = True
+    elif strict_image and mism:
+        # No size gate here: a round that diverges on 40 paths is the most
+        # interesting kind, not the kind to drop. Detail is truncated for
+        # readability; the full count is kept.
+        findings.append({"kind": "integrity", "layer": "L3",
+                         "dedup": "integrity:" + _digest(mism),
+                         "detail": (f"{len(mism)} mismatch(es): "
+                                    + "; ".join(mism[:6])
+                                    + ("; ..." if len(mism) > 6 else ""))})
+
+    return {"findings": findings, "matrix_divergences": n_matrix,
+            "integrity_mismatches": len(mism),
+            "l2_skipped": not strict_image,
+            "l2_desynced_at": stop_at if stop_at >= 0 else None,
+            "executed_all": executor_reached_end(console),
+            "ops_executed": sum(1 for r in trace if r is not None),
+            "ops_total": len(ops),
+            "hung": hung, "crashed": crashed, "l3_skipped": l3_skipped}

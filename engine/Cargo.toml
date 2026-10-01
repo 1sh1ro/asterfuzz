@@ -1,0 +1,45 @@
+[package]
+name = "asterafl"
+version = "0.1.0"
+edition = "2021"
+
+# Pinned, not "*": libAFL's API churns across minor versions and this crate
+# implements several of its traits directly (Input, Mutator), so a silent bump
+# would be a silent build break.
+#
+# default-features = false because the default set drags in a TUI (ratatui),
+# regex, gzip and z3 -- none of which this engine touches. They cost ~650 MB of
+# build artifacts on a box that also has to hold a kernel tree and a fuzzing
+# corpus.
+[dependencies]
+libafl = { version = "0.13.2", default-features = false, features = [
+    "std",
+    "derive",
+    "rand_trait",
+] }
+rand = "0.9"
+libafl_bolts = { version = "0.13.2", default-features = false, features = ["std", "rand_trait"] }
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = 1
+debug = false
+incremental = true
+
+# Vendored, patched libafl_bolts (upstream 0.13.2, unmodified except one
+# function).
+#
+# Upstream `tuples::type_eq` decides whether two types are the same by leaning
+# on `[T; 1]::clone()` being specialized away for types implementing `Copy`.
+# Current rustc performs that specialization on the unstable `TrivialClone`
+# marker, which only `#[derive(Clone, Copy)]` auto-implements; libafl's `Copy`
+# impl here is hand-written. So the specialization never fires, `clone()` always
+# runs, and `type_eq` returns `false` for *every* pair, including `T == U`.
+# `MatchName::match_name` then returns `None` for every observer tuple and
+# `MaxMapFeedback::is_interesting` panics on `observers.get(..).unwrap()`.
+#
+# vendor/libafl_bolts replaces that one function with a `type_name` comparison,
+# which needs no specialization, elides lifetimes as documented, and was verified
+# against identical/distinct, sized/unsized, and lifetime-only-differing pairs.
+[patch.crates-io]
+libafl_bolts = { path = "vendor/libafl_bolts" }

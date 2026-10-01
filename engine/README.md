@@ -1,0 +1,201 @@
+# asterafl — coverage-guided syscall-sequence fuzzing for Asterinas
+
+Phase 2 of the fuzzer. The Python campaign (`/home/ubuntu/asterfuzz`) does the
+grounding work — it owns the symbolic model, the oracle and the finding dedup.
+This crate is the engine: it owns *exploration*, deciding what to execute next
+from the coverage the guest reports.
+
+## The test case is a syscall, not a byte blob
+
+A test case here is literally a list of syscalls with parenthesised arguments,
+which serialize to the guest's `AFS1` wire format (`src/prog.rs`). A complete
+seed is an image, mounted, plus that program executed against it.
+
+This is why LibAFL's input is a `Prog` (`src/input.rs`) rather than
+`BytesInput`. The mutator can add, delete, **split** and retarget individual
+syscalls; a byte-level mutator over the wire format could only do that by
+accident, and it would have no idea which four bytes are the `mode` argument.
+
+## What LibAFL is doing
+
+`MaxMapFeedback` over a `StdMapObserver` holding the coverage bitmap the QEMU
+TCG plugin writes to `/dev/shm`, with `StdState` keeping the novelty history.
+That is the "map coverage back into a LibAFL bitmap and let it decide the next
+step" loop, and it is a real LibAFL feedback, not a reimplementation of one.
+
+The QEMU loop itself is written out rather than going through LibAFL's
+`Executor` trait. That trait wants an observer tuple, an event manager and an
+exit-kind plumbed through a target that here does exactly one thing — write a
+blob to a disk, boot, read a bitmap. Calling `feedback.is_interesting` directly
+is the same decision LibAFL's own fuzzer makes, minus the generics.
+
+### The coverage map is 512 KiB, not 64 KiB
+
+`config.MAP_SIZE` in the Python campaign is 65536, and the plugin's shared
+memory is `MAP_SIZE * 8` *bytes*. The campaign reads all 524288 of them. An
+early version of this engine read 65536 and reported coverage frozen at 294
+edges while the campaign sat at 2366 — a ratio of almost exactly 8, which is
+the whole story. The observer is now sized to the real bitmap width, and the
+progress line reports the union of every edge seen so far rather than whichever
+map happened to be loaded last, so a boot that dies early no longer looks like
+the campaign lost all its coverage.
+
+## Two toolchain problems worth writing down
+
+**LibAFL 0.13.2's observer lookup is broken on current rustc.** `MatchName` is
+implemented for `ObserversTuple` by comparing type names, and the comparison
+(`libafl_bolts::tuples::type_eq`) is written as a trick: it relies on
+`[T; 1]::clone()` being *specialized away* for `Copy` types, so that cloning
+only type-checks when `T == U`. Current rustc specializes that on the unstable
+`TrivialClone` marker, which is only auto-implemented by `#[derive(Clone, Copy)]`
+— and LibAFL's `Copy` impl for observers is hand-written. The specialization
+never fires, `type_eq` returns `false` for every pair including `T == U`,
+`match_name` returns `None` for every tuple, and the first `is_interesting` call
+panics on `observers.get(..).unwrap()`.
+
+The fix is a vendored `libafl_bolts` 0.13.2 with exactly one function changed —
+`type_eq` now compares `type_name::<T>() == type_name::<U>()`, which needs no
+specialization and no `'static` bound, and elides lifetimes exactly as the
+documented contract requires. It is wired in through `[patch.crates-io]`. The
+patched function carries its own comment; nothing else in the crate is
+touched. Upgrading LibAFL instead was not an option: only 0.16.1 is vendored
+offline, and in that version `tuples` has moved to a crate whose source is not
+present.
+
+**QEMU's image lock is silent.** When another QEMU holds a write lock on
+`disk.img`, the new one exits in 33ms with a message on stderr — which the
+engine sends to `/dev/null` — and every "execution" looks like a clean run with
+zero coverage. That is not a harmless race: an unattended campaign will grind
+its entire iteration budget through boots that never happened and report the
+result as a coverage plateau. `executor::run` now treats an empty serial log
+from a non-killed boot as a launch failure, and the loop aborts after three
+consecutive ones.
+
+## Layout
+
+| file | what it holds |
+|---|---|
+| `src/prog.rs` | `Prog`/`Sc`/`Arg`/`Var` and the `AFS1` serializer |
+| `src/input.rs` | `SysInput` — the LibAFL `Input` impl |
+| `src/syscalls.rs` | the syscall template table, loaded from `syscalls.txt` |
+| `src/mutator.rs` | `SysMutator` — the two mutation classes |
+| `src/executor.rs` | QEMU boot, workload staging, bitmap readback |
+| `src/oracle.rs` | bridge to the Python oracle, plus finding dedup |
+| `src/main.rs` | the loop |
+
+## Mutation
+
+Two classes, separately weighted, chosen at random per step:
+
+**Structural** — add a syscall, delete one, split one, duplicate one, move one.
+Splitting is a distinct operator rather than two inserts because the interesting
+filesystem states are *between* calls: an `openat` followed by an `fchmodat` on
+the descriptor it returned reaches code neither call reaches alone. A mutator
+that can only add or delete whole syscalls has to guess the whole pair, and the
+odds of guessing both the pair and its arguments are vanishing. When the call
+being split returns a descriptor, the second half is biased toward consuming
+it.
+
+**Argument** — change a literal, point an argument at a different variable, or
+move where a return value lands.
+
+Inserted calls come from the template table rather than being random, because a
+call with random integers dies in argument validation and never reaches a
+filesystem. `Const` positions keep their pinned value (`AT_FDCWD` is not a free
+choice) and `Flags` positions draw a random subset of the table's legal bits —
+including the empty set, which is the most common correct answer.
+
+The table is generated from `syscalls.py` by `../_dumpsys.py`, not retyped in
+Rust, so the generator and the mutator cannot disagree about which argument
+positions are pinned.
+
+## Running it
+
+```sh
+python3 /home/ubuntu/_dumpsys.py table > asterafl/syscalls.txt
+python3 /home/ubuntu/_dumpsys.py seeds asterafl/seeds
+cargo build --offline
+./target/debug/asterafl -n 60 -seed 0
+```
+
+## The throughput ceiling, stated plainly
+
+Each execution is a full QEMU boot of Asterinas with no snapshot restore:
+**~25 seconds**. That is the same cost the Python campaign pays per round, so
+this engine finds at the campaign's rate, not at LibAFL's usual thousands of
+execs per second. The architecture is right — coverage-driven selection,
+structured mutation, novelty-gated corpus — but throughput is bounded by the
+target, not by the framework.
+
+Closing that gap needs the target to be resumable: either a QEMU fork-server
+(`libafl_qemu`'s snapshot support over QMP `snapshot-save`/`snapshot-load`), or
+an Asterinas build whose filesystem state can be snapshotted and restored. Both
+are real projects and neither is started here.
+
+## Judgement stays in Python
+
+Every input that reaches new coverage is written out and handed to
+`oracle_bridge.py`, which runs the same model and oracle the campaign uses and
+returns findings as JSON. Two implementations of the same specification would
+drift, and the drift would show up as findings that are neither real bugs nor
+real false positives — the hardest kind of noise to tell apart from signal.
+
+The engine has to tell the bridge which boots did not finish. A hung guest
+never reaches `umount`/`sync`, so its serial log stops mid-op-list and its
+remount dump describes a filesystem that was never unmounted; feeding that to
+the integrity layer makes every path in the image look missing, and one hang
+turns into a flood of phantom `integrity` findings. `Oracle::check` therefore
+takes the hang flag and the boot's wall-clock duration.
+
+A *panicked* guest needs the same treatment and gets it in the oracle rather
+than the engine: it never reached `umount` either, and the remount dump is
+usually absent entirely, so every path reads as missing. Gating L3 on the hang
+flag alone left that door open — a crashed round produced a real L1 crash
+finding *and* eleven phantom integrity findings. `oracle.py` now treats a
+crash and a hang alike for L3 and for the kernel-view preservation check.
+
+## Findings so far
+
+The seed pass reaches ~1983 edges, and a 25-iteration run produces 36 corpus
+entries and 9 distinct findings. Triaged against real Linux on the server's own
+kernel, they come out as:
+
+**One confirmed kernel bug, already known:** `openat:21:13` — a directory opened
+for writing where Linux returns `EISDIR` and Asterinas returns `EACCES` — the
+check-ordering bug in `inode_handle.rs:52` vs `:73`, with `truncate:21:13` as
+its cascade through the descriptor it returned.
+
+**One new confirmed kernel bug:** `lgetxattr:2:95`. Reduced to four syscalls
+from the corpus entry that produced it. The `*xattr` syscalls parse and
+namespace-check the attribute name *before* resolving the path, so a missing
+path combined with a name in no namespace reports `EOPNOTSUPP` where Linux
+reports `ENOENT` — the path is never reached. Same class as the `openat` one.
+Report and patch: `../github_issue_xattr_name_before_path.md` and
+`../asterafl_xattr_order.patch` (verified to apply with `git apply --check`).
+Not applied here: rebuilding the kernel is out of scope for the fuzzer.
+
+**Seven findings that are the oracle's fault, not the kernel's.** The campaign's
+loudest signal is a model defect. The model does not know that
+
+- an argument the mutator has put a *literal* in a pointer position is an
+  invalid address, so it expects a path-based errno where Linux returns
+  `EFAULT` — `utimensat` with `path = 4` and `setxattr` with `dirfd = -8` are
+  both this;
+- `statx` with a bad `dirfd` is `EBADF`, which the model gets right, so
+  `statx:9:22` is the *guest* being right and the model wrong;
+- and the `*xattr` name check, which the model does implement
+  (`xattr_name_errno`) but applies after the path lookup, where Linux applies
+  it after too — so that one is the kernel's fault, as above.
+
+Until the model learns the first rule, the campaign's most frequent finding is
+noise, and the finding count overstates the bug count by roughly 4:1.
+
+### A note on reproducing
+
+Hand-assembling an `AFS1` program produces a blob the guest cannot boot, so the
+repros here are made by *truncating* a corpus entry the fuzzer already ran
+(`_trunc2.py`). That matters for more than convenience: truncating the wrong
+entry produced a program whose op 7 was `getxattr` on a directory, and the
+EFAULT vanished — the same call in the same program gives `ENODATA`. The
+divergence depended on the state the other 42 ops left behind, and a synthetically
+built program would have "confirmed" a bug that was not there.

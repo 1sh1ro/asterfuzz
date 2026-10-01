@@ -1,0 +1,403 @@
+"""Syscall table: numbers, per-argument value models, and the active op set.
+
+This is the port of Hydra's `src/combined/SyscallMutator.{hpp,cpp}` +
+`Constants.cpp`. Hydra's central idea, kept verbatim here: *an argument is
+never a raw int chosen by chance*. Each argument carries a small model of
+what values are meaningful for it, and both the generator (`gen_args`) and
+the mutator (`havoc_arg`) draw from that model. That is why Hydra's syscalls
+look plausible enough to reach deep kernel paths instead of bouncing off
+EBADF at instruction one.
+
+Argument kinds, and what each one means:
+
+    FD_FILE   index into the program's live *file* descriptors
+    FD_DIR    index into the program's live *directory* descriptors
+    FD_ANY    any live descriptor, file or directory
+    DIRFD     AT_FDCWD, or occasionally a live directory descriptor: the
+              base of an `*at` path, which is not interchangeable with a
+              data descriptor (see Generator._operand)
+    PATH      a path bound to a file object known to the symbolic state
+    PATH_EXIST mostly an existing name, sometimes a fresh one (openat only)
+    PATH_NEW  a path the symbolic state believes does not exist yet
+    LEN       a byte count in [0, 2*PAGE]
+    OFF       a byte offset in [0, 2*PAGE]
+    MODE      a POSIX mode, drawn as a 12-bit selector over the twelve
+              permission bits (Hydra's `get_mode(selector)` trick)
+    FLAGS     a bitmask over a named flag list
+    TABLE     one of a fixed list of constants
+    UID       one of the campaign's two roles
+    TIMES     a (sec, nsec) pair from a small interesting-value table
+    BUF       a pointer to the executor's scratch buffer
+    CONST     a fixed value, not mutated
+
+The numbers below are NOT x86-64's. They are read out of
+`kernel/core/src/syscall/arch/x86.rs`, which is the table this Asterinas
+build actually dispatches from, and it is the i386 table:
+
+    write = 1     (x86-64 says 64)      openat   = 257  (x86-64 says 56)
+    close = 3     (x86-64 says 57)      mkdirat  = 258  (x86-64 says 34)
+    lseek = 8     (x86-64 says 62)      unlinkat = 263  (x86-64 says 35)
+    getdents64 = 217 (x86-64 says 61)   setuid   = 105  (x86-64 says 146)
+
+That is not a guess. The whole userspace on this machine is built to match:
+`/usr/include/x86_64-linux-gnu/asm/unistd_64.h` here defines `__NR_write 1`
+and `__NR_openat 257`, so a static glibc's `__write_nocancel` is literally
+`mov $0x1,%eax; syscall`. Issuing the x86-64 number 64 to this kernel returns
+-2, and 56 returns -22, which is how a test-case reader that "opens the
+workload disk with openat(56)" dies silently before printing anything.
+
+`generic.rs` is a third table again (a canonical, architecture-independent
+layout: umount=39, mount=40, truncate=45) and is what arm/riscv/loongarch
+dispatch from. Reading numbers from it produces a table that is wrong on this
+target in a way that costs a full debugging session to notice, because
+`getpid`, `mmap`, `read` and `write` happen to agree between it and x86.rs
+while every filesystem call does not.
+
+Only syscalls this table dispatches appear here. Note what is missing: there
+is no `fstat` (i386 folded it into `fstatat`=262) and no plain `access`
+(`faccessat`=269 / `faccessat2`=439 are what exist). `chmod`, `chown`,
+`lchown`, `mkdir`, `unlink`, `rename`, `link`, `symlink`, `utimes` and `creat`
+*are* all present at their i386 numbers (90, 92, 94, 83, 87, 82, 86, 88, 235,
+85) and the `*at` variants duplicate them; the `*at` forms are kept because
+`dirfd` is a second, independently mutable argument and `AT_REMOVEDIR` /
+`AT_SYMLINK_NOFOLLOW` are flags worth flipping.
+"""
+
+PAGE = 4096
+MAX_LEN = 2 * PAGE
+
+# AT_FDCWD. A property of the call convention rather than of any one syscall,
+# but every `*at` op needs it, so it lives here next to the tables it is drawn
+# from. sysexec.c carries its own copy for the same reason.
+AT_FDCWD = -100
+
+# --- syscall numbers, as dispatched by this Asterinas build -------------------
+# From `kernel/core/src/syscall/arch/x86.rs`. NOT x86-64's numbering; see the
+# module docstring for the evidence and for what it costs to get this wrong.
+NR = {
+    # data
+    "read": 0, "write": 1, "pread64": 17, "pwrite64": 18,
+    "readv": 19, "writev": 20, "preadv": 295, "pwritev": 296,
+    "lseek": 8, "sendfile": 40, "ftruncate": 77, "truncate": 76,
+    "fallocate": 285, "fsync": 74, "fdatasync": 75,
+    "getdents64": 217, "getdents": 78, "preadv2": 327, "pwritev2": 328,
+    # names
+    "openat": 257, "close": 3, "open": 2, "creat": 85,
+    "mkdirat": 258, "mknodat": 259, "unlinkat": 263, "renameat": 264,
+    "linkat": 265, "symlinkat": 266, "readlinkat": 267, "readlink": 89,
+    "mkdir": 83, "unlink": 87, "rmdir": 84, "rename": 82, "link": 86,
+    "symlink": 88, "mknod": 133,
+    # metadata
+    "fchmod": 91, "fchmodat": 268, "fchmodat2": 452, "chmod": 90,
+    "fchown": 93, "fchownat": 260, "chown": 92, "lchown": 94,
+    "utimensat": 280, "futimesat": 261, "utimes": 235, "utime": 132,
+    "statx": 332, "fstatat": 262, "faccessat": 269, "faccessat2": 439,
+    "flock": 73, "fcntl": 72, "ioctl": 16, "dup": 32, "dup3": 292,
+    "chdir": 80, "fchdir": 81, "getcwd": 79,
+    # xattr
+    "setxattr": 188, "lsetxattr": 189, "fsetxattr": 190,
+    "getxattr": 191, "lgetxattr": 192, "fgetxattr": 193,
+    "listxattr": 194, "llistxattr": 195, "flistxattr": 196,
+    "removexattr": 197, "lremovexattr": 198, "fremovexattr": 199,
+    # role switching
+    "setuid": 105, "setgid": 106, "setreuid": 113, "setregid": 114,
+    "setresuid": 117, "setresgid": 119,
+    "getuid": 102, "geteuid": 107, "getgid": 104, "getegid": 108,
+    "getresuid": 118, "getresgid": 120,
+    # whole-filesystem
+    "sync": 162, "syncfs": 306, "renameat2": 316,
+}
+
+# --- flag vocabularies -------------------------------------------------------
+O_FLAGS = [
+    ("O_WRONLY", 0o1), ("O_RDWR", 0o2), ("O_CREAT", 0o100), ("O_EXCL", 0o200),
+    ("O_TRUNC", 0o1000), ("O_APPEND", 0o2000), ("O_NONBLOCK", 0o4000),
+    ("O_DSYNC", 0o10000), ("O_DIRECT", 0o40000), ("O_LARGEFILE", 0o100000),
+    ("O_DIRECTORY", 0o200000), ("O_NOFOLLOW", 0o400000),
+    ("O_NOATIME", 0o1000000), ("O_CLOEXEC", 0o2000000), ("O_SYNC", 0o4010000),
+]
+AT_FLAGS = [
+    ("AT_SYMLINK_NOFOLLOW", 0x100), ("AT_REMOVEDIR", 0x200),
+    ("AT_SYMLINK_FOLLOW", 0x400), ("AT_EMPTY_PATH", 0x1000),
+    ("AT_NO_AUTOMOUNT", 0x800),
+]
+# renameat2's flags argument has its own tiny namespace, and it is NOT the AT_*
+# namespace. The kernel accepts only these bits, and every other value is
+# EINVAL. Drawing from AT_FLAGS here hands the generator values like
+# AT_REMOVEDIR (0x200), which the kernel rejects outright -- so the program
+# tests the flag check instead of the rename.
+#
+# RENAME_EXCHANGE is deliberately absent. Asterinas answers EINVAL for it on
+# ext2 (the filesystem this campaign mounts), so every program carrying it
+# would do nothing but re-test a known error. The flags a mutation can still
+# reach are checked by the model, which knows the ext2 answer.
+RENAME_FLAGS = [
+    ("RENAME_NOREPLACE", 1), ("RENAME_WHITEOUT", 4),
+    ("RENAME_WHITEOUT|RENAME_EXCHANGE", 6),
+]
+MKNOD_MODE = [("S_IFREG", 0o100000), ("S_IFIFO", 0o010000), ("S_IFCHR", 0o020000)]
+WHENCE = [("SEEK_SET", 0), ("SEEK_CUR", 1), ("SEEK_END", 2),
+          ("SEEK_DATA", 3), ("SEEK_HOLE", 4)]
+ACCESS_MODE = [("F_OK", 0), ("X_OK", 1), ("W_OK", 2), ("R_OK", 4)]
+FALLOC_MODE = [("KEEP_SIZE", 1), ("PUNCH_HOLE", 2), ("NO_HIDE_STALE", 4),
+               ("COLLAPSE_RANGE", 8), ("ZERO_RANGE", 0x10),
+               ("INSERT_RANGE", 0x40)]
+# utimensat's flags word is a bitflags over exactly two bits, and every other
+# value is EINVAL before the path is touched. UTIME_NOW and UTIME_OMIT look
+# like flags and are not: they are timespec nsec values, reached through the
+# TIMES operand rather than this one. Drawing them here made the call fail in
+# argument validation every single time, which reaches no filesystem code.
+UTIME_FLAGS = [("AT_SYMLINK_NOFOLLOW", 0x100), ("AT_EMPTY_PATH", 0x1000)]
+# faccessat2 has its own flag namespace too: AT_EACCESS (0x200) and
+# AT_EMPTY_PATH (0x1000) alongside AT_SYMLINK_NOFOLLOW. Drawing from the
+# general AT_FLAGS table hands it AT_REMOVEDIR, whose value is numerically
+# 0x200 -- an alias for AT_EACCESS, so it happens to be accepted -- but also
+# AT_SYMLINK_FOLLOW and AT_NO_AUTOMOUNT, which are EINVAL.
+FACCESSAT2_FLAGS = [("AT_EACCESS", 0x200), ("AT_SYMLINK_NOFOLLOW", 0x100),
+                    ("AT_EMPTY_PATH", 0x1000)]
+# setxattr's flags argument is not a length. It is a choice between "replace
+# whatever is there" (0), "fail if it exists" (XATTR_CREATE) and "fail if it
+# does not" (XATTR_REPLACE) -- and the third is invalid on a filesystem that
+# has no attributes at all, which is a distinct and reachable path.
+XATTR_FLAGS = [("none", 0), ("XATTR_CREATE", 1), ("XATTR_REPLACE", 2)]
+
+# The twelve permission bits Hydra selects over (`mode_options[12]` upstream).
+MODE_BITS = [0o4000, 0o2000, 0o1000, 0o400, 0o200, 0o100,
+             0o040, 0o020, 0o010, 0o004, 0o002, 0o001]
+
+# xattr namespaces: `user.` is the only one an unprivileged process may write,
+# and the privileged ones are exactly where a permission check is easy to get
+# wrong, so both halves stay in the vocabulary.
+XATTR_PREFIXES = ["user.", "trusted.", "security.", "system.", "btrfs."]
+XATTR_REAL = ["user.comment", "user.foo", "security.selinux", "security.ima",
+              "system.posix_acl_access", "system.posix_acl_default",
+              "trusted.overlay.opaque", "trusted.overlay.redirect"]
+
+ROLES = (0, 1000)
+
+# Interesting timestamps. The 2**31 boundary is where signed/unsigned
+# confusion in a timespec conversion shows up, and UTIME_OMIT/UTIME_NOW are
+# where a kernel that forgets to validate the flag pair diverges from Linux.
+TIMES = [(0, 0), (1, 0), (2**31 - 1, 0), (2**31, 0), (2**32 - 1, 0),
+         (0, 2**31 - 1), (0, 2**32 - 1)]
+
+
+def mode_from_selector(sel: int) -> int:
+    """Hydra's `get_mode`: a 12-bit selector over the twelve permission bits."""
+    m = 0
+    for i in range(12):
+        if sel & (1 << i):
+            m |= MODE_BITS[i]
+    return m
+
+
+# --- argument specs ----------------------------------------------------------
+# `table` names a vocabulary above; `cond` is the name of another argument
+# whose bits gate whether this one is passed at all (e.g. openat's mode only
+# matters when O_CREAT is set).
+class ArgSpec:
+    __slots__ = ("name", "kind", "table", "value")
+
+    def __init__(self, name, kind, table=None, value=None):
+        self.name = name
+        self.kind = kind
+        self.table = table
+        self.value = value
+
+    def __repr__(self):
+        return f"ArgSpec({self.name}:{self.kind})"
+
+
+_TABLES = {
+    "O_FLAGS": O_FLAGS, "AT_FLAGS": AT_FLAGS, "RENAME_FLAGS": RENAME_FLAGS,
+    "WHENCE": WHENCE,
+    "ACCESS_MODE": ACCESS_MODE, "FALLOC_MODE": FALLOC_MODE,
+    "UTIME_FLAGS": UTIME_FLAGS, "MKNOD_MODE": MKNOD_MODE,
+    "FACCESSAT2_FLAGS": FACCESSAT2_FLAGS,
+    "XATTR_FLAGS": XATTR_FLAGS,
+}
+
+
+class SyscallSpec:
+    __slots__ = ("name", "nr", "args", "ret", "role", "namespace", "note")
+
+    def __init__(self, name, args, ret="status", role=True, namespace=False,
+                 note=""):
+        self.name = name
+        self.nr = NR[name]
+        self.args = args
+        self.ret = ret          # fd_file | fd_dir | fd_any | count | off | status
+        self.role = role        # may this op change the acting uid?
+        self.namespace = namespace   # creates/removes/renames a name
+        self.note = note
+
+
+def _sc(name, args, **kw):
+    return SyscallSpec(name, args, **kw)
+
+
+# --- the syscall table -------------------------------------------------------
+SYSCALLS = {}
+
+
+def _add(spec):
+    SYSCALLS[spec.name] = spec
+    return spec
+
+
+# namespace operations -------------------------------------------------------
+_add(_sc("mkdirat", [ArgSpec("dirfd", "CONST", value=-100),
+                     ArgSpec("path", "PATH"),
+                     ArgSpec("mode", "MODE")], namespace=True))
+_add(_sc("unlinkat", [ArgSpec("dirfd", "CONST", value=-100),
+                      ArgSpec("path", "PATH"),
+                      ArgSpec("flags", "TABLE", table="AT_FLAGS")],
+         namespace=True))
+_add(_sc("renameat2", [ArgSpec("olddirfd", "CONST", value=-100),
+                       ArgSpec("oldpath", "PATH"),
+                       ArgSpec("newdirfd", "CONST", value=-100),
+                       ArgSpec("newpath", "PATH"),
+                       ArgSpec("flags", "TABLE", table="RENAME_FLAGS")],
+         namespace=True))
+_add(_sc("linkat", [ArgSpec("olddirfd", "CONST", value=-100),
+                    ArgSpec("oldpath", "PATH"),
+                    ArgSpec("newdirfd", "CONST", value=-100),
+                    ArgSpec("newpath", "PATH_NEW"),
+                    ArgSpec("flags", "TABLE", table="AT_FLAGS")],
+         namespace=True))
+_add(_sc("symlinkat", [ArgSpec("target", "PATH"),
+                       ArgSpec("newdirfd", "CONST", value=-100),
+                       ArgSpec("newpath", "PATH_NEW")], namespace=True))
+_add(_sc("mknodat", [ArgSpec("dirfd", "CONST", value=-100),
+                     ArgSpec("path", "PATH_NEW"),
+                     ArgSpec("mode", "TABLE", table="MKNOD_MODE"),
+                     ArgSpec("dev", "CONST", value=0)], namespace=True))
+
+# open / close ---------------------------------------------------------------
+# `ret` is what the return value means. openat's is a descriptor, and which
+# *kind* of descriptor depends on the flags it was called with, so track()
+# decides that per-op rather than the table guessing once.
+#
+# The path is PATH_EXIST rather than PATH because openat is the one syscall
+# that legitimately does both: it looks a name up, and with O_CREAT it makes
+# one. Pinning it to either would lose half of what openat does.
+_add(_sc("openat", [ArgSpec("dirfd", "DIRFD"),
+                    ArgSpec("path", "PATH_EXIST"),
+                    ArgSpec("flags", "FLAGS", table="O_FLAGS"),
+                    ArgSpec("mode", "MODE")], ret="fd_any"))
+_add(_sc("close", [ArgSpec("fd", "FD_ANY")]))
+
+# data ------------------------------------------------------------------------
+_add(_sc("read", [ArgSpec("fd", "FD_FILE"), ArgSpec("buf", "BUF"),
+                  ArgSpec("count", "LEN")], ret="count"))
+_add(_sc("write", [ArgSpec("fd", "FD_FILE"), ArgSpec("buf", "BUF"),
+                   ArgSpec("count", "LEN")], ret="count"))
+_add(_sc("readv", [ArgSpec("fd", "FD_FILE"), ArgSpec("iov", "BUF"),
+                   ArgSpec("iovcnt", "IOVEC_CNT")], ret="count"))
+_add(_sc("writev", [ArgSpec("fd", "FD_FILE"), ArgSpec("iov", "BUF"),
+                    ArgSpec("iovcnt", "IOVEC_CNT")], ret="count"))
+_add(_sc("lseek", [ArgSpec("fd", "FD_ANY"), ArgSpec("offset", "OFF"),
+                   ArgSpec("whence", "TABLE", table="WHENCE")], ret="off"))
+_add(_sc("ftruncate", [ArgSpec("fd", "FD_FILE"), ArgSpec("length", "LEN")]))
+_add(_sc("truncate", [ArgSpec("path", "PATH"), ArgSpec("length", "LEN")]))
+_add(_sc("fallocate", [ArgSpec("fd", "FD_FILE"), ArgSpec("offset", "OFF"),
+                      ArgSpec("len", "LEN"),
+                      ArgSpec("mode", "TABLE", table="FALLOC_MODE")]))
+_add(_sc("fsync", [ArgSpec("fd", "FD_ANY")]))
+_add(_sc("fdatasync", [ArgSpec("fd", "FD_ANY")]))
+_add(_sc("sendfile", [ArgSpec("out_fd", "FD_FILE"), ArgSpec("in_fd", "FD_FILE"),
+                      ArgSpec("offset", "OFF"), ArgSpec("count", "LEN")],
+         ret="count"))
+_add(_sc("getdents64", [ArgSpec("fd", "FD_DIR"), ArgSpec("dirp", "BUF")],
+         ret="count"))
+_add(_sc("readlinkat", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
+                        ArgSpec("buf", "BUF"), ArgSpec("bufsiz", "LEN")],
+         ret="count"))
+
+# metadata -------------------------------------------------------------------
+_add(_sc("fchmod", [ArgSpec("fd", "FD_ANY"), ArgSpec("mode", "MODE")]))
+_add(_sc("fchmodat", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
+                      ArgSpec("mode", "MODE"), ArgSpec("flags", "TABLE",
+                                                        table="AT_FLAGS")]))
+_add(_sc("fchown", [ArgSpec("fd", "FD_ANY"), ArgSpec("uid", "UID"),
+                    ArgSpec("gid", "UID")]))
+_add(_sc("fchownat", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
+                      ArgSpec("uid", "UID"), ArgSpec("gid", "UID"),
+                      ArgSpec("flags", "TABLE", table="AT_FLAGS")]))
+_add(_sc("utimensat", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
+                       ArgSpec("times", "TIMES"),
+                       ArgSpec("flags", "TABLE", table="UTIME_FLAGS")]))
+# statx takes five arguments, not four. The fifth is the `struct statx`
+# output pointer, and omitting it meant the guest read whatever followed the
+# argument array in its own frame as the destination address: EFAULT on a
+# call whose path had already resolved. The buffer is 256 bytes, which is
+# sizeof(struct statx).
+_add(_sc("statx", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
+                   ArgSpec("flags", "TABLE", table="AT_FLAGS"),
+                   ArgSpec("mask", "CONST", value=0x7ff),
+                   ArgSpec("buf", "STATXBUF")], ret="count"))
+_add(_sc("faccessat2", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
+                        ArgSpec("mode", "TABLE", table="ACCESS_MODE"),
+                        ArgSpec("flags", "TABLE", table="FACCESSAT2_FLAGS")]))
+_add(_sc("flock", [ArgSpec("fd", "FD_ANY"), ArgSpec("operation", "LEN")]))
+
+# xattr ----------------------------------------------------------------------
+_add(_sc("setxattr", [ArgSpec("path", "PATH"), ArgSpec("name", "XATTR_NAME"),
+                      ArgSpec("value", "XATTR_VAL"),
+                      ArgSpec("flags", "TABLE", table="XATTR_FLAGS")]))
+_add(_sc("lsetxattr", [ArgSpec("path", "PATH"), ArgSpec("name", "XATTR_NAME"),
+                       ArgSpec("value", "XATTR_VAL"),
+                       ArgSpec("flags", "TABLE", table="XATTR_FLAGS")]))
+_add(_sc("fsetxattr", [ArgSpec("fd", "FD_ANY"), ArgSpec("name", "XATTR_NAME"),
+                       ArgSpec("value", "XATTR_VAL"), ArgSpec("flags", "LEN")]))
+_add(_sc("getxattr", [ArgSpec("path", "PATH"), ArgSpec("name", "XATTR_NAME"),
+                      ArgSpec("value", "BUF")], ret="count"))
+_add(_sc("lgetxattr", [ArgSpec("path", "PATH"), ArgSpec("name", "XATTR_NAME"),
+                       ArgSpec("value", "BUF")], ret="count"))
+_add(_sc("fgetxattr", [ArgSpec("fd", "FD_ANY"), ArgSpec("name", "XATTR_NAME"),
+                       ArgSpec("value", "BUF")], ret="count"))
+_add(_sc("listxattr", [ArgSpec("path", "PATH"), ArgSpec("list", "BUF")],
+         ret="count"))
+_add(_sc("llistxattr", [ArgSpec("path", "PATH"), ArgSpec("list", "BUF")],
+         ret="count"))
+_add(_sc("flistxattr", [ArgSpec("fd", "FD_ANY"), ArgSpec("list", "BUF")],
+         ret="count"))
+_add(_sc("removexattr", [ArgSpec("path", "PATH"),
+                         ArgSpec("name", "XATTR_NAME")]))
+_add(_sc("lremovexattr", [ArgSpec("path", "PATH"),
+                          ArgSpec("name", "XATTR_NAME")]))
+_add(_sc("fremovexattr", [ArgSpec("fd", "FD_ANY"),
+                          ArgSpec("name", "XATTR_NAME")]))
+
+# role switching -------------------------------------------------------------
+# Not a filesystem operation, but it is how the campaign reaches the
+# permission checks that every one of the confirmed bugs lives behind, so it
+# is a first-class member of the sequence rather than a wrapper around it.
+_add(_sc("setresuid", [ArgSpec("ruid", "UID"), ArgSpec("euid", "UID"),
+                       ArgSpec("suid", "UID")], role=True))
+_add(_sc("setresgid", [ArgSpec("rgid", "UID"), ArgSpec("egid", "UID"),
+                       ArgSpec("sgid", "UID")], role=True))
+_add(_sc("sync", []))
+
+# The sampling pool. Hydra keeps a `KnownSyscalls` list separate from the full
+# mutator registry because some generators are broken or produce nothing
+# useful; ours is weighted by how much kernel surface the op reaches, and
+# keeps every namespace op because that is where the bugs have been.
+KNOWN = [
+    "openat", "close", "read", "write", "readv", "writev", "lseek",
+    "getdents64", "readlinkat", "ftruncate", "truncate", "fallocate",
+    "fsync", "fdatasync", "sendfile", "statx", "faccessat2", "flock",
+    "mkdirat", "unlinkat", "renameat2", "linkat", "symlinkat", "mknodat",
+    "fchmod", "fchmodat", "fchown", "fchownat", "utimensat",
+    "setxattr", "fsetxattr", "getxattr", "fgetxattr", "listxattr",
+    "removexattr", "fremovexattr",
+]
+
+# Ops whose generation can fail because a precondition is unmet (no live fd of
+# the right class, no known path). Hydra's `createTarget` returns NULL and the
+# caller retries; this is the same list so a caller knows to retry.
+NEEDS_OPERAND = {"read", "write", "readv", "writev", "lseek", "getdents64",
+                 "ftruncate", "fallocate", "sendfile", "readlinkat",
+                 "fchmod", "fchown", "fsetxattr", "fgetxattr", "flistxattr",
+                 "fremovexattr", "flock", "fchmodat", "fchownat",
+                 "utimensat", "statx", "faccessat2"}
