@@ -445,6 +445,12 @@ section of `engine/README.md`.
 
 `docs/DESIGN_AND_ROADMAP.md` covers the technical lineage from Hydra and LFUZZ,
 the full campaign data, and the planned diff-aware routing and snapshot work.
+`docs/ORACLE_DESIGN.md` (Chinese) is the design answer to what an oracle for a
+*Rust* kernel should look like: how the bug distribution shifts when memory
+safety is compile-time, what that retires (sanitizer-class checks) and what it
+promotes (panic-site inventory, failure atomicity, errno-mapping matrix,
+resource census, hang triage), with the five concrete proposals and their
+build order.
 `docs/` also carries four written-up kernel bugs with reproducers, plus the patch
 for one of them: the GPT partition parser panics, `fallocate` returning success
 on ext2, `removexattr` mishandling POSIX ACL names, and the xattr name-before-path
