@@ -183,19 +183,86 @@ python tools/seedan.py seed_ext2_v2.img
 
 ## Status
 
-The last campaign to finish (v4, 393 iterations, old engine + old seed + old
-corpus) kept 23 corpus entries, reached a union of 2735 edges and produced 4
-distinct findings, with no hangs.
+v5 ran to completion at 400 iterations: **398 boots, 27 corpus entries, a union
+of 3493 edges, 9 distinct findings, no hangs, 22.3 s/exec**.
 
-The v5 campaign now running swapped in the path pool, the v2 seed and a matching
-corpus. Its seed pass alone reaches 2781 edges, already past what v4 managed in
-393 full iterations; at iteration 228 it stands at 26 entries, 3485 edges and 8
-findings. The findings are a different *kind*, too: 5 of the 8 are L3 integrity
-findings, where a path genuinely resolved and a syscall genuinely changed it and
-the model fell behind.
+All 9 findings have been reduced. The result is **one confirmed kernel
+divergence and eight defects on our side**. The reduction method was to take
+every call the findings named, recover the arguments it actually received, and
+then run the same call on the server's own Linux against the same image and the
+same uid as a control.
+
+### The confirmed divergence: `fallocate`
+
+Loop-mounting `seed_ext2_v2.img` and calling it on real Linux as uid 1000, then
+issuing the same calls in the guest against the same ext2 image:
+
+| mode | Asterinas | Linux |
+|---|---|---|
+| `0` (plain allocate) | `EINVAL` (22) | `ENOTSUP` (95) |
+| `1` `KEEP_SIZE` | — | `ENOTSUP` |
+| `5` `KEEP_SIZE\|NO_MODIFY_SIZE` | **`0`, success** | `ENOTSUP` |
+| `2` `PUNCH_HOLE` | — | `ENOTSUP` |
+| `64` `UNSHARE_RANGE` | **`0`, success** | `ENOTSUP` |
+
+ext2 does not implement `fallocate` at all. Linux answers `ENOTSUP` for every
+mode and the file size stays at 100. Asterinas answers `EINVAL` for mode 0 and
+**success** for the modes that carry flag bits. Reporting success without
+reserving anything is the serious half of this: a program that relies on
+preallocation to guarantee later writes cannot hit `ENOSPC` is silently misled.
+
+This also corrects a mid-investigation misdiagnosis. The first evidence was
+`EINVAL` at `offset=2147483648` against `ENOTSUP` at `offset=2769`, which looks
+exactly like `off_t` being handled as 32 bits. A probe sweeping the offset from
+0 to 2³² showed **`offset=0` reports `EINVAL` too**, so the dividing line is the
+mode, not the offset.
+
+### Where the kernel is right
+
+The same probe cleared up several things that looked like candidate privilege
+bugs. The kernel gets them right:
+
+- `truncate("d1/a_ro", 8192)`, where `d1/a_ro` is owned by uid 1000 with mode
+  0444 and the caller is euid 1000 with an empty capability set → guest
+  `EACCES`, Linux `EACCES`.
+- `setresuid(0,0,0)` after `setresuid(1000,1000,1000)` → guest `EPERM`, Linux
+  `EPERM` (`CapEff` falls from `000001ffffffffff` to `0`, so it cannot climb
+  back). **Capabilities really are dropped**; this is not a privilege escalation.
+- `fchmodat` on a file the caller owns, euid 1000 → guest `0`, Linux `0` (an
+  owner may chmod regardless of the current mode).
+
+So `fchmodat:1:0`, `setresgid:1:0` and `openat:13:0` — the "kernel allowed it,
+the model predicted EPERM/EACCES" findings — are **model defects**. The guest
+runs as root (`/bin/sysexec 0`), and the model had already gone astray earlier in
+the same run; all three carry `[model state differs from here on]` in the detail.
+
+### A three-way divergence on `removexattr`
+
+`removexattr:61:1` has all three disagreeing: the model expected `ENODATA` (61),
+the guest returned `EPERM` (1), and Linux returns **`0`**. The Linux answer comes
+from a measurement: ACL names are intercepted before namespace dispatch
+(`getxattr` on the same names still returns ENODATA), so removing an ACL that was
+never set is defined to succeed. On the same image `user.foo` → `ENODATA`,
+`system.foo` → `ENOTSUP` and `trusted.foo`/`security.foo` → `EPERM` all behave as
+expected; only the ACL names miss. The model applied `getxattr` semantics to
+`removexattr`, which is half a model defect.
+
+### Model defects already fixed
+
+`mknodat` did not validate the `S_IFMT` field and created a node for any mode.
+Linux accepts only `S_IFREG`, `S_IFIFO`, `S_IFSOCK` and the two device types,
+treats an absent type as `S_IFREG`, and answers `EINVAL` for `S_IFLNK` and for
+`0o110000`. The campaign reaches `0o110000` by mutating the mode word, so the
+model built a file the kernel never created and L3 reported it as a missing
+path. Fixed.
+
+`readv:0:22` was an engine defect: a buffer argument was re-pointed at a string
+variable, turning the call into `readv(fd, <address of "d1/a_rw">, 64)`. Buffer
+indices now filter out `T_STRING`. This one is fixed in the engine v6 is
+running.
 
 The known next bottleneck is documented rather than hidden: every execution is a
-full QEMU boot, ~25 seconds, with no snapshot restore. See the throughput ceiling
+full QEMU boot, ~22 seconds, with no snapshot restore. See the throughput ceiling
 section of `engine/README.md`.
 
 `docs/DESIGN_AND_ROADMAP.md` covers the technical lineage from Hydra and LFUZZ,

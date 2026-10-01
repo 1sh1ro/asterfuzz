@@ -110,11 +110,47 @@ python3 tools/seedan.py seed_ext2_v2.img
 
 ## 当前状态
 
-最近一次跑完的 campaign（v4，393 轮，旧引擎 + 旧种子 + 旧语料）：留存 23 条、并集 2735 条边、4 个不同的发现项、无挂起。那 4 个里没有新的内核 bug——`unlinkat:14:22`、`setxattr:2:95`、`getxattr:61:14` 全是坏指针上的 EINVAL/EFAULT 噪声。
+v5 跑满了 400 轮：**398 次启动、留存 27 条、并集 3493 条边、9 个不同的发现项、无挂起、22.3 秒/次**。
 
-正在跑的 v5 换上了路径池、v2 种子和匹配语料。它的 seed 阶段单独就到达 2781 条边，已经超过 v4 跑满 393 轮的并集；到第 228 轮是留存 26 条、并集 **3485** 条边、8 个发现项、无挂起。而且发现项换了一个**种类**：8 个里有 5 个是 L3 完整性发现项——路径真的解析成功了、系统调用真的改动了它、模型跟不上的那种。
+9 个发现项已经逐个归约过，结果是**一个确认的内核行为分歧，八个自己这边的缺陷**。归约的方法是把每一次被点名的调用拆回到它实际收到的参数，再用同一个镜像、同一个 uid 在服务器自己的 Linux 上跑一遍做对照。
 
-已知但尚未解决的瓶颈写在明处而不是藏起来：见 [engine/README.zh-CN.md](engine/README.zh-CN.md) 的"吞吐上限"一节——每次执行都是一次完整的 Asterinas QEMU 启动，约 25 秒，没有快照恢复。
+### 确认的分歧：`fallocate`
+
+把 `seed_ext2_v2.img` 挂成 loop 设备，以 uid 1000 在真实 Linux 上调用，再在 guest 里对同一张 ext2 镜像发同样的调用：
+
+| mode | Asterinas | Linux |
+|---|---|---|
+| `0`（普通预分配） | `EINVAL` (22) | `ENOTSUP` (95) |
+| `1` `KEEP_SIZE` | — | `ENOTSUP` |
+| `5` `KEEP_SIZE\|NO_MODIFY_SIZE` | **`0` 成功** | `ENOTSUP` |
+| `2` `PUNCH_HOLE` | — | `ENOTSUP` |
+| `64` `UNSHARE_RANGE` | **`0` 成功** | `ENOTSUP` |
+
+ext2 根本没有实现 `fallocate`，Linux 对每一种 mode 都答 `ENOTSUP`，文件大小始终是 100。Asterinas 对 mode 0 答 `EINVAL`，对带标志位的 mode **答成功**。返回成功而没有真正预留块，是这里最严重的一处：依赖预分配保证后续写入不会 `ENOSPC` 的程序会被静默骗过。
+
+顺带纠正一个中途的误判：这个分歧跟 32 位边界**无关**。最早看到 `offset=2147483648` 报 `EINVAL` 而 `offset=2769` 报 `ENOTSUP`，很像 `off_t` 被当成 32 位。探针把 offset 从 0 扫到 2³²，**offset=0 同样报 `EINVAL`**，所以真正的分界线是 mode 而不是 offset。
+
+### 没有分歧的地方
+
+同一支探针顺带验证了几件容易被怀疑的事，结果是内核**对的**：
+
+- `truncate("d1/a_ro", 8192)`，`d1/a_ro` 属主 uid 1000、mode 0444、调用方 euid=1000 且能力位已清空 → guest 给 `EACCES`，Linux 同样给 `EACCES`。
+- `setresuid(0,0,0)` 在 `setresuid(1000,1000,1000)` 之后 → guest 给 `EPERM`，Linux 同样给 `EPERM`（`CapEff` 从 `000001ffffffffff` 掉到 `0`，所以爬不回去）。**能力位确实被清掉了**，不是提权漏洞。
+- `fchmodat` 改自己拥有的文件、euid=1000 → guest 给 `0`，Linux 同样给 `0`（属主改 mode 不看当前权限位）。
+
+所以 `fchmodat:1:0`、`setresgid:1:0`、`openat:13:0` 这几条"内核放过了、模型报了 EPERM/EACCES"的发现项是**模型缺陷**：guest 以 `/bin/sysexec 0` 也就是 root 身份运行，而模型在同一次运行里已经因为更早的一次 `setresuid` 走偏了——这几条的 detail 里都带着 `[model state differs from here on]`。
+
+### `removexattr` 上的三方分歧
+
+`removexattr:61:1` 是三方不一致：模型预期 `ENODATA`(61)、guest 给 `EPERM`(1)、Linux 给 **`0`**。Linux 的答案来自一次实测：ACL 名字在命名空间分发之前就被截走了（`getxattr` 对同名仍然返回 ENODATA），所以"删掉一个本来就没有的 ACL"按定义是成功的。同一张镜像上 `user.foo` → `ENODATA`、`system.foo` → `ENOTSUP`、`trusted.foo`/`security.foo` → `EPERM` 都符合预期，只有 ACL 名这一条对不上。模型把 `getxattr` 的语义套到了 `removexattr` 上，这一半是模型缺陷。
+
+### 已经修掉的模型缺陷
+
+`mknodat` 的 `S_IFMT` 之前不做校验，任何 mode 都建出一个节点。Linux 只接受 `S_IFREG`、`S_IFIFO`、`S_IFSOCK` 和两种设备类型，缺省类型按 `S_IFREG` 处理，`S_IFLNK` 和 `0o110000` 一律 `EINVAL`。语料里靠变异 mode 撞出 `0o110000`，于是模型建了一个内核从未创建的文件，L3 报成"路径缺失"。这一条已修。
+
+`readv:0:22` 是引擎缺陷：缓冲区参数被重新指向了字符串变量，于是变成 `readv(fd, <"d1/a_rw" 的地址>, 64)`。缓冲区下标现在会过滤掉 `T_STRING`。这个缺陷已经由 v6 的引擎带上了。
+
+已知但尚未解决的瓶颈写在明处而不是藏起来：见 [engine/README.zh-CN.md](engine/README.zh-CN.md) 的"吞吐上限"一节——每次执行都是一次完整的 Asterinas QEMU 启动，约 22 秒，没有快照恢复。
 
 `docs/DESIGN_AND_ROADMAP.md` 覆盖了从 Hydra 和 LFUZZ 延伸出来的技术脉络、完整的 campaign 数据，以及计划中的 diff 感知路由和快照加速工作。该文档是中文的。`docs/` 里还放着 xattr 顺序那个 bug 的报告和补丁。
 

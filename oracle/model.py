@@ -823,6 +823,22 @@ class SysReplay:
         path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         mode = self._int(self._a(sc, 2))
         typ = mode & 0o170000
+        # The S_IFMT field is validated before the name is resolved, because
+        # Linux validates it before it looks at anything else. It accepts a
+        # regular file, a fifo, a socket or either device type, and treats an
+        # absent type as S_IFREG; every other value in that field is EINVAL.
+        # S_IFLNK is one of those even though it names a real kind of inode,
+        # because mknod cannot create a symlink. Measured on Linux:
+        #
+        #   0o100000 0o010000 0o020000 0o060000 0o140000 0o000644  -> 0
+        #   0o120000 0o110000 0o030000                               -> EINVAL
+        #
+        # The campaign reaches 0o110000 by mutating the mode word, and before
+        # this check the model happily created the node -- so the file showed
+        # up in the model's final tree, the kernel never made it, and L3
+        # reported it as a missing path.
+        if typ not in (0, 0o100000, 0o010000, 0o140000, 0o020000, 0o060000):
+            return E_INVAL
         p = self.t.final_path(path)
         e = self._check_name(p)
         if e:
