@@ -1,16 +1,26 @@
-"""Check sc_fallocate against the Linux 5.15 ext2 measurements.
+"""Check sc_fallocate (and the held-fd permission rule) against Linux 5.15.
 
-The expected values below are transcribed from /tmp/fa2, run on the server's
-own Linux against the seed image loop-mounted as ext2, as uid 1000 on a
-mode-666 regular file, sweeping modes 0..63 against an O_RDONLY and an O_RDWR
-descriptor.  They are not derived from the kernel source; they are what the
-control kernel actually did, which is the only thing worth checking against.
+The expected values below are transcribed from probes run on the server's own
+Linux against the seed image loop-mounted as ext2, as uid 1000.  They are not
+derived from the kernel source; they are what the control kernel actually did,
+which is the only thing worth checking against.
+
+Two probe families:
+
+* /tmp/fa2 -- modes 0..63 against an O_RDONLY and an O_RDWR descriptor on a
+  mode-666 regular file.
+* the held-fd probes -- a descriptor opened as root on a file the *current*
+  uid cannot write, after setresuid(1000) and after chmod 0000.  Access
+  rights are fixed at open(2): every one of fallocate / ftruncate / write /
+  read / readdir kept succeeding on the held descriptor while a fresh open
+  was refused.  The model must not re-check DAC permission anywhere a
+  descriptor is used rather than opened.
 
 Run from the directory that contains the `oracle` package:
     python -m oracle._fallocate_check
 """
 from oracle.model import (Arg_lit, Fd, SysReplay, Tree, _Arg,
-                          E_BADF, E_INVAL, E_OPNOTSUPP, E_OK)
+                          E_ACCES, E_BADF, E_INVAL, E_OPNOTSUPP, E_OK)
 
 BADF, OPNOTSUPP, INVAL, OK = 9, 95, 22, 0
 
@@ -124,6 +134,79 @@ def main():
         print("%-4s directory on %-8s -> %-12s (want %s)"
               % ("ok" if ok else "FAIL", tag, NAMES.get(got, got),
                  NAMES.get(want, want)))
+
+    # ---- the held-fd rule ------------------------------------------------
+    # Every case below is a descriptor that WAS legitimately opened (as root)
+    # onto a file the current uid (1000) cannot write or read.  The old model
+    # answered EACCES from here; the control kernel keeps succeeding.
+    print("\nheld-fd permission cases (current uid cannot write the node):")
+    held = [
+        ("fallocate mode=0 on held O_RDWR fd", 2,
+         lambda r: r.sc_fallocate(_Sc([_Arg(index=3, is_variable=1),
+                                       Arg_lit(0), Arg_lit(4096),
+                                       Arg_lit(0)])), E_OPNOTSUPP),
+        ("fallocate mode=3 on held O_RDWR fd", 2,
+         lambda r: r.sc_fallocate(_Sc([_Arg(index=3, is_variable=1),
+                                       Arg_lit(0), Arg_lit(4096),
+                                       Arg_lit(3)])), E_OK),
+        ("ftruncate on held O_RDWR fd", 2,
+         lambda r: r.sc_ftruncate(_Sc([_Arg(index=3, is_variable=1),
+                                       Arg_lit(8192)])), E_OK),
+        ("write on held O_RDWR fd", 2,
+         lambda r: r.sc_write(_Sc([_Arg(index=3, is_variable=1),
+                                   Arg_lit(0), Arg_lit(1)])), E_OK),
+        ("read on held O_RDONLY fd", 0,
+         lambda r: r.sc_read(_Sc([_Arg(index=3, is_variable=1),
+                                  Arg_lit(0), Arg_lit(1)])), E_OK),
+        ("readv on held O_RDONLY fd", 0,
+         lambda r: r.sc_readv(_Sc([_Arg(index=3, is_variable=1),
+                                   Arg_lit(0), Arg_lit(1)])), E_OK),
+    ]
+    for name, flags, call, want in held:
+        t = Tree()
+        t.nodes["d1"] = t._node("dir", mode=0o755, nlink=2)
+        t.nodes["d1/a_ro"] = t._node("file", mode=0o444, uid=1000,
+                                     size=100)
+        r = SysReplay(_Prog(), t)
+        r.uid = 1000                      # setresuid already happened
+        r.fds[3] = Fd("file", "d1/a_ro", flags=flags)
+        try:
+            got = call(r)
+        except Exception as e:            # noqa: BLE001
+            got = repr(e)
+        ok = got == want
+        bad += 0 if ok else 1
+        print("%-4s %-40s flags=%d -> %-12s (want %s)"
+              % ("ok" if ok else "FAIL", name, flags,
+                 NAMES.get(got, got), NAMES.get(want, want)))
+
+    # getdents64: a held DIR* keeps listing after chmod 000 / setresuid.
+    t = Tree()
+    t.nodes["d1"] = t._node("dir", mode=0o444, uid=1000, nlink=2)
+    r = SysReplay(_Prog(), t)
+    r.uid = 1000
+    r.fds[3] = Fd("dir", "d1", flags=0)
+    got = r.sc_getdents64(_Sc([_Arg(index=3, is_variable=1)]))
+    ok = got == E_OK
+    bad += 0 if ok else 1
+    print("%-4s getdents64 on held DIR* (444)    -> %-12s (want %s)"
+          % ("ok" if ok else "FAIL", NAMES.get(got, got),
+             NAMES.get(E_OK, E_OK)))
+
+    # The one thing that must NOT have changed: a path-based truncate on the
+    # same file, with the same current uid, still says EACCES.  Dropping the
+    # descriptor-side check must not leak into the path-side one.
+    t = Tree()
+    t.nodes["d1"] = t._node("dir", mode=0o755, nlink=2)
+    t.nodes["d1/a_ro"] = t._node("file", mode=0o444, uid=1000, size=100)
+    r = SysReplay(_Prog(), t)
+    r.uid = 1000
+    got = r.sc_truncate(_Sc([Arg_lit(0), Arg_lit(8192)]))
+    ok = got == E_ACCES
+    bad += 0 if ok else 1
+    print("%-4s path truncate on the 444 file     -> %-12s (want %s)"
+          % ("ok" if ok else "FAIL", NAMES.get(got, got),
+             NAMES.get(E_ACCES, E_ACCES)))
 
     print("\n%s" % ("all good" if bad == 0 else "%d FAILURES" % bad))
     return 1 if bad else 0

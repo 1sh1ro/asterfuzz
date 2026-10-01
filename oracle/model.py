@@ -981,8 +981,14 @@ class SysReplay:
             node = self.t.nodes.get(fd.path)
             if node is None:
                 return E_BADF, fd, 0
-            if not can(self.uid, node, "w"):
-                return E_ACCES, fd, 0
+            # No permission re-check here, and none anywhere a descriptor is
+            # used rather than opened: access rights are fixed at open(2).
+            # Neither setresuid nor a later chmod revokes them on a held fd.
+            # Measured on the control kernel against this image: write on an
+            # O_RDWR fd of a 444 file kept succeeding through chmod 0000,
+            # setresuid(1000), and both at once, while a fresh open was
+            # refused. The old can() here answered EACCES for exactly those
+            # runs and manufactured findings.
             if fd.flags & O_APPEND:
                 fd.pos = node["size"]
             node["size"] = max(node["size"], fd.pos + eff)
@@ -995,8 +1001,7 @@ class SysReplay:
         node = self.t.nodes.get(fd.path)
         if node is None:
             return E_BADF, fd, 0
-        if not can(self.uid, node, "r"):
-            return E_ACCES, fd, 0
+        # Same rule as the write side above: read access was settled at open.
         eff = min(eff, max(0, node["size"] - fd.pos))
         fd.pos += eff
         return E_OK, fd, eff
@@ -1053,8 +1058,9 @@ class SysReplay:
         length = self._int(self._a(sc, 1))
         if length < 0:
             return E_INVAL
-        if not can(self.uid, node, "w"):
-            return E_ACCES
+        # No can() here: write access on a descriptor is fixed at open, so
+        # ftruncate succeeds where a path-based truncate would say EACCES.
+        # Measured on the control kernel; this was the ftruncate:13:0 finding.
         node["size"] = length
         return E_OK
 
@@ -1120,8 +1126,12 @@ class SysReplay:
             return E_ESPIPE
         if node["type"] != "file":
             return E_NODEV
-        if not can(self.uid, node, "w"):
-            return E_ACCES
+        # No can() here: the FMODE_WRITE test above is the whole permission
+        # story for fallocate. vfs_fallocate revalidates through f_cred,
+        # which on this kernel runs no DAC mode-bit check at all -- measured:
+        # a root-opened O_RDWR fd of a 444 file kept answering EOPNOTSUPP
+        # (mode 0) and OK (mode 3) after setresuid(1000), where answering
+        # with the caller's current credentials would have said EACCES.
         # ext2 punches holes and does nothing else. Every mode that is not
         # exactly PUNCH_HOLE|KEEP_SIZE is unsupported, including the plain
         # allocate that a mode of 0 asks for.
@@ -1165,8 +1175,9 @@ class SysReplay:
             return E_BADF
         if fd.kind != "dir":
             return E_NOTDIR
-        if not can(self.uid, self.t.nodes.get(fd.path, {"mode": 0o755}), "r"):
-            return E_ACCES
+        # Same open-time rule as the file side: a held DIR* keeps listing
+        # after chmod 0000 and after setresuid; only a fresh opendir is
+        # refused. Measured on the control kernel against this image.
         return E_OK
 
     def sc_readlinkat(self, sc):

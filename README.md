@@ -342,12 +342,32 @@ seed image, as uid 1000:
 - **ext2 is not unimplemented.** Of modes 0–63 on a writable descriptor exactly
   one — mode 3, `PUNCH_HOLE|KEEP_SIZE` — succeeds. Punch hole keeps the size, so
   no `fallocate` on ext2 ever moves it.
+- **A descriptor's access rights are fixed at open.** The campaign constantly
+  opens a file as root, then `setresuid(1000)`, then calls on the descriptor it
+  already holds. The model used to re-check the mode bits with the *current*
+  uid and answer `EACCES`; the control kernel does no such revalidation — on a
+  held `O_RDWR` fd of a 0444 file, `fallocate`/`ftruncate`/`write`/`read`/`readdir`
+  all kept succeeding through `chmod 0000`, through `setresuid(1000)`, and
+  through both at once, while a fresh `open` in the dropped state was refused.
+  `vfs_fallocate` revalidates through `f_cred`, the credentials captured at
+  open, which runs no DAC mode-bit check. The same wrong re-check sat in
+  `ftruncate`, `read`/`write`, and `getdents64`; all five are gone, and the
+  open-path checks — which correctly use the current uid — are untouched and
+  still covered by the check.
 
-The fixed model reproduces all 128 measured combinations exactly;
-`oracle/_fallocate_check.py` runs that check and fails loudly if any of them
-regresses. It was deliberately **not** deployed while v8 was running, because
-the oracle calls `model.py` on every run and a mid-campaign edit would make
-v8's own findings incomparable with its earlier rounds.
+The fixed model reproduces all 128 measured combinations exactly, plus the
+held-fd cases; `oracle/_fallocate_check.py` runs both families and fails loudly
+if any of them regresses. It was deliberately **not** deployed while v8 was
+running, because the oracle calls `model.py` on every run and a mid-campaign
+edit would make v8's own findings incomparable with its earlier rounds.
+
+Re-replaying a frozen snapshot of 138 v8 programs against the live and the
+fixed model measures what the defect had been costing: **99 manufactured
+findings removed** (58 `fallocate:0:22`, 40 `fallocate:13:22`, 1
+`ftruncate:13:0`), while `fallocate:95:22` — the divergence, now labelled with
+the correct control value — rose from 58 to 98 occurrences. The remaining L2
+findings for `fallocate` now all say one thing: Linux answers `EOPNOTSUPP`
+where the guest answers `EINVAL`.
 
 ### Guest errno distribution, v5 against v8
 

@@ -199,8 +199,11 @@ v8 从两个方向撞上了同一个 bug，而它的两条 `fallocate` 发现项
 - **`0x04` 不是一个标志位。** 在这个内核的 `uapi/linux/falloc.h` 里它是保留码点，落在 `FALLOC_FL_SUPPORTED_MASK` 之外，所以任何带它的 mode 一律直接拒绝。旧模型把它当成 `NO_MODIFY_SIZE`，还另外把 `0x40`（其实是 `UNSHARE_RANGE`）当成了 `INSERT_RANGE`。
 - **检查的顺序本身就是行为的大头。** 标志位校验跑在 `FMODE_WRITE` 检查**之前**，所以一个非法的 mode 即使对上一个根本没以写方式打开的描述符，也会报 `EOPNOTSUPP` 或 `EINVAL`。实测的 64 个 mode 里有 30 个回 `EOPNOTSUPP`，纯粹是因为哪个检查先命中。
 - **ext2 不是完全没实现。** 对可写描述符，mode 0–63 里恰好只有一个能成功——mode 3，即 `PUNCH_HOLE|KEEP_SIZE`。打洞不改变大小，所以在 ext2 上没有任何一次 `fallocate` 会改动文件大小。
+- **描述符的访问权在 open 时一次定型。** 语料里大量出现"以 root 打开文件、`setresuid(1000)` 降权、再对手里那个描述符发调用"的序列。模型之前用**当前** uid 复查 mode 位并答 `EACCES`；对照内核根本不做这种复检——对一个 0444 文件的 held `O_RDWR` 描述符，`fallocate`/`ftruncate`/`write`/`read`/`readdir` 在 `chmod 0000` 之后、在 `setresuid(1000)` 之后、在两者叠加之后全部照常成功，而降权状态下新 `open` 被拒。`vfs_fallocate` 的复检走 `f_cred`——open 时捕获的凭据——而它不跑任何 DAC mode 位检查。同样的错误复检还藏在 `ftruncate`、`read`/`write` 和 `getdents64` 里；五处都已去掉，而 open 路径上的检查（本来就该用当前 uid）原样保留，检查脚本也覆盖着它。
 
-修好的模型把实测的 128 种组合全部对上；`oracle/_fallocate_check.py` 就是跑这个检查的，任何一处回退都会响亮地失败。这个修正在 v8 还在跑的时候**故意没有部署**，因为 oracle 每次运行都会调用 `model.py`，战役进行中改它会让 v8 前后的发现项无法互相比较。
+修好的模型把实测的 128 种组合连同 held-fd 用例全部对上；`oracle/_fallocate_check.py` 跑这两族检查，任何一处回退都会响亮地失败。这个修正在 v8 还在跑的时候**故意没有部署**，因为 oracle 每次运行都会调用 `model.py`，战役进行中改它会让 v8 前后的发现项无法互相比较。
+
+把 138 个 v8 程序的冻结快照分别在旧模型和修好的模型下重放，可以量出这个缺陷原来的代价：**99 个凭空制造的发现项被消掉**（58 个 `fallocate:0:22`、40 个 `fallocate:13:22`、1 个 `ftruncate:13:0`），而 `fallocate:95:22`——那处真正的分歧，现在标着正确的对照值——从 58 次涨到 98 次。`fallocate` 剩下的 L2 发现项从此只说一件事：Linux 答 `EOPNOTSUPP` 的地方 guest 答 `EINVAL`。
 
 ### guest errno 分布：v5 对 v8
 
