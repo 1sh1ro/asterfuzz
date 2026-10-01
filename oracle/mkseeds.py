@@ -1,6 +1,9 @@
 """Build a seed corpus of syscall programs against a *specific* image.
 
-    python3 -m asterfuzz.mkseeds <image> <outdir> [count] [ops] [rng_seed]
+    python3 -m oracle.mkseeds <image> <outdir> [count] [ops] [rng_seed]
+
+(On the development server the package is still called `asterfuzz`, so the same
+command there is `python3 -m asterfuzz.mkseeds`.)
 
 The engine's `-seeds` directory has to agree with the image the campaign
 mounts, and nothing used to enforce that. The corpus that shipped with the

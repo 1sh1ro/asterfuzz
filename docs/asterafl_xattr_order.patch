@@ -1,0 +1,91 @@
+Resolve the path before validating the xattr name
+
+Linux's getxattr/setxattr/removexattr wrappers resolve the dentry first and
+propagate that failure as ENOENT; vfs_getxattr() -- the only place EOPNOTSUPP
+can come from -- is never reached when the path is gone. Asterinas parses and
+namespace-checks the name first, so a missing path combined with a name in no
+namespace answers EOPNOTSUPP instead of ENOENT.
+
+    lgetxattr("d1/does_not_exist", "d1", NULL, 0)
+      Linux:      -1, errno 2  (ENOENT)
+      Asterinas:  -1, errno 95 (EOPNOTSUPP)
+
+The same inversion hides the ENOENT behind getxattr.rs's ENODATA mapping for
+check_xattr_namespace, and applies to all three path-taking xattr syscalls.
+listxattr is unaffected (it has no name argument); the f* variants are
+unaffected (they already hold a handle, so there is no path to resolve).
+
+The lookup does not depend on xattr_name, so this is a pure reorder.
+
+--- a/kernel/core/src/syscall/getxattr.rs
++++ b/kernel/core/src/syscall/getxattr.rs
+@@ -92,12 +92,17 @@
+     user_space: &CurrentUserSpace,
+     ctx: &Context,
+ ) -> Result<usize> {
++    // Linux resolves the path before it looks at the name: the syscall
++    // wrapper's filename_lookup() failure is propagated as ENOENT, and
++    // vfs_getxattr() -- the only source of EOPNOTSUPP -- is never reached for
++    // a file that is not there. Checking the name first also hides the ENOENT
++    // behind the ENODATA mapping on check_xattr_namespace below.
++    let path = lookup_path_for_xattr(&file_ctx, ctx)?;
++
+     let name_cstr = read_xattr_name_cstr_from_user(name_ptr, user_space)?;
+     let name_str = name_cstr.to_string_lossy();
+     let xattr_name = parse_xattr_name(name_str.as_ref())?;
+     check_xattr_namespace(xattr_name.namespace(), ctx).map_err(|_| Error::new(Errno::ENODATA))?;
+-
+-    let path = lookup_path_for_xattr(&file_ctx, ctx)?;
+     if xattr_name.full_name() == xattr::SECURITY_CAPABILITY_XATTR_NAME {
+         let mut raw_value = [0u8; FileCapabilities::MAX_XATTR_SIZE];
+         let mut raw_value_writer = VmWriter::from(raw_value.as_mut_slice()).to_fallible();
+--- a/kernel/core/src/syscall/setxattr.rs
++++ b/kernel/core/src/syscall/setxattr.rs
+@@ -112,6 +112,10 @@
+     let flags = XattrSetFlags::from_bits(flags as _)
+         .ok_or_else(|| Error::with_message(Errno::EINVAL, "invalid xattr flags"))?;
+ 
++    // See getxattr.rs: the path is resolved before the name is validated, so a
++    // missing path reports ENOENT rather than EOPNOTSUPP.
++    let path = lookup_path_for_xattr(&file_ctx, ctx)?;
++
+     let name_cstr = read_xattr_name_cstr_from_user(name_ptr, user_space)?;
+     let name_str = name_cstr.to_string_lossy();
+     let xattr_name = parse_xattr_name(name_str.as_ref())?;
+@@ -122,7 +126,6 @@
+     }
+     let mut value_reader = user_space.reader(value_ptr, value_len)?;
+ 
+-    let path = lookup_path_for_xattr(&file_ctx, ctx)?;
+     if xattr_name.full_name() != xattr::SECURITY_CAPABILITY_XATTR_NAME {
+         path.set_xattr(xattr_name, &mut value_reader, flags, ctx)?;
+     } else {
+--- a/kernel/core/src/syscall/removexattr.rs
++++ b/kernel/core/src/syscall/removexattr.rs
+@@ -60,17 +60,18 @@
+     user_space: &CurrentUserSpace,
+     ctx: &Context,
+ ) -> Result<()> {
++    // See getxattr.rs: the path is resolved before the name is validated, so a
++    // missing path reports ENOENT rather than EOPNOTSUPP.
++    let path = lookup_path_for_xattr(&file_ctx, ctx)?;
++
+     let name_cstr = read_xattr_name_cstr_from_user(name_ptr, user_space)?;
+     let name_str = name_cstr.to_string_lossy();
+     let xattr_name = parse_xattr_name(name_str.as_ref())?;
+     check_xattr_namespace(xattr_name.namespace(), ctx)?;
+ 
+-    match lookup_path_for_xattr(&file_ctx, ctx) {
+-        Ok(path) => {
+-            path.remove_xattr(xattr_name, ctx)?;
+-            fs::vfs::notify::on_attr_change(&path);
+-            Ok(())
+-        }
+-        Err(e) => Err(e),
+-    }
++    // `path` is a resolved Cow<Path> now, so the match that did nothing but
++    // propagate the error collapses to a direct call.
++    path.remove_xattr(xattr_name, ctx)?;
++    fs::vfs::notify::on_attr_change(&path);
++    Ok(())
+ }

@@ -19,7 +19,7 @@ Hydra 的核心由三个解耦组件构成：
 
 | 对比维度 | Hydra (SOSP'19) | Janus (S&P'19) | LFUZZ / LibAFL 双维体系（含本项目 `asterfuzz`） |
 | :--- | :--- | :--- | :--- |
-| **反馈机制** | 纯黑盒结构变异（无覆盖率反馈） | 块覆盖率反馈（KCOV / LKL 插桩） | **实时边覆盖率引导（Edge Coverage Bitmap, 64KB 共享内存）** |
+| **反馈机制** | 纯黑盒结构变异（无覆盖率反馈） | 块覆盖率反馈（KCOV / LKL 插桩） | **实时边覆盖率引导（Edge Coverage Bitmap, 512KB 共享内存）** |
 | **变异引擎** | 手写 Go 变异脚本 | 自定义 C 变异器 + Syscall 描述 | **LibAFL 标准算子库（`HavocScheduledMutator` + `Splice`）+ 结构化字典** |
 | **输入空间** | 侧重元数据变异 + 固定模板序列 | 镜像块级增量快照 + Syscall 协同变异 | **双维联合变异：Dimension A（镜像结构+Havoc）× Dimension B（多角色 Syscall + 裸调用 `syz`）** |
 | **权限维度** | 单一 `root (uid=0)` 视角 | 单一 `root (uid=0)` 视角 | **多角色切换状态机（`uid=0` vs `uid=1000`），可自动发现 LPE 越权漏洞** |
@@ -77,7 +77,7 @@ Hydra 的核心由三个解耦组件构成：
 为了解决 Asterinas 无 `kcov` 且 `minicov` 在 Panic 时丢失覆盖率的问题，我们实现了 **QEMU TCG 插件 `libcov_edge_nogate.so`**：
 - **符号精准过滤**：从 Asterinas 内核 ELF 符号表中提取 596 个文件系统核心函数地址区间（`fs_ranges.txt`），过滤掉时钟中断、调度器与用户态 BusyBox 噪声。
 - **AFL 风格边哈希**：在基本块翻译与执行回调中计算 `edge_id = (prev_block_idx ^ cur_block_idx) % 65536`。
-- **`MAP_SHARED` 零拷贝实时落盘**：插件通过 `mmap(MAP_SHARED)` 直接更新宿主机 `/dev/shm/asterfuzz_cov`（64KB 位图）。哪怕 Guest 内核瞬间触发 `unwrap()` Panic 或 Triple Fault，宿主机 Python 调度器也能在下一毫秒完整读出崩溃前最后一跳的新增边（`new_edges`）。
+- **`MAP_SHARED` 零拷贝实时落盘**：插件通过 `mmap(MAP_SHARED)` 直接更新宿主机 `/dev/shm/asterfuzz_cov`（512KB 位图：65536 条边 × 8 字节）。哪怕 Guest 内核瞬间触发 `unwrap()` Panic 或 Triple Fault，宿主机 Python 调度器也能在下一毫秒完整读出崩溃前最后一跳的新增边（`new_edges`）。
 
 ### 2.3 能力三：三层差分 Oracle（一次执行同时捕获 Crash、越权与静默数据损坏）
 - **L1（Crash / Hang 检查器）**：扫描串口日志中的 `Uncaught panic`、`Kernel panic`、`not yet implemented`、`attempt to divide by zero`、`Triple fault`，配合 150s 超时看门狗捕获死循环与 SMP 死锁。

@@ -1,9 +1,11 @@
 # asterafl — coverage-guided syscall-sequence fuzzing for Asterinas
 
-Phase 2 of the fuzzer. The Python campaign (`/home/ubuntu/asterfuzz`) does the
-grounding work — it owns the symbolic model, the oracle and the finding dedup.
-This crate is the engine: it owns *exploration*, deciding what to execute next
-from the coverage the guest reports.
+Phase 2 of the fuzzer. The Python campaign (now `../oracle`) does the grounding
+work — it owns the symbolic model, the oracle and the finding dedup. This crate
+is the engine: it owns *exploration*, deciding what to execute next from the
+coverage the guest reports.
+
+> 中文版见 [README.zh-CN.md](README.zh-CN.md)
 
 ## The test case is a syscall, not a byte blob
 
@@ -75,6 +77,7 @@ consecutive ones.
 
 | file | what it holds |
 |---|---|
+| `src/image.rs` | parses the seed image once at startup into a type-partitioned path pool (Rust `istat`) |
 | `src/prog.rs` | `Prog`/`Sc`/`Arg`/`Var` and the `AFS1` serializer |
 | `src/input.rs` | `SysInput` — the LibAFL `Input` impl |
 | `src/syscalls.rs` | the syscall template table, loaded from `syscalls.txt` |
@@ -109,19 +112,64 @@ The table is generated from `syscalls.py` by `../_dumpsys.py`, not retyped in
 Rust, so the generator and the mutator cannot disagree about which argument
 positions are pinned.
 
+## The path pool: following Hydra
+
+Every path argument the mutator fills comes from a path that exists in the
+image; only *new* names are random, and they are anchored to a real directory.
+This is Hydra's `src/istat/istat` step: mount the image, walk it, export it as a
+list of (path, type), and let the mutator draw from that.
+
+`src/image.rs` is the Rust version. It parses the seed image once at startup and
+hands back a pool partitioned by type — `dirs` / `non_dirs`, matching Hydra's
+`avail_dirs` / `avail_non_dirs`. `want_for` picks the partition per syscall the
+same way Hydra's mutator does: `getdents64` and `rmdir` draw a directory,
+`unlink` draws a non-directory, the creating calls (`mkdirat`, `mknodat`,
+`symlinkat`) always draw a fresh leaf, and `openat` draws a fresh leaf 30% of the
+time and an existing object otherwise (Hydra's `rand_path()`).
+
+The effect on fidelity is measured, not argued. Share of path arguments in the
+corpus that name something real: **12% before the fix** — and that corpus had
+been generated against the *wrong* image, so 66% of them were stale names — and
+**76% after, with 0% stale**.
+
+Not yet done is the other half of Hydra's design: its FD table partitioned by
+`fobj->type` into `active_file_fds` / `active_dir_fds`, dispatched at `open`.
+That is next.
+
 ## Running it
 
 ```sh
 python3 /home/ubuntu/_dumpsys.py table > asterafl/syscalls.txt
 python3 /home/ubuntu/_dumpsys.py seeds asterafl/seeds
 cargo build --offline
-./target/debug/asterafl -n 60 -seed 0
+./target/debug/asterafl -n 400 -seed 777 \
+    -seedimg /home/ubuntu/asterfuzz/seed_ext2_v2.img \
+    -seeds /home/ubuntu/asterafl/seeds_v2 \
+    -out /home/ubuntu/asterafl/out_v5
+```
+
+`-seedimg` has to be given on the command line. It used to be a compile-time
+default, and the only symptom of pointing it at the wrong image was that the
+fixtures were built from the wrong one and the programs were judged against it.
+The startup log now prints which file it read and how large a pool came out:
+
+```
+[afl] seed image: /home/ubuntu/asterfuzz/seed_ext2_v2.img
+[afl] image path pool: 111 objects (13 dir, 98 non-dir) from /home/ubuntu/asterfuzz/seed_ext2_v2.img
+```
+
+The corpus must be generated from *that same* image, or most of its paths are
+dead on arrival:
+
+```sh
+python3 -m oracle.mkseeds /home/ubuntu/asterfuzz/seed_ext2_v2.img /home/ubuntu/asterafl/seeds_v2
 ```
 
 ## The throughput ceiling, stated plainly
 
 Each execution is a full QEMU boot of Asterinas with no snapshot restore:
-**~25 seconds**. That is the same cost the Python campaign pays per round, so
+**~25 seconds** (22.4 s/exec measured on the v5 campaign). That is the same cost
+the Python campaign pays per round, so
 this engine finds at the campaign's rate, not at LibAFL's usual thousands of
 execs per second. The architecture is right — coverage-driven selection,
 structured mutation, novelty-gated corpus — but throughput is bounded by the
@@ -156,9 +204,23 @@ crash and a hang alike for L3 and for the kernel-view preservation check.
 
 ## Findings so far
 
-The seed pass reaches ~1983 edges, and a 25-iteration run produces 36 corpus
-entries and 9 distinct findings. Triaged against real Linux on the server's own
-kernel, they come out as:
+The last campaign to finish (v4, 393 iterations, old engine + old seed + old
+corpus) kept 23 corpus entries, reached a union of 2735 edges and produced 4
+distinct findings, no hangs. None of those four was a new kernel bug:
+`unlinkat:14:22`, `setxattr:2:95` and `getxattr:61:14` are all EINVAL/EFAULT
+noise on bad pointers.
+
+The v5 campaign now running swapped in the path pool, the v2 seed and a matching
+corpus. At iteration 228 it keeps 26 entries, has reached a union of **3485**
+edges and 8 distinct findings, still no hangs — 750 more edges than v4 managed
+in its full 393, and the noise has been replaced by signal: 5 of the 8 are L3
+integrity findings (a size mismatch on `/d1/a_ro`, paths that exist but the
+model did not predict, such as `/many/n1/a`), which is what a path argument that
+genuinely resolves looks like. The rest are L2 errno divergences such as
+`fallocate:9:22` (expects `EBADF`, gets `EINVAL`) and `removexattr:61:1`
+(expects `ENODATA`, gets `EPERM`).
+
+### Two confirmed kernel bugs
 
 **One confirmed kernel bug, already known:** `openat:21:13` — a directory opened
 for writing where Linux returns `EISDIR` and Asterinas returns `EACCES` — the
@@ -170,11 +232,11 @@ from the corpus entry that produced it. The `*xattr` syscalls parse and
 namespace-check the attribute name *before* resolving the path, so a missing
 path combined with a name in no namespace reports `EOPNOTSUPP` where Linux
 reports `ENOENT` — the path is never reached. Same class as the `openat` one.
-Report and patch: `../github_issue_xattr_name_before_path.md` and
-`../asterafl_xattr_order.patch` (verified to apply with `git apply --check`).
+Report and patch: `../docs/github_issue_xattr_name_before_path.md` and
+`../docs/asterafl_xattr_order.patch` (verified to apply with `git apply --check`).
 Not applied here: rebuilding the kernel is out of scope for the fuzzer.
 
-**Seven findings that are the oracle's fault, not the kernel's.** The campaign's
+**Findings that are the oracle's fault, not the kernel's.** The campaign's
 loudest signal is a model defect. The model does not know that
 
 - an argument the mutator has put a *literal* in a pointer position is an

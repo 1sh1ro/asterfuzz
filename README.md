@@ -6,6 +6,8 @@ A test case here is **a syscall, not a byte blob**. A complete seed is an ext2
 image, mounted, then a sequence of raw syscalls executed against it. The fuzzer
 mutates both dimensions and judges the result on a real QEMU boot.
 
+> 中文版见 [README.zh-CN.md](README.zh-CN.md)
+
 ```
 engine/   Rust fuzzing engine (LibAFL 0.13). Mutations, corpus, coverage.
 oracle/   Python model + three-layer differential oracle. Also a standalone
@@ -49,6 +51,42 @@ is identical.
 Findings are deduplicated on a stable SHA1 key, so the same bug is reported
 once no matter which mutation reached it.
 
+## The path pool: following Hydra
+
+Every path argument the mutator emits is drawn from a path that **actually exists
+in the image**, rather than invented as a random name. This is Hydra's
+`src/istat/istat` step: mount the image, walk it, export it as a list of
+(path, type), and let the mutator fill path arguments from that list.
+
+`engine/src/image.rs` is the Rust version. It parses the seed image once at
+startup and hands back a pool partitioned by type — `dirs` / `non_dirs`,
+matching Hydra's `avail_dirs` / `avail_non_dirs`. `want_for` picks the partition
+per syscall the same way Hydra's mutator does: `getdents64` and `rmdir` draw a
+directory, `unlink` draws a non-directory, the creating calls alternate between
+an already-taken name and a fresh leaf under a real directory (Hydra's
+`rand_path()`).
+
+Why this matters is measured, not argued. Before the fix there were two
+independent defects stacked:
+
+The engine had **no path pool at all**. `pick_ref` filled a path position with a
+random integer 30% of the time and a random variable 70% of the time, so every
+newly inserted call hit whatever happened to be lying around. Real paths showed
+up in the corpus only because the 12 seed programs carried them and mutation
+happened to keep them.
+
+Worse, **the corpus and the image disagreed**. The programs in `-seeds` had been
+generated against `seed_ext2.img` while the campaign mounted a different image.
+The two share only `d1` and `lost+found`, so 66% of path arguments were stale
+names that exist only in the old image, 20% were invented, and only 12% were
+real.
+
+With both fixed, the same corpus is **76% real paths, 0% stale**.
+
+`oracle/mkseeds.py` generates the corpus from the image's own tree, which makes
+that directory a function of the image rather than an artefact that has to be
+kept in sync by hand.
+
 ## Running it
 
 The engine needs a built Asterinas image, an initramfs carrying `sysexec`, and
@@ -57,8 +95,13 @@ the coverage plugin:
 ```sh
 cd engine
 cargo build --release
-./target/release/asterafl -iso /path/to/asterfuzz.iso -oracle oracle_bridge.py
+./target/release/asterafl -seedimg /path/to/seed.img -seeds /path/to/corpus -oracle oracle_bridge.py
 ```
+
+`-seedimg` is worth its own note. It used to be a compile-time default, and the
+only symptom of it pointing at the wrong image was that the fixtures were built
+from the wrong one and the programs were judged against it too. The startup log
+now prints which file it read and how large a path pool came out of it.
 
 The oracle package runs standalone too, and can drive both dimensions without
 the Rust engine at all:
@@ -93,18 +136,24 @@ python tools/seedan.py seed_ext2_v2.img
 
 ## Status
 
-A 400-run campaign on the current seed finished with a 29-entry corpus, 8
-findings, and 2604 distinct edges, with no hangs.
+The last campaign to finish (v4, 393 iterations, old engine + old seed + old
+corpus) kept 23 corpus entries, reached a union of 2735 edges and produced 4
+distinct findings, with no hangs.
 
-The known next bottleneck is documented rather than hidden: the syscall
-programs use random paths, so 16 of 35 operations return `ENOENT` and the
-corpus barely reads the image. Perturbation and program barely overlap, and
-across seven distinct fixtures the union gains only ~20 edge slots over the
-pristine seed. Closing that means feeding real paths from the seed into the
-program generator's path-argument pool.
+The v5 campaign now running swapped in the path pool, the v2 seed and a matching
+corpus. Its seed pass alone reaches 2781 edges, already past what v4 managed in
+393 full iterations; at iteration 228 it stands at 26 entries, 3485 edges and 8
+findings. The findings are a different *kind*, too: 5 of the 8 are L3 integrity
+findings, where a path genuinely resolved and a syscall genuinely changed it and
+the model fell behind.
+
+The known next bottleneck is documented rather than hidden: every execution is a
+full QEMU boot, ~25 seconds, with no snapshot restore. See the throughput ceiling
+section of `engine/README.md`.
 
 `docs/DESIGN_AND_ROADMAP.md` covers the technical lineage from Hydra and LFUZZ,
 the full campaign data, and the planned diff-aware routing and snapshot work.
+`docs/` also carries the written-up xattr ordering bug and its patch.
 
 ## Note on configuration
 
