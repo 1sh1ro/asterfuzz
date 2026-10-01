@@ -133,7 +133,7 @@ impl SysMutator {
                     args.push(self.path_arg(rng, p, t.name));
                 }
                 ArgKind::Buf => {
-                    args.push(pick_ref(rng, p));
+                    args.push(pick_buf(rng, p));
                 }
             }
         }
@@ -297,7 +297,21 @@ impl SysMutator {
         // a random integer turns every *at call into EBADF, which again
         // reaches no filesystem code.
         let tmpl = self.table.get(nr);
-        let pinned = tmpl.map(|t| t.kinds.get(ai) == Some(&ArgKind::Const)).unwrap_or(false);
+        let kind = tmpl.and_then(|t| t.kinds.get(ai).copied());
+        // Two positions must not be re-pointed at an arbitrary variable.
+        //
+        // `Const` is the obvious one: AT_FDCWD is not a free choice, and
+        // turning it into a pointer to a path string turns every `*at` call
+        // into EBADF, which again reaches no filesystem code.
+        //
+        // `Flags` is the one that was actually costing coverage. A flag word
+        // read out of a STRING variable is ASCII, not a bitmask: `renameat2`
+        // was being called with flags = 0x35, which is the character '5', and
+        // `statx` with 0x0d00. Those are EINVAL, and EINVAL is a dead end --
+        // the call never reaches the syscall body. Measured over a 400-run
+        // campaign, EINVAL was 23% of every operation the guest executed, and
+        // this branch was the largest single source of it.
+        let pinned = matches!(kind, Some(ArgKind::Const) | Some(ArgKind::Flags));
         // A path position is re-pointed at another *real* path rather than at a
         // random variable. This is Hydra's `StatMutator::havoc`, and it is the
         // argument-class operator's whole contribution on filesystem calls:
@@ -318,8 +332,17 @@ impl SysMutator {
             // that was reading a constant starts reading a descriptor, and
             // descriptor-relative operations are where most of the kernel's
             // filesystem code lives.
-            35..=64 if !p.variables.is_empty() => {
-                let v = rng.random_range(0..p.variables.len()) as u32;
+            //
+            // A `Buf` position may only be pointed at a variable that is
+            // actually a buffer. Pointing an iovec argument at a path string
+            // makes the kernel read `{iov_base = "d1/a_ro", iov_len = 8}`,
+            // which is EINVAL -- the same dead end, reached more quietly.
+            35..=64 if !p.variables.is_empty() && !pinned => {
+                let v = if kind == Some(ArgKind::Buf) {
+                    pick_buf_index(rng, p)
+                } else {
+                    rng.random_range(0..p.variables.len()) as u32
+                };
                 p.syscalls[si].args[ai] = Arg::var(v);
                 MutationResult::Mutated
             }
@@ -367,19 +390,48 @@ fn pick_flags(rng: &mut impl Rng, gate: u64) -> i64 {
     if gate == 0 {
         return 0;
     }
-    // Walk the gate bit by bit and keep each with probability 1/2. Keeping the
-    // empty set in the distribution matters: for most of these tables "no flag"
-    // is the answer that reaches the most code.
-    let mut v: u64 = 0;
-    let mut b = gate;
-    while b != 0 {
-        let low = b & b.wrapping_neg();
-        if rng.random_bool(0.5) {
-            v |= low;
-        }
-        b &= b - 1;
+    // How many of the gate's bits to set.
+    //
+    // This used to keep each bit independently with probability 1/2, which
+    // makes the empty set a 1-in-2^n outcome and every *other* outcome a
+    // combination the table never promised was valid. `renameat2`'s gate is
+    // RENAME_NOREPLACE|RENAME_EXCHANGE|RENAME_WHITEOUT, and 5 of those 7
+    // subsets are combinations Linux rejects outright: WHITEOUT may not be
+    // combined with anything else. The gate is an OR of legal bits, not a
+    // claim that their subsets are legal.
+    //
+    // "No flag" is the answer that reaches the most code, so it is the modal
+    // outcome rather than the rarest, and the multi-bit cases stay in the
+    // distribution because the exclusive-combination rules differ per table
+    // and are not worth encoding here.
+    let bits = gate.count_ones() as usize;
+    let k = match rng.random_range(0..100u32) {
+        0..=49 => 0,
+        50..=79 => 1,
+        80..=94 => 2,
+        _ => 3,
     }
-    v as i64
+    .min(bits);
+    if k == 0 {
+        return 0;
+    }
+    let all: Vec<u64> = {
+        let mut v = Vec::with_capacity(bits);
+        let mut b = gate;
+        while b != 0 {
+            let low = b & b.wrapping_neg();
+            v.push(low);
+            b &= b - 1;
+        }
+        v
+    };
+    let mut chosen = all;
+    // Partial Fisher-Yates: keep the first k, shuffle the rest behind them.
+    for i in 0..k {
+        let j = i + rng.random_range(0..(chosen.len() - i));
+        chosen.swap(i, j);
+    }
+    chosen[..k].iter().fold(0u64, |acc, b| acc | b) as i64
 }
 
 /// Literals worth trying. Random integers alone almost always land on
@@ -403,6 +455,36 @@ fn pick_ref(rng: &mut impl Rng, p: &Prog) -> Arg {
         Arg::lit(pick_int(rng))
     } else {
         Arg::var(rng.random_range(0..p.variables.len()) as u32)
+    }
+}
+
+/// 0x02 is `STRING` in program.py's tag set -- the type every path, xattr name
+/// and xattr value carries. A `Buf` argument wants the opposite: an address the
+/// kernel can write a `struct iovec`, a `struct timespec` or a result buffer
+/// into.
+const T_STRING: u8 = 0x02;
+
+/// An index of a variable that is a buffer rather than a string.
+fn pick_buf_index(rng: &mut impl Rng, p: &Prog) -> u32 {
+    let bufs: Vec<u32> = (0..p.variables.len() as u32)
+        .filter(|&i| p.variables[i as usize].vtype != T_STRING)
+        .collect();
+    if bufs.is_empty() {
+        rng.random_range(0..p.variables.len()) as u32
+    } else {
+        bufs[rng.random_range(0..bufs.len())]
+    }
+}
+
+/// A `Buf` argument. Same shape as `pick_ref`, except that a string variable is
+/// only used when the program holds nothing else -- pointing a buffer argument
+/// at a path turns whatever the kernel writes there into garbage, and the call
+/// usually rejects it before it does any work.
+fn pick_buf(rng: &mut impl Rng, p: &Prog) -> Arg {
+    if p.variables.is_empty() || rng.random_bool(0.2) {
+        Arg::lit(pick_int(rng))
+    } else {
+        Arg::var(pick_buf_index(rng, p))
     }
 }
 

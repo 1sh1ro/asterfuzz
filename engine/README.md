@@ -136,8 +136,15 @@ success goes from 12.8% to 57.2%. See the path pool section of the top-level
 README for the full table.
 
 The remaining 23% of `EINVAL` is the next thing to clean up, and the path pool
-does not touch it: the mutator still drops random integer literals into pointer
-positions. That is an argument-mutator problem.
+does not touch it. Matching each EINVAL call back to its arguments found three
+mutator defects, all now fixed: `Flags` and `Const` positions no longer
+participate in the "point this argument at a different variable" operator (a
+flag word holding the address of a path string makes the kernel read ASCII as a
+bitmask — `renameat2` was getting flags = 0x35, the character `'5'`), `Buf`
+positions only draw non-string variables, and `pick_flags` no longer keeps each
+gate bit independently at probability 1/2, which made the empty set a 1-in-2^n
+outcome and every other outcome a combination the table never promised was
+valid. A gate is an OR of legal bits, not a claim that their subsets are.
 
 Not yet done is the other half of Hydra's design: its FD table partitioned by
 `fobj->type` into `active_file_fds` / `active_dir_fds`, dispatched at `open`.

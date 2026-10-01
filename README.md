@@ -104,10 +104,31 @@ The syscalls that dominate the log change with it: v4's top three are
 doomed to fail, while v5's are `openat` (1078), `fsync` (572), `fchmodat` (416)
 and `utimensat` (413), which are actually touching the filesystem.
 
-The remaining 23% of `EINVAL` is the next thing to clean up, and it is a
-different problem: the mutator drops random integer literals into pointer
-positions (the model has cases like `path = 4` and `dirfd = -8`). The path pool
-does not address that; the argument mutator has to.
+The remaining 23% of `EINVAL` is the next thing to clean up. Matching every
+EINVAL-returning call back to the arguments it was actually given names three
+specific defects, rather than one vague "the arguments are garbage":
+
+**`Flags` positions were being re-pointed at an arbitrary variable.** The
+"point this argument at a different variable" operator did not distinguish
+argument kinds, so a flag word ended up holding the address of a path string
+and the kernel read ASCII as a bitmask — `renameat2` was called with flags =
+0x35, which is the character `'5'`, and `statx` with 0x0d00. That is EINVAL,
+and EINVAL is a dead end: the call never reaches the syscall body.
+
+**`Buf` positions had the same problem**, path strings included, so
+`readv(fd, <address of "d1/a_rw">, 64)` made the kernel read
+`{iov_base = "d1/a_rw", iov_len = 8}`.
+
+**`pick_flags` kept each gate bit independently with probability 1/2.** That
+makes the empty set a 1-in-2^n outcome and every other outcome a combination
+the table never promised was valid. `renameat2`'s gate is
+`NOREPLACE|EXCHANGE|WHITEOUT`, and 5 of its 7 subsets are combinations Linux
+rejects outright (`WHITEOUT` may not be combined with anything else). A gate is
+an OR of legal bits; it is not a claim that their subsets are legal.
+
+All three are fixed: `Flags` and `Const` positions no longer participate in the
+re-point operator, `Buf` positions only draw non-string variables, and the empty
+set is now the modal outcome of `pick_flags` rather than the rarest.
 
 `oracle/mkseeds.py` generates the corpus from the image's own tree, which makes
 that directory a function of the image rather than an artefact that has to be
