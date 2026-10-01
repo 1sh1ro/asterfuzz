@@ -121,6 +121,13 @@ AT_FLAGS = [
     ("AT_SYMLINK_FOLLOW", 0x400), ("AT_EMPTY_PATH", 0x1000),
     ("AT_NO_AUTOMOUNT", 0x800),
 ]
+# AT_REMOVEDIR belongs to unlinkat and to nothing else. Its value, 0x200, is a
+# perfectly ordinary bit across the rest of the *at namespace, so a call that
+# draws from the general table picks it up as though it meant something else --
+# and `fchmodat`, `fchownat`, `linkat` and `statx` all reject it with EINVAL
+# before they touch the path at all. Those four draw from this table instead,
+# which is the general one minus that bit.
+AT_FLAGS_NO_RM = [t for t in AT_FLAGS if t[0] != "AT_REMOVEDIR"]
 # renameat2's flags argument has its own tiny namespace, and it is NOT the AT_*
 # namespace. The kernel accepts only these bits, and every other value is
 # EINVAL. Drawing from AT_FLAGS here hands the generator values like
@@ -209,7 +216,8 @@ class ArgSpec:
 
 
 _TABLES = {
-    "O_FLAGS": O_FLAGS, "AT_FLAGS": AT_FLAGS, "RENAME_FLAGS": RENAME_FLAGS,
+    "O_FLAGS": O_FLAGS, "AT_FLAGS": AT_FLAGS,
+    "AT_FLAGS_NO_RM": AT_FLAGS_NO_RM, "RENAME_FLAGS": RENAME_FLAGS,
     "WHENCE": WHENCE,
     "ACCESS_MODE": ACCESS_MODE, "FALLOC_MODE": FALLOC_MODE,
     "UTIME_FLAGS": UTIME_FLAGS, "MKNOD_MODE": MKNOD_MODE,
@@ -246,14 +254,14 @@ def _add(spec):
 
 
 # namespace operations -------------------------------------------------------
-_add(_sc("mkdirat", [ArgSpec("dirfd", "CONST", value=-100),
+_add(_sc("mkdirat", [ArgSpec("dirfd", "DIRFD"),
                      ArgSpec("path", "PATH"),
                      ArgSpec("mode", "MODE")], namespace=True))
 _add(_sc("unlinkat", [ArgSpec("dirfd", "CONST", value=-100),
                       ArgSpec("path", "PATH"),
                       ArgSpec("flags", "TABLE", table="AT_FLAGS")],
          namespace=True))
-_add(_sc("renameat2", [ArgSpec("olddirfd", "CONST", value=-100),
+_add(_sc("renameat2", [ArgSpec("olddirfd", "DIRFD"),
                        ArgSpec("oldpath", "PATH"),
                        ArgSpec("newdirfd", "CONST", value=-100),
                        ArgSpec("newpath", "PATH"),
@@ -263,10 +271,10 @@ _add(_sc("linkat", [ArgSpec("olddirfd", "CONST", value=-100),
                     ArgSpec("oldpath", "PATH"),
                     ArgSpec("newdirfd", "CONST", value=-100),
                     ArgSpec("newpath", "PATH_NEW"),
-                    ArgSpec("flags", "TABLE", table="AT_FLAGS")],
+                    ArgSpec("flags", "TABLE", table="AT_FLAGS_NO_RM")],
          namespace=True))
 _add(_sc("symlinkat", [ArgSpec("target", "PATH"),
-                       ArgSpec("newdirfd", "CONST", value=-100),
+                       ArgSpec("newdirfd", "DIRFD"),
                        ArgSpec("newpath", "PATH_NEW")], namespace=True))
 _add(_sc("mknodat", [ArgSpec("dirfd", "CONST", value=-100),
                      ArgSpec("path", "PATH_NEW"),
@@ -318,12 +326,12 @@ _add(_sc("readlinkat", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
 _add(_sc("fchmod", [ArgSpec("fd", "FD_ANY"), ArgSpec("mode", "MODE")]))
 _add(_sc("fchmodat", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
                       ArgSpec("mode", "MODE"), ArgSpec("flags", "TABLE",
-                                                        table="AT_FLAGS")]))
+                                                        table="AT_FLAGS_NO_RM")]))
 _add(_sc("fchown", [ArgSpec("fd", "FD_ANY"), ArgSpec("uid", "UID"),
                     ArgSpec("gid", "UID")]))
 _add(_sc("fchownat", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
                       ArgSpec("uid", "UID"), ArgSpec("gid", "UID"),
-                      ArgSpec("flags", "TABLE", table="AT_FLAGS")]))
+                      ArgSpec("flags", "TABLE", table="AT_FLAGS_NO_RM")]))
 _add(_sc("utimensat", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
                        ArgSpec("times", "TIMES"),
                        ArgSpec("flags", "TABLE", table="UTIME_FLAGS")]))
@@ -333,7 +341,7 @@ _add(_sc("utimensat", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
 # call whose path had already resolved. The buffer is 256 bytes, which is
 # sizeof(struct statx).
 _add(_sc("statx", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
-                   ArgSpec("flags", "TABLE", table="AT_FLAGS"),
+                   ArgSpec("flags", "TABLE", table="AT_FLAGS_NO_RM"),
                    ArgSpec("mask", "CONST", value=0x7ff),
                    ArgSpec("buf", "STATXBUF")], ret="count"))
 _add(_sc("faccessat2", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),

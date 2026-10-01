@@ -105,8 +105,16 @@ move where a return value lands.
 Inserted calls come from the template table rather than being random, because a
 call with random integers dies in argument validation and never reaches a
 filesystem. `Const` positions keep their pinned value (`AT_FDCWD` is not a free
-choice) and `Flags` positions draw a random subset of the table's legal bits —
-including the empty set, which is the most common correct answer.
+choice) and `Flags` positions draw from the table's legal bits, with the empty
+set as the modal outcome — "no flag" is the answer that reaches the most code.
+
+A flag table is not always a set of independent switches, and drawing a subset
+as if it were produces words the kernel rejects before it does any work. The
+table's sixth column says which shape each one is, because only the generator
+knows: `E` for a table whose entries are alternatives (`a whence of
+SEEK_SET|SEEK_END` is not two whences; `mknodat` wants exactly one file-type
+bit), `L` for a table whose low three bits are alternatives and whose other
+bits are independent (`O_ACCMODE`), `0` for the ordinary case.
 
 The table is generated from `syscalls.py` by `../_dumpsys.py`, not retyped in
 Rust, so the generator and the mutator cannot disagree about which argument
@@ -146,9 +154,25 @@ gate bit independently at probability 1/2, which made the empty set a 1-in-2^n
 outcome and every other outcome a combination the table never promised was
 valid. A gate is an OR of legal bits, not a claim that their subsets are.
 
-Not yet done is the other half of Hydra's design: its FD table partitioned by
-`fobj->type` into `active_file_fds` / `active_dir_fds`, dispatched at `open`.
-That is next.
+### The descriptor table
+
+The other half of Hydra's design is its FD table, partitioned by `fobj->type`
+into `active_file_fds` / `active_dir_fds` and dispatched at `open`. `FdTable` in
+`mutator.rs` is that: the program is replayed, each `openat` that lands a
+descriptor into a variable is recorded in the file or the directory partition
+according to the kind of the path it opened, and a `close` that lands on a real
+descriptor ends its life.
+
+This was not a refinement. The syscall table collapsed `FD_FILE`, `FD_DIR`,
+`FD_ANY` and `DIRFD` all into "some other kind", so `read(fd, ...)`, `fsync(fd)`
+and `getdents64(fd, ...)` were handed a random integer and died in argument
+validation. Descriptor-relative operations are where most of the filesystem
+code lives, and none of it was being reached.
+
+`DIRFD` is a kind of its own rather than a constant because the two are not
+interchangeable: a relative path resolved against a real directory descriptor
+reaches dentry lookup on a *different* parent than `AT_FDCWD` does, and that is
+the only way at a subtree no absolute path in the pool names.
 
 ## Running it
 

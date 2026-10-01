@@ -18,10 +18,10 @@ use libafl::mutators::{MutationResult, Mutator};
 use libafl_bolts::Named;
 use rand::Rng;
 
-use crate::image::{PathPool, Want};
+use crate::image::{pick_from, PathPool, Want};
 use crate::input::SysInput;
 use crate::prog::{Arg, Prog, Sc, Var};
-use crate::syscalls::{ArgKind, SysTable};
+use crate::syscalls::{ArgKind, Excl, SysTable};
 
 pub struct SysMutator {
     table: SysTable,
@@ -114,6 +114,9 @@ impl SysMutator {
         let mut args = Vec::with_capacity(t.kinds.len());
         let mut ci = 0usize;
         let mut gi = 0usize;
+        // Built from the program as it stands *before* this call goes in, so an
+        // inserted call can only use descriptors the earlier calls opened.
+        let fds = build_fd_table(&self.table, self.pool.as_ref(), p);
         for k in &t.kinds {
             match k {
                 ArgKind::Const => {
@@ -122,8 +125,9 @@ impl SysMutator {
                 }
                 ArgKind::Flags => {
                     let gate = t.gates.get(gi).copied().unwrap_or(0);
+                    let excl = t.excl.get(gi).copied().unwrap_or(Excl::Any);
                     gi += 1;
-                    args.push(Arg::lit(pick_flags(rng, gate)));
+                    args.push(Arg::lit(pick_flags(rng, gate, excl)));
                 }
                 ArgKind::Int => {
                     let v = pick_int(rng);
@@ -134,6 +138,9 @@ impl SysMutator {
                 }
                 ArgKind::Buf => {
                     args.push(pick_buf(rng, p));
+                }
+                ArgKind::FdFile | ArgKind::FdDir | ArgKind::FdAny | ArgKind::DirFd => {
+                    args.push(fd_arg(rng, &fds, *k));
                 }
             }
         }
@@ -333,13 +340,25 @@ impl SysMutator {
             // descriptor-relative operations are where most of the kernel's
             // filesystem code lives.
             //
-            // A `Buf` position may only be pointed at a variable that is
-            // actually a buffer. Pointing an iovec argument at a path string
-            // makes the kernel read `{iov_base = "d1/a_ro", iov_len = 8}`,
-            // which is EINVAL -- the same dead end, reached more quietly.
+            // The variable still has to be one of a kind the position can
+            // accept. A `Buf` position pointed at a path string makes the
+            // kernel read `{iov_base = "d1/a_rw", iov_len = 8}`, which is
+            // EINVAL -- the same dead end, reached more quietly -- and a
+            // descriptor position pointed at anything but a live descriptor is
+            // EBADF.
             35..=64 if !p.variables.is_empty() && !pinned => {
-                let v = if kind == Some(ArgKind::Buf) {
+                let want = kind.unwrap_or(ArgKind::Int);
+                let v = if want == ArgKind::Buf {
                     pick_buf_index(rng, p)
+                } else if want.is_fd() {
+                    let fds = build_fd_table(&self.table, self.pool.as_ref(), p);
+                    match fds.pick(want, rng) {
+                        Some(v) => v,
+                        // Nothing live to point at. Skipping is the honest
+                        // answer: the alternative is a stale integer, which is
+                        // EBADF and costs a 25-second boot to learn nothing.
+                        None => return MutationResult::Skipped,
+                    }
                 } else {
                     rng.random_range(0..p.variables.len()) as u32
                 };
@@ -386,7 +405,7 @@ impl<S> Mutator<SysInput, S> for SysMutator {
     }
 }
 
-fn pick_flags(rng: &mut impl Rng, gate: u64) -> i64 {
+fn pick_flags(rng: &mut impl Rng, gate: u64, excl: Excl) -> i64 {
     if gate == 0 {
         return 0;
     }
@@ -401,9 +420,7 @@ fn pick_flags(rng: &mut impl Rng, gate: u64) -> i64 {
     // claim that their subsets are legal.
     //
     // "No flag" is the answer that reaches the most code, so it is the modal
-    // outcome rather than the rarest, and the multi-bit cases stay in the
-    // distribution because the exclusive-combination rules differ per table
-    // and are not worth encoding here.
+    // outcome rather than the rarest.
     let bits = gate.count_ones() as usize;
     let k = match rng.random_range(0..100u32) {
         0..=49 => 0,
@@ -424,6 +441,30 @@ fn pick_flags(rng: &mut impl Rng, gate: u64) -> i64 {
             b &= b - 1;
         }
         v
+    };
+    // `Excl::One`: the whole table is one-of-N, so at most one bit total.
+    // `Excl::Low3`: the low three bits are one-of-N and everything above them
+    // is independent -- O_ACCMODE is the only one, and O_WRONLY|O_RDWR is an
+    // invalid word rather than two open modes.
+    let v = match excl {
+        Excl::One => {
+            let b = all[rng.random_range(0..all.len())];
+            return b as i64;
+        }
+        Excl::Low3 => {
+            let (low3, rest): (Vec<u64>, Vec<u64>) =
+                all.iter().partition(|b| **b < 8);
+            let mut v = 0u64;
+            if !low3.is_empty() && rng.random_bool(0.6) {
+                v |= low3[rng.random_range(0..low3.len())];
+            }
+            let n = rng.random_range(0..(rest.len() + 1).min(3));
+            for i in 0..n {
+                v |= rest[i];
+            }
+            return v as i64;
+        }
+        Excl::Any => {}
     };
     let mut chosen = all;
     // Partial Fisher-Yates: keep the first k, shuffle the rest behind them.
@@ -542,3 +583,140 @@ fn want_for(name: &str, rng: &mut impl Rng) -> Want {
     }
 }
 
+
+// --- the descriptor table ---------------------------------------------------
+
+/// Live descriptors a program holds, partitioned the way Hydra partitions its
+/// `active_file_fds` / `active_dir_fds`.
+///
+/// This is Hydra's `Program::add_file` / `remove_file`, replayed. Without it the
+/// mutator has no way to hand a `read`, a `fsync` or a `getdents64` anything
+/// but an integer, and every one of those calls dies in argument validation
+/// having reached no filesystem at all. It is also why `DirFd` is worth its own
+/// kind: a relative path resolved against a real directory descriptor reaches
+/// a different parent than AT_FDCWD does, which is the only way at a subtree
+/// that no absolute path in the pool names.
+#[derive(Clone, Debug, Default)]
+pub struct FdTable {
+    /// Variable indices holding a descriptor on a non-directory.
+    pub file: Vec<u32>,
+    /// Variable indices holding a descriptor on a directory.
+    pub dir: Vec<u32>,
+}
+
+impl FdTable {
+    pub fn is_empty(&self) -> bool {
+        self.file.is_empty() && self.dir.is_empty()
+    }
+
+    /// One of `self`, chosen for a position that wants `want`.
+    ///
+    /// The fallbacks mirror `PathPool::pick`: a position asking for a directory
+    /// descriptor and finding none takes a file descriptor, because a program
+    /// that only ever opened files should still emit descriptor-taking calls,
+    /// and the resulting `ENOTDIR` is a real answer from a real code path. It
+    /// is strictly better than the integer that used to go there.
+    pub fn pick(&self, want: ArgKind, r: &mut impl Rng) -> Option<u32> {
+        let order: &[&Vec<u32>] = match want {
+            ArgKind::FdDir => &[&self.dir, &self.file],
+            ArgKind::FdFile => &[&self.file, &self.dir],
+            // FdAny and DirFd both fall through to the union: for FdAny the
+            // order does not matter, and for DirFd the caller decides whether
+            // AT_FDCWD is the better answer.
+            _ => &[],
+        };
+        for v in order {
+            if let Some(i) = pick_from(v, r) {
+                return Some(i);
+            }
+        }
+        let both: Vec<u32> = self.file.iter().chain(self.dir.iter()).copied().collect();
+        pick_from(&both, r)
+    }
+
+    fn remove(&mut self, var: u32) {
+        self.file.retain(|&v| v != var);
+        self.dir.retain(|&v| v != var);
+    }
+
+    fn add(&mut self, var: u32, is_dir: bool) {
+        self.remove(var);
+        if is_dir {
+            self.dir.push(var);
+        } else {
+            self.file.push(var);
+        }
+    }
+}
+
+/// Replay `p` and work out which variables hold live descriptors.
+///
+/// Only `openat` is treated as producing one, because it is the only call in
+/// the table that opens a path and returns a descriptor; `dup` is not in the
+/// table. An `openat` whose path is not a pool path -- a freshly invented name,
+/// or one this round already created -- is recorded as a non-directory, which
+/// is the common case and the one that matters for the file-descriptor
+/// partition.
+fn build_fd_table(table: &SysTable, pool: Option<&PathPool>, p: &Prog) -> FdTable {
+    let mut fds = FdTable::default();
+    for sc in &p.syscalls {
+        let Some(t) = table.get(sc.nr) else { continue };
+        match t.name {
+            "openat" => {
+                if sc.ret_index < 0 {
+                    continue;
+                }
+                // openat(dirfd, path, flags, mode): the path is argument 1.
+                let is_dir = sc
+                    .args
+                    .get(1)
+                    .filter(|a| a.is_variable != 0)
+                    .and_then(|a| p.variables.get(a.payload as usize))
+                    .map(|v| str_of(v))
+                    .and_then(|s| pool.and_then(|pl| pl.kind_of(&s)))
+                    .map_or(false, |k| k == crate::image::Kind::Dir);
+                fds.add(sc.ret_index as u32, is_dir);
+            }
+            // Hydra never closes, so its table only grows. A `close` that
+            // lands on a real descriptor does end its life, and pretending
+            // otherwise would hand later calls a descriptor the kernel has
+            // already released -- which is EBADF, again a dead end.
+            "close" => {
+                if let Some(a) = sc.args.first() {
+                    if a.is_variable != 0 {
+                        fds.remove(a.payload as u32);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fds
+}
+
+/// A string variable's value, with its terminating NUL removed.
+fn str_of(v: &Var) -> String {
+    let bytes = &v.value;
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// `AT_FDCWD`, which is what `DirFd` resolves to when no directory descriptor
+/// is worth using. The same value the Python generator emits.
+const AT_FDCWD: i64 = -100;
+
+/// An argument naming a descriptor.
+fn fd_arg(rng: &mut impl Rng, fds: &FdTable, want: ArgKind) -> Arg {
+    // A `DirFd` position is a genuine choice between the cwd and a real
+    // directory descriptor, and AT_FDCWD is the more common correct answer, so
+    // it stays the modal one. The rest are always a descriptor: there is no
+    // sensible constant to fall back on, and a stale integer is worse than
+    // either real answer.
+    if want == ArgKind::DirFd && (fds.dir.is_empty() || rng.random_bool(0.5)) {
+        return Arg::lit(AT_FDCWD);
+    }
+    match fds.pick(want, rng) {
+        Some(v) => Arg::var(v),
+        None => Arg::lit(AT_FDCWD),
+    }
+}

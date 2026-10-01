@@ -138,9 +138,18 @@ impl PathPool {
         }
         None
     }
+
+    /// What a path in the pool is, for the FD table's benefit.
+    ///
+    /// Linear rather than a `HashMap` because it is consulted once per `openat`
+    /// in a replayed program -- a few dozen times -- and scanning 111 entries
+    /// costs less than building a map would.
+    pub fn kind_of(&self, path: &str) -> Option<Kind> {
+        self.objs.iter().find(|o| o.path == path).map(|o| o.kind)
+    }
 }
 
-fn pick_from(v: &[u32], r: &mut impl Rng) -> Option<u32> {
+pub(crate) fn pick_from(v: &[u32], r: &mut impl Rng) -> Option<u32> {
     if v.is_empty() {
         None
     } else {

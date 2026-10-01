@@ -21,6 +21,30 @@ pub enum ArgKind {
     Int,
     /// A buffer or timespec reference.
     Buf,
+    /// A live descriptor opened on a non-directory.
+    FdFile,
+    /// A live descriptor opened on a directory.
+    FdDir,
+    /// Any live descriptor.
+    FdAny,
+    /// `AT_FDCWD`, or occasionally a live directory descriptor.
+    ///
+    /// A separate kind from `Const` because the two are not interchangeable: a
+    /// relative path resolved against a real directory descriptor reaches
+    /// dentry lookup on a *different* parent than AT_FDCWD does, and that is
+    /// the only way to reach a subtree by a name that is not spelled out in
+    /// full.
+    DirFd,
+}
+
+impl ArgKind {
+    /// Whether this position wants a descriptor rather than a value.
+    pub fn is_fd(self) -> bool {
+        matches!(
+            self,
+            ArgKind::FdFile | ArgKind::FdDir | ArgKind::FdAny | ArgKind::DirFd
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -32,6 +56,29 @@ pub struct SysTmpl {
     pub consts: Vec<i64>,
     /// The OR of every legal bit, for each `Flags` position, in order.
     pub gates: Vec<u64>,
+    /// One `Excl` per `Flags` position, in order.
+    ///
+    /// Not every flag table is a set of independent switches, and a subset
+    /// draw over one that is not produces words the kernel rejects before it
+    /// does any work. This is the one piece of per-table knowledge the wire
+    /// format has to carry, because only the generator knows the difference.
+    pub excl: Vec<Excl>,
+}
+
+/// How a flag table's bits may be combined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Excl {
+    /// Any subset. The usual case.
+    Any,
+    /// At most one of the low three bits; the rest are independent.
+    ///
+    /// `O_ACCMODE` is the only one of these: `O_WRONLY | O_RDWR` is not two
+    /// open modes, it is an invalid word.
+    Low3,
+    /// The whole table is one-of-N.
+    ///
+    /// A `whence` of `SEEK_SET | SEEK_END` is not two whences.
+    One,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -58,17 +105,34 @@ impl SysTable {
                     b't' => ArgKind::Flags,
                     b'p' => ArgKind::Path,
                     b'b' => ArgKind::Buf,
+                    b'f' => ArgKind::FdFile,
+                    b'd' => ArgKind::FdDir,
+                    b'a' => ArgKind::FdAny,
+                    b'D' => ArgKind::DirFd,
                     _ => ArgKind::Int,
                 })
                 .collect();
             let consts = split_i64(f.get(3).copied().unwrap_or(""));
             let gates = split_gates(f.get(4).copied().unwrap_or(""));
+            let excl: Vec<Excl> = f
+                .get(5)
+                .copied()
+                .unwrap_or("")
+                .split(',')
+                .filter(|x| !x.is_empty())
+                .map(|x| match x {
+                    "E" => Excl::One,
+                    "L" => Excl::Low3,
+                    _ => Excl::Any,
+                })
+                .collect();
             tmpls.push(SysTmpl {
                 nr: f[0].parse().map_err(|_| format!("{path}:{}: bad nr", ln + 1))?,
                 name: Box::leak(f[1].to_string().into_boxed_str()),
                 kinds,
                 consts,
                 gates,
+                excl,
             });
         }
         Ok(SysTable { tmpls })
