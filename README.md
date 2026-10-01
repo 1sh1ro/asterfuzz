@@ -454,6 +454,12 @@ observation point, with survival, on-disk-aftermath, leak and oops-storm
 verdicts on what the panic leaves behind. Supporting proposals cover
 panic-site inventory as a second coverage metric, failure atomicity, the
 errno-mapping matrix, resource census and hang triage.
+`docs/PILOT_PROPOSAL.md` (Chinese) is the full proposal written for the
+Asterinas pilot program: the filesystem-fuzzing background with readings of
+Janus (S&P '19) and Hydra (SOSP '19), the migration engineering inventory with
+an honest comparison against both, the measured bugs and coverage, and a
+tiered CI/CD design (differential canary + known-divergence registry +
+incremental corpus) that never runs a full campaign on the per-commit path.
 `docs/` also carries four written-up kernel bugs with reproducers, plus the patch
 for one of them: the GPT partition parser panics, `fallocate` returning success
 on ext2, `removexattr` mishandling POSIX ACL names, and the xattr name-before-path

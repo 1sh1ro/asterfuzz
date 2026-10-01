@@ -251,6 +251,8 @@ v8 从两个方向撞上了同一个 bug，而它的两条 `fallocate` 发现项
 
 [docs/ORACLE_DESIGN.md](docs/ORACLE_DESIGN.md) 回答另一个问题：**测 Rust 内核，判定层该怎么设计**。主打提案瞄准一个 C 内核根本做不出的承诺：Asterinas 源码里有一套完整的按线程 panic 恢复机器（每个用户任务都包在 `catch_panics_as_oops` 里），但开关 `PANIC_ON_OOPS` 硬编码为关——把它打开，panic 就从"整轮报废的终点"变成"观察点"，配幸存性、盘上善后、泄漏、oops 风暴四类判据。配套提案：panic 位点清单（第二覆盖率）、失败原子性、errno 映射矩阵、资源普查、挂起分诊，附完整架构图和实施顺序。
 
+[docs/PILOT_PROPOSAL.md](docs/PILOT_PROPOSAL.md) 是提交给星绽领航计划的完整方案：文件系统模糊测试背景（Janus S&P'19 / Hydra SOSP'19 两篇论文的解读）、迁移到 Rust 内核的工程清单与对比、已实证的 bug 与覆盖率数字、以及一套不必每次提交全量跑的 CI/CD 分层设计（差分金丝雀 + 已知分歧清单 + 增量语料库）。
+
 `docs/` 里还放着四个已写成报告的内核 bug（各自带复现方法，其中一个还带补丁）：GPT 分区解析 panic、ext2 上 `fallocate` 返回成功、`removexattr` 对 POSIX ACL 名字处理有误、以及 xattr 名字先于路径的顺序 bug。
 
 `oracle/_fallocate_check.py` 是模型判错某个系统调用时值得照搬的做法：把对照内核在整个输入空间上跑一遍，而不是只跑你恰好想得到的那几个用例，把答案抄进检查里，再把这个检查放进仓库。
