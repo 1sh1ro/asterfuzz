@@ -131,6 +131,21 @@ impl QemuExec {
         let mut data = blob.to_vec();
         let pad = (512 - data.len() % 512) % 512;
         data.resize(data.len() + pad, 0);
+        // Sector alignment is necessary but not sufficient. The block layer
+        // parses a GPT header, which lives in LBA 1, before the device is
+        // handed to the rootfs -- so an image of one sector or less makes that
+        // read land past the end of the device. Asterinas answers
+        // InvalidArgs there and parse_gpt unwraps it
+        // (kernel/core/comps/block/src/partition.rs:214), so the guest panics
+        // during boot, never reaches sysexec, and the run scores as a 0-edge
+        // success. A mutator that strips ops can produce a blob this small,
+        // which is how v6 aborted with three consecutive launch failures.
+        // 4 KiB is the smallest size that is both a sector multiple and
+        // comfortably past the two-sector minimum.
+        const MIN_WORKLOAD_BYTES: usize = 4096;
+        if data.len() < MIN_WORKLOAD_BYTES {
+            data.resize(MIN_WORKLOAD_BYTES, 0);
+        }
         std::fs::write(&self.cfg.workload_image, data)
     }
 
@@ -167,6 +182,23 @@ impl QemuExec {
                 "qemu produced no console output (exit {:?}, {:.2}s) -- \
                  another qemu holding the images, or a bad image path",
                 status, dur
+            ));
+        }
+        // A panic before [SXBOOT] is a boot that never ran, not a syscall
+        // finding: the guest died in device init, so there is no workload to
+        // attribute it to. Left alone it scores as a 0-edge success and
+        // quietly dilutes the corpus -- and the same check would also hide a
+        // genuine L1 crash the moment one happened after [SXBOOT] instead.
+        if !timed_out && console.contains("Uncaught panic") && !console.contains("[SXBOOT]") {
+            let line = console
+                .lines()
+                .find(|l| l.contains("Uncaught panic"))
+                .unwrap_or("panic");
+            return Err(format!(
+                "guest panicked before [SXBOOT] (exit {:?}, {:.2}s): {}",
+                status,
+                dur,
+                line.trim()
             ));
         }
         let edges = if self.use_cov && self.cfg.cov_shm.exists() {
