@@ -127,7 +127,33 @@ impl SysMutator {
                     let gate = t.gates.get(gi).copied().unwrap_or(0);
                     let excl = t.excl.get(gi).copied().unwrap_or(Excl::Any);
                     gi += 1;
-                    args.push(Arg::lit(pick_flags(rng, gate, excl)));
+                    let mut f = pick_flags(rng, gate, excl);
+                    // O_NONBLOCK is forced onto every open. The seed image
+                    // carries two FIFOs (d1/fifo, d2/sub/fifo2), and a FIFO
+                    // opened O_RDONLY or O_WRONLY without O_NONBLOCK blocks
+                    // until a peer opens the other end. Nothing ever does, so
+                    // the guest wedges there for the full boot timeout: v6b
+                    // spent 150s a run on that, a third of its iterations, and
+                    // recorded each one as a kernel hang. It is not one. Linux
+                    // blocks identically -- measured on the same image, the
+                    // same fifo, as the same uid:
+                    //
+                    //   O_RDONLY                 -> blocks
+                    //   O_WRONLY                 -> blocks
+                    //   O_RDONLY|O_NONBLOCK      -> fd, immediately
+                    //   O_RDWR                   -> fd, immediately
+                    //
+                    // so this is POSIX, and Asterinas is right to block.
+                    // Forcing the bit costs nothing on a regular file or a
+                    // directory, and it leaves the oracle's answer unchanged:
+                    // the model already answers a non-blocking open of a fifo
+                    // with a successful descriptor, which is what Linux
+                    // returns. 0o4000 is O_NONBLOCK; it does not overlap
+                    // O_ACCMODE in the low two bits.
+                    if t.nr == 257 || t.nr == 2 {
+                        f |= 0o4000;
+                    }
+                    args.push(Arg::lit(f));
                 }
                 ArgKind::Int => {
                     let v = pick_int(rng);
