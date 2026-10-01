@@ -18,13 +18,18 @@ use libafl::mutators::{MutationResult, Mutator};
 use libafl_bolts::Named;
 use rand::Rng;
 
+use crate::image::{PathPool, Want};
 use crate::input::SysInput;
-use crate::prog::{Arg, Sc};
+use crate::prog::{Arg, Prog, Sc, Var};
 use crate::syscalls::{ArgKind, SysTable};
 
 pub struct SysMutator {
     table: SysTable,
     inserts: Vec<usize>,
+    /// Paths that really exist in the frozen seed image, partitioned by type.
+    /// `None` only when the seed could not be parsed, in which case the
+    /// mutator falls back to inventing names and says so.
+    pool: Option<PathPool>,
     /// Structural mutations are the rarer, higher-leverage ones; weighting
     /// them at ~50% means an argument tweak and a sequence edit get comparable
     /// numbers of attempts, which matches how often each is what changes the
@@ -35,16 +40,22 @@ pub struct SysMutator {
 }
 
 impl SysMutator {
-    pub fn new(table: SysTable, max_ops: usize) -> Self {
+    pub fn new(table: SysTable, max_ops: usize, pool: Option<PathPool>) -> Self {
         let inserts = table.path_touching();
         SysMutator {
             table,
             inserts,
+            pool,
             p_structural: 0.5,
             max_ops,
             name: Cow::from("sysmut"),
         }
     }
+
+    pub fn pool_len(&self) -> usize {
+        self.pool.as_ref().map_or(0, |p| p.len())
+    }
+
 
     /// Structural class: insert, delete, split, duplicate, move.
     fn structural(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
@@ -72,12 +83,34 @@ impl SysMutator {
         MutationResult::Mutated
     }
 
+    /// Creating calls are the exception to "name something that exists": half
+    /// the time an `openat` with `O_CREAT`, a `mkdirat` or a `symlinkat`
+    /// wants a *free* name, and a pool entry would turn every one of them into
+    /// `EEXIST`. Hydra's `rand_path()` splits the difference -- the parent is
+    /// a real directory, only the leaf is new -- so a fresh name still tests
+    /// the create path rather than the lookup.
+    fn fresh_path(&self, rng: &mut impl Rng, p: &mut Prog) -> Arg {
+        let Some(pool) = &self.pool else { return pick_ref(rng, p) };
+        let Some(dir) = pool.pick(Want::Dir, rng) else { return pick_ref(rng, p) };
+        let mut name = String::with_capacity(8);
+        const ALPHA: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        for _ in 0..8 {
+            name.push(ALPHA[rng.random_range(0..ALPHA.len())] as char);
+        }
+        Arg::var(intern(p, &format!("{}/{}", dir.path, name)))
+    }
+
+
     /// A call whose arguments respect the template's fixed positions.
     ///
     /// `Const` positions keep their value (AT_FDCWD is not a free choice), and
     /// `Flags` positions get a random legal subset -- including the empty set,
     /// because "no flag" is the most common correct answer for most of them.
-    fn build_call(&self, rng: &mut impl Rng, t: &crate::syscalls::SysTmpl, p: &Prog) -> Sc {
+    ///
+    /// Takes `&mut Prog` because a `Path` position now materialises a variable
+    /// holding a real image path rather than pointing at whatever integer or
+    /// unrelated variable happened to be lying around.
+    fn build_call(&self, rng: &mut impl Rng, t: &crate::syscalls::SysTmpl, p: &mut Prog) -> Sc {
         let mut args = Vec::with_capacity(t.kinds.len());
         let mut ci = 0usize;
         let mut gi = 0usize;
@@ -96,13 +129,39 @@ impl SysMutator {
                     let v = pick_int(rng);
                     args.push(Arg::lit(v));
                 }
-                ArgKind::Path | ArgKind::Buf => {
+                ArgKind::Path => {
+                    args.push(self.path_arg(rng, p, t.name));
+                }
+                ArgKind::Buf => {
                     args.push(pick_ref(rng, p));
                 }
             }
         }
         Sc::new(t.nr, args)
     }
+
+    /// An argument naming a path that exists in the image.
+    ///
+    /// The partition is chosen per syscall the way Hydra chooses between
+    /// `avail_files` / `avail_dirs` / `avail_non_dirs`: `getdents64` and
+    /// `rmdir` want a directory, `unlink` wants something that is not one, and
+    /// creating calls mostly want a name that is *not* taken yet. The point of
+    /// partitioning is not tidiness -- it is that drawing a regular file for
+    /// `getdents64` produces ENOTDIR and reaches nothing, so the operator would
+    /// spend its budget on calls that cannot succeed.
+    fn path_arg(&self, rng: &mut impl Rng, p: &mut Prog, name: &str) -> Arg {
+        let Some(pool) = &self.pool else {
+            return pick_ref(rng, p);
+        };
+        match want_for(name, rng) {
+            Want::Fresh => self.fresh_path(rng, p),
+            want => match pool.pick(want, rng) {
+                Some(o) => Arg::var(intern(p, &o.path)),
+                None => pick_ref(rng, p),
+            },
+        }
+    }
+
 
     fn delete_call(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
         let i = rng.random_range(0..p.syscalls.len());
@@ -143,8 +202,10 @@ impl SysMutator {
             None => self
                 .inserts
                 .get(rng.random_range(0..self.inserts.len().max(1)))
-                .map(|i| self.table.tmpls[*i].clone())
-                .map(|t| self.build_call(rng, &t, p)),
+                .map(|i| {
+                    let t = self.table.tmpls[*i].clone();
+                    self.build_call(rng, &t, p)
+                }),
         };
         match follow {
             Some(sc) => {
@@ -180,7 +241,7 @@ impl SysMutator {
             .collect()
     }
 
-    fn fd_follow(&self, rng: &mut impl Rng, p: &Prog, fd_var: usize,
+    fn fd_follow(&self, rng: &mut impl Rng, p: &mut Prog, fd_var: usize,
                  ti: usize) -> Option<Sc> {
         let t = self.table.tmpls[ti].clone();
         let mut sc = self.build_call(rng, &t, p);
@@ -217,48 +278,65 @@ impl SysMutator {
     }
 
     /// Argument class: retarget a value, or repoint it at another variable.
+    ///
+    /// The new argument is computed before the assignment rather than inside
+    /// it, because `path_arg` may append a variable to `p` and that needs
+    /// `&mut Prog` while `p.syscalls[si]` is already borrowed.
     fn argument(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
         if p.syscalls.is_empty() {
             return MutationResult::Skipped;
         }
         let si = rng.random_range(0..p.syscalls.len());
-        let sc = &mut p.syscalls[si];
-        if sc.args.is_empty() {
+        if p.syscalls[si].args.is_empty() {
             return MutationResult::Skipped;
         }
-        let ai = rng.random_range(0..sc.args.len());
+        let ai = rng.random_range(0..p.syscalls[si].args.len());
+        let nr = p.syscalls[si].nr;
 
         // A position the template pins must stay pinned: flipping AT_FDCWD to
         // a random integer turns every *at call into EBADF, which again
         // reaches no filesystem code.
-        let pinned = self
-            .table
-            .get(sc.nr)
-            .map(|t| t.kinds.get(ai) == Some(&ArgKind::Const))
-            .unwrap_or(false);
+        let tmpl = self.table.get(nr);
+        let pinned = tmpl.map(|t| t.kinds.get(ai) == Some(&ArgKind::Const)).unwrap_or(false);
+        // A path position is re-pointed at another *real* path rather than at a
+        // random variable. This is Hydra's `StatMutator::havoc`, and it is the
+        // argument-class operator's whole contribution on filesystem calls:
+        // re-reading a different existing object is the mutation that turns
+        // `stat(a_rw)` into `stat(a_ro)` and reaches the permission check that
+        // the original never did.
+        let is_path =
+            tmpl.map(|t| t.kinds.get(ai) == Some(&ArgKind::Path)).unwrap_or(false)
+                && self.pool.is_some();
         match rng.random_range(0..100u32) {
+            0..=34 if is_path => {
+                let name = tmpl.map(|t| t.name).unwrap_or("");
+                let a = self.path_arg(rng, p, name);
+                p.syscalls[si].args[ai] = a;
+                MutationResult::Mutated
+            }
             // Point the argument at a different variable -- this is how a call
             // that was reading a constant starts reading a descriptor, and
             // descriptor-relative operations are where most of the kernel's
             // filesystem code lives.
-            0..=34 if !p.variables.is_empty() => {
-                sc.args[ai] = Arg::var(rng.random_range(0..p.variables.len()) as u32);
+            35..=64 if !p.variables.is_empty() => {
+                let v = rng.random_range(0..p.variables.len()) as u32;
+                p.syscalls[si].args[ai] = Arg::var(v);
                 MutationResult::Mutated
             }
             // Change where the return value lands, which is what makes a later
             // call able to consume it.
-            35..=44 => {
+            65..=74 => {
                 if p.variables.is_empty() {
                     return MutationResult::Skipped;
                 }
-                sc.ret_index = rng.random_range(0..p.variables.len()) as i64;
+                p.syscalls[si].ret_index = rng.random_range(0..p.variables.len()) as i64;
                 MutationResult::Mutated
             }
             _ => {
                 if pinned {
                     return MutationResult::Skipped;
                 }
-                sc.args[ai] = Arg::lit(pick_int(rng));
+                p.syscalls[si].args[ai] = Arg::lit(pick_int(rng));
                 MutationResult::Mutated
             }
         }
@@ -328,4 +406,57 @@ fn pick_ref(rng: &mut impl Rng, p: &Prog) -> Arg {
     }
 }
 
-use crate::prog::Prog;
+/// Find or create the variable holding `path`, and return its index.
+///
+/// One variable per distinct path, not one per use. Hydra keeps the same thing
+/// in `file_paths` (`map<FileObject*, int64_t>`), and the reason is the same:
+/// a program that re-derives `d1/a_rw` for every call grows a variable per call,
+/// hits the guest's argument limits, and makes its own dedup key churn.
+fn intern(p: &mut Prog, path: &str) -> u32 {
+    let mut buf = path.as_bytes().to_vec();
+    buf.push(0);
+    if let Some(i) = p
+        .variables
+        .iter()
+        .position(|v| v.value == buf && v.size as usize == buf.len())
+    {
+        return i as u32;
+    }
+    let name = format!("p{}", p.variables.len());
+    p.variables.push(Var {
+        name,
+        // 0x02 is `STRING` in program.py's tag set, and it is what the
+        // generator already emits for every path: the length covers the
+        // terminating NUL and the value carries it.
+        vtype: 0x02,
+        size: buf.len() as u32,
+        value: buf,
+    });
+    (p.variables.len() - 1) as u32
+}
+
+/// Which partition of the pool a given syscall should draw from.
+fn want_for(name: &str, rng: &mut impl Rng) -> Want {
+    // Creating calls alternate: with the flag the kernel creates, without it
+    // the same path is a lookup. Drawing a pool entry for the first kind is an
+    // instant EEXIST, so a minority of fresh names is what keeps both halves
+    // of each call exercised.
+    if matches!(name, "openat" | "open" | "creat") {
+        return if rng.random_bool(0.3) { Want::Fresh } else { Want::Any };
+    }
+    if matches!(name, "mkdirat" | "mkdir" | "mknodat" | "mknod" | "symlinkat" | "symlink") {
+        return Want::Fresh;
+    }
+    match name {
+        // These are the ones where the type is the whole question. Hydra
+        // guards them on the matching partition, and so does this.
+        "getdents64" | "rmdir" | "readdir" | "scandir" => Want::Dir,
+        "unlink" | "unlinkat" => Want::NonDir,
+        // `rename` and `link` take two paths; the first is what decides whether
+        // the op does anything, so it gets the real object and the second is
+        // left to the generator's own choice.
+        "rename" | "renameat" | "renameat2" => Want::Any,
+        _ => Want::Any,
+    }
+}
+

@@ -15,6 +15,7 @@
 //! executor here does one thing, and does it directly.
 
 mod executor;
+mod image;
 mod input;
 mod mutator;
 mod oracle;
@@ -92,7 +93,7 @@ fn main() {
     let seed: u64 = arg("-seed", "0").parse().unwrap_or(0);
     let table_path = arg("-table", "/home/ubuntu/asterafl/syscalls.txt");
     let seed_dir = arg("-seeds", "/home/ubuntu/asterafl/seeds");
-    let oracle_script = arg("-oracle", "/home/ubuntu/asterafl/oracle_bridge.py");
+    let oracle_script = arg("-oracle", "/home/ubuntu/asterafl/_oracle_bridge.py");
     let out_dir = arg("-out", "/home/ubuntu/asterafl/out");
 
     let table = match SysTable::load(&table_path) {
@@ -108,6 +109,16 @@ fn main() {
 
     let cfg = QemuCfg::from_env();
     let mut exec = QemuExec::new(cfg);
+    // Which image this campaign fuzzes. Left as a compiled-in default it is the
+    // one thing most likely to be silently wrong: an earlier campaign pointed
+    // at `seed_ext2.img` while a much denser `seed_ext2_v2.img` sat next to it,
+    // and the only symptom was fixtures that were built from, and programs that
+    // were judged against, the older image. The path pool below reports which
+    // image it actually read, which is the check that would have caught it.
+    if let Some(p) = a.iter().position(|x| x == "-seedimg").and_then(|i| a.get(i + 1)) {
+        exec.cfg.seed_image = std::path::PathBuf::from(p);
+        eprintln!("[afl] seed image: {}", exec.cfg.seed_image.display());
+    }
     let mut oracle = Oracle::new(&oracle_script, &out_dir);
     let mut dedup = Dedup::default();
     let mut all_findings: Vec<Finding> = Vec::new();
@@ -170,7 +181,31 @@ fn main() {
     let mut feedback = MaxMapFeedback::new(&obs_tuple.0);
 
     let mut rng = StdRng::seed_from_u64(seed);
-    let mut mutator = SysMutator::new(table, 96);
+    // The path pool, built from the same frozen seed the fixtures derive from.
+    //
+    // Hydra's `istat` step, done once at startup. It is deliberately built from
+    // `seed_image` and not from whichever fixture a given iteration will run
+    // against: the pool is a *naming* aid, and a perturbed image still has the
+    // same names far more often than it has different ones, while parsing five
+    // images per round to keep the pool in sync with bytes that are about to be
+    // thrown away would buy nothing.
+    let pool = std::fs::read(&exec.cfg.seed_image)
+        .ok()
+        .and_then(|b| image::pool_from_image(&b));
+    match &pool {
+        Some(p) => eprintln!(
+            "[afl] image path pool: {} objects ({} dir, {} non-dir) from {}",
+            p.len(),
+            p.dirs.len(),
+            p.non_dirs.len(),
+            exec.cfg.seed_image.display()
+        ),
+        None => eprintln!(
+            "[afl] WARNING: could not parse {} -- path arguments will be invented",
+            exec.cfg.seed_image.display()
+        ),
+    }
+    let mut mutator = SysMutator::new(table, 96, pool);
 
     let mut state: StdState<_, _, _, _> = StdState::new(
         StdRand::with_seed(seed ^ 0x5DEECE66D),
