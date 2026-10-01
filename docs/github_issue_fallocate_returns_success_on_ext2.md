@@ -35,19 +35,26 @@ fallocate(fd, mode, 0, 4096);
 Measured on the same file, with the same uid, against the same image:
 
 ```
-$ python3 -c 'import os; s=os.stat("/mnt/d1/a_rw"); print(s.st_size, oct(s.st_mode))'
-100 0o644
-```
-
-After the `mode == 5` and `mode == 64` calls still report success on Linux's
-side being unreachable — on Linux both calls fail outright, so the size is
-compared before and after:
-
-```
 before: 100
 after 5: 100
 after 64: 100
 ```
+
+## The descriptor is valid — that is what makes the `0` mean something
+
+All of the above ran on one descriptor obtained from a single `openat` at the
+start of the program, which returned `3`. The three calls on it disagree with
+each other:
+
+| call on the same fd | result |
+|---|---|
+| `fallocate(fd, 0, 0, 4096)` | `EINVAL` |
+| `fallocate(fd, 5, 0, 4096)` | `0` |
+| `fallocate(fd, 64, 0, 4096)` | `0` |
+
+A bad descriptor cannot produce that: it would fail every one of them the same
+way. So the `0` is a real answer to a real call, not a descriptor problem being
+reported as success.
 
 ## The `EINVAL` is not an offset-range check
 
