@@ -157,11 +157,22 @@ impl QemuExec {
         }
 
         let args = self.qemu_args();
+        // QEMU's stderr goes to a file rather than /dev/null. A boot that never
+        // starts is currently reported as "no console output", with the cause
+        // guessed at in prose -- and the guess was wrong: v8 aborted with three
+        // launch failures whose real stderr nobody had kept. QEMU says why in
+        // its first line; there is no reason to throw that away.
+        let qerr = self.cfg.asterinas.join("qemu_stderr.log");
+        let _ = std::fs::remove_file(&qerr);
+        let qerr_file = std::fs::File::create(&qerr).ok();
         let mut child = Command::new("qemu-system-x86_64")
             .current_dir(&self.cfg.asterinas)
             .args(&args)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(match qerr_file {
+                Some(f) => Stdio::from(f),
+                None => Stdio::null(),
+            })
             .spawn()
             .map_err(|e| format!("spawn qemu: {e}"))?;
 
@@ -178,10 +189,22 @@ impl QemuExec {
         // whole budget on boots that never happened and report a flat, honest
         // looking "0 edges".
         if console.is_empty() && !timed_out {
+            // QEMU's own first line of stderr names the real cause: a lock it
+            // could not take, a missing file, a bad option. The TCG
+            // "doesn't support requested feature" warnings are noise, so the
+            // first line that is not one of those is the one worth showing.
+            let why = std::fs::read_to_string(&qerr)
+                .ok()
+                .and_then(|t| {
+                    t.lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty() && !l.contains("TCG doesn't support"))
+                        .map(|l| l.to_string())
+                })
+                .unwrap_or_else(|| "qemu said nothing".to_string());
             return Err(format!(
-                "qemu produced no console output (exit {:?}, {:.2}s) -- \
-                 another qemu holding the images, or a bad image path",
-                status, dur
+                "qemu produced no console output (exit {:?}, {:.2}s): {}",
+                status, dur, why
             ));
         }
         // A panic before [SXBOOT] is a boot that never ran, not a syscall
