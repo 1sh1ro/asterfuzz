@@ -83,6 +83,32 @@ real.
 
 With both fixed, the same corpus is **76% real paths, 0% stale**.
 
+What says it best is the guest's errno distribution, counted straight out of the
+serial logs (`[SX n] <syscall> r=… e=…`):
+
+| errno | v4 (old engine + old seed + old corpus, 15115 ops) | v5 (pool + v2 seed + matching corpus, 6517 ops) |
+|---|---|---|
+| `0` success | 12.8% | **57.2%** |
+| `ENOENT` | **42.0%** | not in the top seven |
+| `EINVAL` | 13.8% | 23.2% |
+| `EACCES` | 7.7% | 2.6% |
+| `EBADF` | 6.7% | 6.0% |
+| `EEXIST` | 5.0% | not in the top seven |
+| `EOPNOTSUPP` | 3.0% | 2.3% |
+| `EFAULT` | not in the top seven | not in the top seven |
+
+Two fifths of v4's calls were looking for a path that was never there; that is
+gone, and the success rate went from one call in eight to better than one in two.
+The syscalls that dominate the log change with it: v4's top three are
+`getxattr` (2270), `mkdirat` (1693) and `unlinkat` (1674), a wall of calls
+doomed to fail, while v5's are `openat` (1078), `fsync` (572), `fchmodat` (416)
+and `utimensat` (413), which are actually touching the filesystem.
+
+The remaining 23% of `EINVAL` is the next thing to clean up, and it is a
+different problem: the mutator drops random integer literals into pointer
+positions (the model has cases like `path = 4` and `dirfd = -8`). The path pool
+does not address that; the argument mutator has to.
+
 `oracle/mkseeds.py` generates the corpus from the image's own tree, which makes
 that directory a function of the image rather than an artefact that has to be
 kept in sync by hand.

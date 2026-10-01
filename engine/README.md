@@ -130,7 +130,14 @@ time and an existing object otherwise (Hydra's `rand_path()`).
 The effect on fidelity is measured, not argued. Share of path arguments in the
 corpus that name something real: **12% before the fix** — and that corpus had
 been generated against the *wrong* image, so 66% of them were stale names — and
-**76% after, with 0% stale**.
+**76% after, with 0% stale**. The errno distribution says the same thing more
+loudly: `ENOENT` falls from 42.0% of all ops to outside the top seven, and
+success goes from 12.8% to 57.2%. See the path pool section of the top-level
+README for the full table.
+
+The remaining 23% of `EINVAL` is the next thing to clean up, and the path pool
+does not touch it: the mutator still drops random integer literals into pointer
+positions. That is an argument-mutator problem.
 
 Not yet done is the other half of Hydra's design: its FD table partitioned by
 `fobj->type` into `active_file_fds` / `active_dir_fds`, dispatched at `open`.

@@ -47,7 +47,7 @@ Python campaign 里的 `config.MAP_SIZE` 是 65536，而插件的共享内存是
 
 `src/image.rs` 是它的 Rust 实现，在启动时解析一次镜像，产出一个按类型分区的池：`dirs` / `non_dirs`，对应 Hydra 的 `avail_dirs` / `avail_non_dirs`。`want_for` 逐系统调用挑分区，和 Hydra 的 mutator 一样：`getdents64`、`rmdir` 抽目录，`unlink` 抽非目录，创建类调用（`mkdirat`、`mknodat`、`symlinkat`）必抽新叶子，`openat` 有 30% 抽新叶子、其余抽已存在的对象（Hydra 的 `rand_path()`）。
 
-这个池对保真度的影响是量出来的，不是论证出来的。实测一批语料里路径参数的真实率：**修之前 12%（而且语料还是对着错误的镜像生成的，陈旧名字占 66%），修之后 76%，陈旧 0%**。细节见主 README 的"路径池"一节。
+这个池对保真度的影响是量出来的，不是论证出来的。实测一批语料里路径参数的真实率：**修之前 12%（而且语料还是对着错误的镜像生成的，陈旧名字占 66%），修之后 76%，陈旧 0%**。errno 分布的对比见主 README 的"路径池"一节——`ENOENT` 从 42.0% 降到不进前七名，成功率从 12.8% 涨到 57.2%。
 
 还没有做的是 Hydra 的另一半：它的 FD 表按 `fobj->type` 分区成 `active_file_fds` / `active_dir_fds`，并在 `open` 时分派。这是下一步。
 
