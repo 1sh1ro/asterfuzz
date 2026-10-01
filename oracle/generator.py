@@ -83,9 +83,9 @@ MIN_SYSCALLS = 4
 P_REOPEN = 0.22
 MAX_LIVE_FDS = 6
 
-# O_CREAT / O_EXCL, needed where the flags word and the path have to
-# agree (see Generator._reconcile_openat).
-O_CREAT, O_EXCL = 0o100, 0o200
+# O_CREAT / O_EXCL / O_NONBLOCK, needed where the flags word and the path
+# have to agree (see Generator._reconcile_openat).
+O_CREAT, O_EXCL, O_NONBLOCK = 0o100, 0o200, 0o4000
 
 # Path generation. Hydra's is a flat pool of names under one prefix; the depth
 # and the reuse of existing prefixes here mean generated paths land in
@@ -453,11 +453,27 @@ class Generator:
         """
         flags = args[2]
         if flags.is_variable or not args[1].is_variable:
-            return args
-        path = p.path_of_var(args[1].index) or ""
-        if path.lstrip("/") in self._existing_paths(p):
-            return args[:2] + [Arg.lit(flags.value & ~O_EXCL)] + args[3:]
-        return args[:2] + [Arg.lit(flags.value | O_CREAT)] + args[3:]
+            out = args
+        else:
+            path = p.path_of_var(args[1].index) or ""
+            if path.lstrip("/") in self._existing_paths(p):
+                out = args[:2] + [Arg.lit(flags.value & ~O_EXCL)] + args[3:]
+            else:
+                out = args[:2] + [Arg.lit(flags.value | O_CREAT)] + args[3:]
+
+        # O_NONBLOCK is forced onto every open, for the same reason the rest of
+        # this function exists: the flag word and the name it is handed have to
+        # agree. The image carries FIFOs, and a FIFO opened O_RDONLY or
+        # O_WRONLY without O_NONBLOCK blocks until a peer opens the other end.
+        # A generated program never opens one, so the guest wedged there for
+        # the whole boot timeout and the engine booked it as a kernel hang --
+        # five of them in v6b's first fifteen iterations, 150s each. Linux
+        # blocks identically, so Asterinas was right and the corpus was wrong.
+        # Forcing the bit costs nothing on a regular file or a directory.
+        f = out[2]
+        if not f.is_variable:
+            out = out[:2] + [Arg.lit(f.value | O_NONBLOCK)] + out[3:]
+        return out
 
     def _has_operand(self, p: Program, spec: S.SyscallSpec):
         for a in spec.args:
@@ -667,9 +683,16 @@ class Generator:
         """
         existing = self._known_paths(p)
         attempts = []
+        # O_NONBLOCK here for the same reason _reconcile_openat forces it: this
+        # is the other place the generator builds an openat, and a chosen path
+        # can be a FIFO. These two already carry O_RDWR, which does not block
+        # on a FIFO, so the bit is belt and braces -- but the invariant is
+        # worth having in one piece: no generated open can wedge the guest.
         if existing:
-            attempts.append((self.rng.choice(existing), 0o2 | 0o100))
-        attempts.append((self._rand_path(p, True), 0o2 | 0o100 | 0o1000))
+            attempts.append((self.rng.choice(existing),
+                             0o2 | 0o100 | O_NONBLOCK))
+        attempts.append((self._rand_path(p, True),
+                         0o2 | 0o100 | 0o1000 | O_NONBLOCK))
         for path, flags in attempts:
             var = p.new_path_str(path)
             fd = p.new_long(0)
