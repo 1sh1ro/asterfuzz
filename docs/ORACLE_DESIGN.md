@@ -4,11 +4,11 @@
 （Hydra 测 Linux）相比，判定层（Oracle）应该怎么变。**
 
 结论先行：Rust 把"静默的内存损坏"换成了"响亮的 abort"，把 bug 分布从
-内存安全类整体搬向逻辑类和错误翻译类。因此 C 内核模糊测试的主力
-Oracle——sanitizer 报告（KASAN/KCSAN 那一族）——在 safe Rust 上基本失业，
-而 **panic 枚举、失败原子性、errno 映射、资源普查** 这四类判据的价值
-相应上升。下面先给现状架构，再给分布分析，最后是五个具体 Oracle
-提案和实施顺序。
+内存安全类整体搬向 panic 类和逻辑类。C 内核模糊测试的主力判据——
+sanitizer 报告（KASAN/KCSAN 那一族）——在 safe Rust 上基本失业；而
+Rust 语言原生提供的 **panic 可恢复性（`catch_unwind`）** 是 C 内核不具
+备的能力，围绕它可以建一个 C 内核根本无法拥有的判据。本文第三节是
+主打提案，其余是配套。
 
 技术脉络与战役数据见 `DESIGN_AND_ROADMAP.md`；本文只管判定层。
 
@@ -78,112 +78,116 @@ v5+v8 至今的全部内核发现：4 个 `parse_gpt` panic、`fallocate` 的 er
 | 逻辑 / 规范分歧 | 有 | **一样多，占比上升** | L2 升为主力 |
 | errno 翻译 | 直接传 | 内部错误枚举→errno 翻译表 | 翻译表是虫窝 |
 | 失败原子性 | 有 | 有（RAII 不跨系统调用回滚） | L3 需强化 |
-| 死锁 | 有 | **还在**（数据竞争消失，死锁不消失） | 挂起分诊 |
+| panic 及其善后 | oops=杀任务，无真恢复 | **语言级 unwind，按线程可恢复** | **本文主打** |
 | 资源泄漏 | 有 | **还在**（`mem::forget` 是 safe 的） | 需新判据 |
+| 死锁 | 有 | **还在**（数据竞争消失，死锁不消失） | 挂起分诊 |
 | 算术溢出 / `as` 截断 | 静默 | **默认静默**（release 无 overflow-checks） | 需定向手段 |
 
 源码实测（`grep -rE`，2026-10）：panic 位点密度极高——`ostd` 599 个
 `.unwrap()` + 1131 个 assert；**virtio 驱动 261 个 unwrap，而我们恰好用
 virtio-blk 设备**；`block` 组件 13 个 unwrap，已被打掉 4 个 panic（约
-15%）。全仓 `unsafe` 1353 处。
+15%）。全仓 `unsafe` 1353 处，无任何 sanitizer 等价物覆盖。
 
-**关键换形：Rust 内核里，panic 就是 C 内核的 NULL deref**——可枚举、
-可瞄准、可当覆盖目标。而 `unsafe` 前沿（ostd / 页表 / virtio）没有任何
-等价 sanitizer，是当前唯一的真盲区，只能靠 L2/L3 从行为面兜。
+## 三、主打提案：panic 语义善后（oops 模式）
 
-## 三、五个 Oracle 提案（按性价比排序）
+### 3.1 源码事实
 
-### ① 失败原子性 —— 强化版 L3
+Asterinas 的 panic 语义不是一个开关，是一套造好了但没接线的机器：
 
-**判据：凡是返回错误的系统调用，不得留下任何持久痕迹。**
+- `kernel/core/src/thread/task.rs:130`——**用户任务的整个入口被
+  `oops::catch_panics_as_oops(user_task_func)` 包住**。系统调用路径上的
+  一切 panic 都在捕获范围内。
+- `kernel/core/src/thread/oops.rs:25`——`PANIC_ON_OOPS` 硬编码为
+  `true`，且全仓没有任何写点、没有命令行解析（源码 TODO 自认应接
+  cmdline）。所以现状是：**任何 panic 仍然走 `Uncaught panic` →
+  `panic::abort()` 整机死**。
+- 若把它关掉：panic 会 `begin_panic(Box::new(OopsInfo{..}))`，被任务入口
+  的 `catch_unwind` 按线程捕获，打印 `Oops! {message}`，oops 计数 +1，
+  线程结束，**内核继续运行**；累计 10000 次（`MAX_OOPS_COUNT`，对齐
+  Linux 默认值）才 abort。
+- 语义已知不完整（作者自留 TODO）：oops 只结束线程、**不杀整个进程**。
 
-现在 L3 只比对最终目录树；改为模型在每个"预期失败"的 op 之后落一个
-中间状态，逐点校验。已白捡一个实例：`integrity:…` 的
-`size /many/m8: 100 != 16384`——调用报错却把文件撑大。这个 Oracle 把
-它从运气变成一类系统性检查。
+### 3.2 为什么这是 Rust 独有的判据
 
-- 依赖：不改内核；引擎在预期失败 op 后取一次镜像快照（现在只在
-  `[FDONE]` 后取）。
-- 成本：引擎侧加快照点；模型已有逐 op 预测。
-- 预期：直接命中"报错但改了状态"整类（多步系统调用半途失败不回滚）。
+`catch_unwind` + panic payload 下溯是 Rust 语言原生能力。C 内核想做按
+任务恢复只有 `setjmp/longjmp`（内核里被禁用）；Linux 的 oops 实际是
+"标记上下文脏然后杀死任务"，不是真 unwind。所以"**panic 是可控控制
+流**"是一个只有 Rust 内核才尝试兑现的承诺——**测这个承诺兑现得好不好，
+就是 Hydra 在 Linux 上没有对应物的那个 Oracle**。
 
-### ② errno 映射矩阵 —— 确定性 L2
+### 3.3 核心思想：把 panic 从终点变成实验点
 
-**判据：每个 syscall × 每种失败前置条件，与 Linux 逐条对照。**
+现状：panic → 整机死 → 每个 panic 花掉一次 ~22 s 启动，且只知道"这里
+有 bug"，panic 之后的世界完全不可见。
 
-现在 L2 的覆盖是随机撞的。改为枚举注入：只读 fd、不存在路径、坏
-flags、跨界 offset、已存在目标……各造一条。Rust 内核的 errno 来自
-内部错误枚举的翻译表，表就是用来系统对账的。`fallocate` 那个
-EINVAL-vs-EOPNOTSUPP 若有此矩阵，第一轮即跳出。
+oops 模式：panic → 线程死、内核活 → **同一个 boot 里连续收割多个
+panic，并且能观察每个 panic 留下了什么**。
 
-- 依赖：纯 Python 侧，一个"带目的的生成模式"，不动引擎不动内核。
-- 成本：每 syscall 一张注入清单；对照值来自本仓库已有的实测方法
-  （见 `oracle/_fallocate_check.py` 的做法：先测对照内核，再抄进检查）。
-- 预期：把 L2 从"随机覆盖错误空间"变成"穷举错误空间"。
+### 3.4 五个判据
 
-### ③ Panic 位点清单 —— 第二覆盖率
+| # | 判据 | 做法 | 复用 |
+|---|---|---|---|
+| J1 幸存性 | oops 后内核还健全吗 | oops 后跑预置探针序列（stat/读写/列目录），探针挂/再 panic/超时即 finding | L1 |
+| J2 盘上善后 | oops 后磁盘还完整吗 | 风暴跑完取镜像，ext2fmt 解析 + host 侧 `fsck -n`；结构坏即 finding。unwind 释放 RAII 锁但**不回滚半写的脏缓冲** | L3 |
+| J3 泄漏善后 | oops 后资源对得上吗 | oops 前后 fd/inode/内存计数对比；手动 refcount 与手动锁是 RAII 的盲区 | 资源普查 |
+| J4 吞吐经济性 | 一次启动收一串 panic | 上限 10000：L1 从"22 s 一个 panic"变成"一次启动一串"；`Oops! ...` 行按 location 去重成独立事件流 | 引擎日志解析 |
+| J5 双模对照 | 同语料两种模式分歧 | mode A（默认整机死）拿位置和栈；mode B（oops 开）看善后。A 有 B 吞、或 B 出次生灾害，都是 finding | 全部 |
 
-**判据：已触达多少个 `unwrap/expect/assert/slice-index` 位点。**
+### 3.5 落地路径与已知未知
 
-把位点清单（`grep -rE` 即得）写进 coverage 插件的 ranges 文件，
-"panic 位点触达数"与边数并列为语料留取指标，变异器据此瞄准。
+1. **一行内核补丁**：`oops.rs:25` 的 `AtomicBool::new(true)` → `false`
+   （更优：接 cmdline，即内核作者自己的 TODO）。服务器上有完整源码与
+   构建链，改后重编并回归启动。
+2. **guest 端适配（最大未知点，第一步先实验）**：`sysexec` 目前单线程
+   顺序执行。oops 会 unwind 穿过 syscall 边界直接回到任务闭包——用户态
+   **不会拿到正常返回值**，该线程直接没了，console 停在中途。因此探针
+   序列需要逐 op 派生子进程（fork 每段），或验证 oops 后进程的实际可见
+   行为再定 harness 结构。**先翻开关跑一次看 console 长什么样，再设计
+   harness，不倒过来。**
+3. **overflow-checks 构建**：fuzz 构建开 `overflow-checks = true` +
+   `debug_assertions`，把静默算术回绕也变成可捕获的 oops——配合 oops
+   模式，不需要整机死就能记录这一类。这是 Rust 独有的便宜开关（C 的
+   对应物 UBSan 要插桩）。
+4. **engine 侧**：解析 `Oops! {msg} at {file}:{line}` 为独立事件流，
+   按 location 去重；J5 的双模对照需要两次 boot，只对命中过 panic 的
+   语料条目做定向重放，控制成本。
 
-- 依赖：一个 grep 脚本 + ranges 文件；引擎加一个计数。
-- 成本：最低，半天级。
-- 预期：把 L1 从"等 panic 自己发生"变成"瞄准 panic 必然发生的地方"。
+## 四、配套提案
 
-### ④ 资源普查 —— L3 扩展
+| 序 | 提案 | 一句话 | Rust 特有？ |
+|---|---|---|---|
+| C1 | 失败原子性 | 返回错误的调用不得留痕；L3 加 per-op 检查点（已捡到 `size 100 != 16384` 实例） | 否，通用 |
+| C2 | errno 映射矩阵 | 每个 syscall × 每种失败前置条件逐格注入对照 Linux；先例 `oracle/_fallocate_check.py` 128 格 | 否，通用 |
+| C3 | panic 位点清单 | grep 全部 unwrap/assert 位点进插件 ranges，"雷区触达数"当第二覆盖率（`block` 已打掉 4/26） | 是 |
+| C4 | 资源普查 | `[FDONE]` 时 dump 计数对比模型，抓泄漏 | 否，通用 |
+| C5 | 挂起分诊 | 超时 dump 等待原因，分死锁与 POSIX 阻塞（FIFO 假挂起 5 次×150 s 的教训）；`-smp 1` 下死锁类不可达 | 否，通用 |
 
-**判据：跑完一轮后 fd 数 / inode 数 / 分配器计数与模型预期一致。**
+C3 与主打提案直接互补：清单负责把变异**瞄准**雷区，oops 模式负责雷响了
+**继续排下一颗**。
 
-`[FDONE]` 时 guest 顺手 dump 计数即可。专抓泄漏——Rust 程序员最容易
-误以为不存在的类（所有权 ≠ 不泄漏，`mem::forget` 是 safe 的， Rc 环
-也 safe）。
-
-- 依赖：改 guest 端 `sysexec`（加计数 dump），模型加预期。
-- 成本：中等；收益长尾。
-
-### ⑤ 挂起分诊 —— L1 强化
-
-**判据：超时时 dump 等待原因，把死锁和 POSIX 阻塞分开。**
-
-FIFO 假挂起吃掉 150 s × 5 次的教训就是没有这个判据的代价：v6b 的
-全部"内核挂起"其实是 fuzzer 自己阻塞在镜像自带的 FIFO 上。有分诊，
-这类误报当场排除，而真死锁（数据竞争消失后 Rust 剩下的主要并发 bug）
-直接带现场。
-
-- 依赖：内核配合输出等待点；引擎解析。
-- 现有限制：我们 `-smp 1`，死锁类目前**不可达**——要 `-smp 2` 才打开。
-
-### 附：白送的构建开关
-
-fuzz 专用构建开 `overflow-checks = true` + `debug_assertions`——一行
-Cargo 配置，把"算术回绕静默错"变成 panic，从不可见挪进 L1。这是
-Rust 独有的便宜开关（C 的对应物 UBSan 要插桩）。代价：内核需重编并
-回归启动验证。
-
-## 四、实施顺序
+## 五、实施顺序
 
 | 序 | 项 | 碰内核 | 碰引擎 | 复用现有 |
 |---|---|---|---|---|
-| 1 | ② errno 矩阵 | 否 | 否 | 生成器 + 模型 |
-| 2 | ① 失败原子性 | 否 | 是（快照点） | L3 全套 |
-| 3 | ③ panic 清单 | 否 | 是（计数） | ranges/插件 |
-| 4 | ⑤ 挂起分诊 | 是 | 是 | L1 挂起路径 |
-| 5 | ④ 资源普查 | 是 | 是 | [FDONE] 通道 |
-| 6 | overflow-checks 构建 | 是（重编） | 否 | 全部 |
+| 0 | oops 开关实验（翻开关跑一次看 console） | 一行 | 否 | 全部 |
+| 1 | 三.5 主打 Oracle（J1/J2/J4 先行） | 一行+重编 | 是（事件流） | L1/L3 |
+| 2 | C2 errno 矩阵 | 否 | 否 | 生成器+模型 |
+| 3 | C1 失败原子性 | 否 | 是（快照点） | L3 全套 |
+| 4 | C3 panic 清单 | 否 | 是（计数） | ranges/插件 |
+| 5 | overflow-checks 构建 | 是（重编） | 否 | 全部 |
+| 6 | C5 挂起分诊 / C4 资源普查 | 是 | 是 | 挂起路径/[FDONE] |
 
-①② 完全不碰内核且复用现有基建，先做；可以在冻结语料上先验证 ① 的
-判定逻辑（对历史 run 离线重放），再上引擎。③ 便宜顺手。④⑤ 需要内核
-或 guest 端配合，排在 v8 结束、模型修正部署之后。
+第 0 步是半天级实验，其结果决定主打 Oracle 的 harness 形态；它不改任何
+现有行为（改回来的代价为零）。
 
-## 五、与战役数据的互相印证
+## 六、与战役数据的互相印证
 
 - 判定层已在产出的：L1 panic（`parse_gpt` ×4）、L2 errno（`fallocate`）、
   L3 完整性（`size 100 != 16384`）——三层各有着实产出，无一来自内存安全。
 - 判定层已排除的：FIFO 假挂起（L1 分诊缺失的代价）、降权后凭据复检
   造成的 99 个假 L2 发现（`oracle/_fallocate_check.py` 固化）。
-- 尚未打开的类：死锁（`-smp 1`）、泄漏（无普查）、溢出（无
-  overflow-checks）、unsafe 前沿（无 sanitizer 等价物）。
+- 尚未打开的类：panic 善后（开关焊死）、死锁（`-smp 1`）、泄漏（无
+  普查）、溢出（无 overflow-checks）、unsafe 前沿（无 sanitizer 等价物）。
 
-一句话：**Rust 没有让内核更少 bug，它把 bug 搬了家——Oracle 也要跟着搬家。**
+一句话：**Rust 没有让内核更少 bug，它把 bug 搬了家——Oracle 要跟着搬家；
+而搬家后唯一一块 C 内核给不了的新地皮，是"panic 之后还活着"这件事本身。**

@@ -249,7 +249,7 @@ v8 从两个方向撞上了同一个 bug，而它的两条 `fallocate` 发现项
 
 `docs/DESIGN_AND_ROADMAP.md` 覆盖了从 Hydra 和 LFUZZ 延伸出来的技术脉络、完整的 campaign 数据，以及计划中的 diff 感知路由和快照加速工作。该文档是中文的。
 
-[docs/ORACLE_DESIGN.md](docs/ORACLE_DESIGN.md) 回答另一个问题：**测 Rust 内核，判定层该怎么设计**——内存安全变成编译期保证之后，bug 分布整体搬家的方向分析（sanitizer 型判据退休，panic 位点清单、失败原子性、errno 映射矩阵、资源普查、挂起分诊上位），附完整架构图和五个提案的实施顺序。
+[docs/ORACLE_DESIGN.md](docs/ORACLE_DESIGN.md) 回答另一个问题：**测 Rust 内核，判定层该怎么设计**。主打提案瞄准一个 C 内核根本做不出的承诺：Asterinas 源码里有一套完整的按线程 panic 恢复机器（每个用户任务都包在 `catch_panics_as_oops` 里），但开关 `PANIC_ON_OOPS` 硬编码为关——把它打开，panic 就从"整轮报废的终点"变成"观察点"，配幸存性、盘上善后、泄漏、oops 风暴四类判据。配套提案：panic 位点清单（第二覆盖率）、失败原子性、errno 映射矩阵、资源普查、挂起分诊，附完整架构图和实施顺序。
 
 `docs/` 里还放着四个已写成报告的内核 bug（各自带复现方法，其中一个还带补丁）：GPT 分区解析 panic、ext2 上 `fallocate` 返回成功、`removexattr` 对 POSIX ACL 名字处理有误、以及 xattr 名字先于路径的顺序 bug。
 
