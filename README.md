@@ -191,7 +191,7 @@ python tools/seedan.py seed_ext2_v2.img
 | v6 | `seeds_v2` | **aborted** at 25 boots | — | — | — | — | 3 |
 | v6b | `seeds_v2` | stopped at 17 | 12 | 3089 | 0 | 5 | 0 |
 | v7 | `seeds_v2` | stopped at 23 | 14 | 3091 | 3 | 2 | 0 |
-| v8 | **`seeds_v4`** | running, 400 iterations | 14 | 3087 | 1 | **0** | **0** |
+| v8 | **`seeds_v4`** | running, 400 iterations | 19 | 3124 | 3 | **0** | **0** |
 
 v5's 9 findings have all been reduced: **one confirmed kernel divergence and
 eight defects on our side**. The reduction method was to take every call the
@@ -199,9 +199,11 @@ findings named, recover the arguments it actually received, and then run the sam
 call on the server's own Linux against the same image and the same uid as a
 control.
 
-v8 reproduces the fallocate divergence from a fresh Hydra-style corpus and
-nothing else. Getting to a run that stays clean cost three harness defects,
-described next — two of which had been silently corrupting every earlier run.
+v8, from a fresh Hydra-style corpus, has produced three distinct findings and
+two of them are the same kernel divergence seen from a different angle — see
+"fallocate" below for both. Getting to a run that stays clean cost three harness
+defects, described next — two of which had been silently corrupting every earlier
+run.
 
 ### Three harness defects, found while trying to get past v6
 
@@ -304,23 +306,48 @@ exactly like `off_t` being handled as 32 bits. A probe sweeping the offset from
 0 to 2³² showed **`offset=0` reports `EINVAL` too**, so the dividing line is the
 mode, not the offset.
 
-A **second** `fallocate` finding surfaced in v8, and that one is entirely ours:
-`fallocate:13:22` — model predicted `EACCES`, guest returned `EINVAL`. The model
-checks inode permission and answers `EACCES` for a descriptor that is not open
-for writing; Linux checks the descriptor first and answers `EBADF`. Measured on
-the same image, as the same uid:
+v8 reached the same bug from two directions, and both of its `fallocate`
+findings are worth writing down because they disagree about *which* thing is
+wrong:
 
-| fd | mode=0 | mode=1 | mode=5 |
+| dedup key | model said | guest said | what it is |
 |---|---|---|---|
-| bad fd | `EBADF` | `EBADF` | `EBADF` |
-| `O_RDONLY` | **`EBADF`** | **`EBADF`** | `EOPNOTSUPP` |
-| `O_RDWR` | `EOPNOTSUPP` | `EOPNOTSUPP` | `EOPNOTSUPP` |
+| `fallocate:0:22` | `0` | `EINVAL` (22) | the confirmed divergence |
+| `fallocate:13:22` | `EACCES` (13) | `EINVAL` (22) | **our** model, fixed |
+| `integrity:…` (L3) | size 100 | **size 16384** | the confirmed divergence again |
 
-Linux never returns `EACCES` for `fallocate` at all. Linux and the guest both
-refuse here, so there is no privilege problem — it is a minor errno mismatch in
-the guest plus a wrong model on our side. `sc_fallocate` still needs the fix; it
-was left alone deliberately, because the oracle calls `model.py` on every run
-and editing it mid-campaign would make v8's own results incomparable.
+The first and the third are the same defect seen from two layers: where Linux
+answers `ENOTSUP` and leaves the file alone, Asterinas both returns `EINVAL` and
+**still grows the file**. That is the serious half, and it is why the L3
+integrity pass catches it independently — the model, having predicted the call
+would do nothing, never touched the size, so the remounted image disagreed.
+
+The second is entirely ours and is now fixed. `sc_fallocate` used to answer
+`EACCES` for a descriptor that is not open for writing; Linux checks the
+descriptor first and answers `EBADF`. Getting this right turned out to need
+more than swapping one constant, so it was measured rather than reasoned about.
+Sweeping modes 0–63 against both an `O_RDONLY` and an `O_RDWR` descriptor on the
+seed image, as uid 1000:
+
+- **`0x04` is not a flag.** It is a reserved codepoint in this kernel's
+  `uapi/linux/falloc.h`, outside `FALLOC_FL_SUPPORTED_MASK`, so any mode
+  carrying it is rejected outright. The old model treated it as
+  `NO_MODIFY_SIZE`, and separately mistook `0x40` (`UNSHARE_RANGE`) for
+  `INSERT_RANGE`.
+- **The order of the checks is most of the behaviour.** Flag validation runs
+  *before* the `FMODE_WRITE` test, so a bad mode reports `EOPNOTSUPP` or
+  `EINVAL` even on a descriptor that was never opened for writing. 30 of the
+  64 measured modes answer `EOPNOTSUPP` purely because of which check fires
+  first.
+- **ext2 is not unimplemented.** Of modes 0–63 on a writable descriptor exactly
+  one — mode 3, `PUNCH_HOLE|KEEP_SIZE` — succeeds. Punch hole keeps the size, so
+  no `fallocate` on ext2 ever moves it.
+
+The fixed model reproduces all 128 measured combinations exactly;
+`oracle/_fallocate_check.py` runs that check and fails loudly if any of them
+regresses. It was deliberately **not** deployed while v8 was running, because
+the oracle calls `model.py` on every run and a mid-campaign edit would make
+v8's own findings incomparable with its earlier rounds.
 
 ### Guest errno distribution, v5 against v8
 
@@ -392,9 +419,6 @@ variable, turning the call into `readv(fd, <address of "d1/a_rw">, 64)`. Buffer
 indices now filter out `T_STRING`. Fixed in the engine, and confirmed gone in
 v5 and every run since.
 
-`sc_fallocate` is the one known model defect still open; it is described above
-and is deferred only so that v8's results stay internally consistent.
-
 The known next bottleneck is documented rather than hidden: every execution is a
 full QEMU boot, ~22 seconds, with no snapshot restore. See the throughput ceiling
 section of `engine/README.md`.
@@ -405,6 +429,11 @@ the full campaign data, and the planned diff-aware routing and snapshot work.
 for one of them: the GPT partition parser panics, `fallocate` returning success
 on ext2, `removexattr` mishandling POSIX ACL names, and the xattr name-before-path
 ordering bug.
+
+`oracle/_fallocate_check.py` is the pattern worth copying for any syscall the
+model gets wrong: measure the control kernel across the full input space rather
+than across the cases you happened to think of, transcribe the answers into the
+check, and make the check part of the tree.
 
 ## Note on configuration
 

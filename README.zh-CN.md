@@ -118,11 +118,11 @@ python3 tools/seedan.py seed_ext2_v2.img
 | v6 | `seeds_v2` | **25 次启动后中止** | — | — | — | — | 3 |
 | v6b | `seeds_v2` | 17 轮停止 | 12 | 3089 | 0 | 5 | 0 |
 | v7 | `seeds_v2` | 23 轮停止 | 14 | 3091 | 3 | 2 | 0 |
-| v8 | **`seeds_v4`** | 进行中，400 轮 | 14 | 3087 | 1 | **0** | **0** |
+| v8 | **`seeds_v4`** | 进行中，400 轮 | 19 | 3124 | 3 | **0** | **0** |
 
 9 个发现项已经逐个归约过，结果是**一个确认的内核行为分歧，八个自己这边的缺陷**。归约的方法是把每一次被点名的调用拆回到它实际收到的参数，再用同一个镜像、同一个 uid 在服务器自己的 Linux 上跑一遍做对照。
 
-v8 用全新的 Hydra 式语料重现了 fallocate 那一处分歧，此外什么都没有。为了让这一轮能干净地跑下去，先排掉了三个 harness 缺陷——其中两个一直在悄悄污染前面每一轮的结果。
+v8 用全新的 Hydra 式语料给出了 3 个不同的发现项，其中两个是同一处内核 bug 从不同角度看到的——见下面 `fallocate` 一节。为了让这一轮能干净地跑下去，先排掉了三个 harness 缺陷——其中两个一直在悄悄污染前面每一轮的结果。
 
 ### 为了越过 v6 而挖出的三个 harness 缺陷
 
@@ -184,15 +184,23 @@ ext2 根本没有实现 `fallocate`，Linux 对每一种 mode 都答 `ENOTSUP`�
 
 顺带纠正一个中途的误判：这个分歧跟 32 位边界**无关**。最早看到 `offset=2147483648` 报 `EINVAL` 而 `offset=2769` 报 `ENOTSUP`，很像 `off_t` 被当成 32 位。探针把 offset 从 0 扫到 2³²，**offset=0 同样报 `EINVAL`**，所以真正的分界线是 mode 而不是 offset。
 
-v8 里又冒出来**第二条** `fallocate` 发现项，而这一条完全是我们自己的问题：`fallocate:13:22`——模型预期 `EACCES`，guest 给了 `EINVAL`。模型是去查 inode 权限，对一个没有以写方式打开的描述符回了 `EACCES`；Linux 先查描述符本身，回的是 `EBADF`。同一张镜像、同一个 uid 上实测：
+v8 从两个方向撞上了同一个 bug，而它的两条 `fallocate` 发现项都值得写下来，因为它们对"到底是哪里错了"给出的答案并不一致：
 
-| fd | mode=0 | mode=1 | mode=5 |
+| dedup key | 模型说 | guest 说 | 这是什么 |
 |---|---|---|---|
-| 无效 fd | `EBADF` | `EBADF` | `EBADF` |
-| `O_RDONLY` | **`EBADF`** | **`EBADF`** | `EOPNOTSUPP` |
-| `O_RDWR` | `EOPNOTSUPP` | `EOPNOTSUPP` | `EOPNOTSUPP` |
+| `fallocate:0:22` | `0` | `EINVAL` (22) | 已确认的分歧 |
+| `fallocate:13:22` | `EACCES` (13) | `EINVAL` (22) | **我们自己的**模型，已修 |
+| `integrity:…`（L3） | 大小 100 | **大小 16384** | 同一个分歧，再出现一次 |
 
-Linux 对 `fallocate` 从来不返回 `EACCES`。这里 Linux 和 guest 都拒绝了，所以不存在权限问题——是 guest 的 errno 有一点偏差，外加我们模型判错了依据。`sc_fallocate` 仍然要修；只是特意先放着，因为 oracle 每次运行都会调用 `model.py`，战役进行中改它会让 v8 自己的结果前后不可比。
+第一条和第三条其实是同一个缺陷被两层各自看见：Linux 答 `ENOTSUP` 并且不碰文件，Asterinas 却一边返回 `EINVAL`、一边**把文件撑大了**。后者才是严重的那一半，也正是 L3 完整性校验能独立抓到它的原因——模型认定这次调用什么都不会做，所以压根没改 size，重新挂载镜像一比对就对不上了。
+
+第二条完全是我们自己的问题，现在已修。`sc_fallocate` 之前对一个没有以写方式打开的描述符回 `EACCES`；Linux 先查描述符本身，回的是 `EBADF`。要把这个改对，所需的不只是换一个常量，所以是实测出来的而不是推理出来的。在种子镜像上、以 uid 1000、对 `O_RDONLY` 和 `O_RDWR` 两种描述符把 mode 从 0 扫到 63：
+
+- **`0x04` 不是一个标志位。** 在这个内核的 `uapi/linux/falloc.h` 里它是保留码点，落在 `FALLOC_FL_SUPPORTED_MASK` 之外，所以任何带它的 mode 一律直接拒绝。旧模型把它当成 `NO_MODIFY_SIZE`，还另外把 `0x40`（其实是 `UNSHARE_RANGE`）当成了 `INSERT_RANGE`。
+- **检查的顺序本身就是行为的大头。** 标志位校验跑在 `FMODE_WRITE` 检查**之前**，所以一个非法的 mode 即使对上一个根本没以写方式打开的描述符，也会报 `EOPNOTSUPP` 或 `EINVAL`。实测的 64 个 mode 里有 30 个回 `EOPNOTSUPP`，纯粹是因为哪个检查先命中。
+- **ext2 不是完全没实现。** 对可写描述符，mode 0–63 里恰好只有一个能成功——mode 3，即 `PUNCH_HOLE|KEEP_SIZE`。打洞不改变大小，所以在 ext2 上没有任何一次 `fallocate` 会改动文件大小。
+
+修好的模型把实测的 128 种组合全部对上；`oracle/_fallocate_check.py` 就是跑这个检查的，任何一处回退都会响亮地失败。这个修正在 v8 还在跑的时候**故意没有部署**，因为 oracle 每次运行都会调用 `model.py`，战役进行中改它会让 v8 前后的发现项无法互相比较。
 
 ### guest errno 分布：v5 对 v8
 
@@ -234,11 +242,11 @@ Linux 对 `fallocate` 从来不返回 `EACCES`。这里 Linux 和 guest 都拒�
 
 `readv:0:22` 是引擎缺陷：缓冲区参数被重新指向了字符串变量，于是变成 `readv(fd, <"d1/a_rw" 的地址>, 64)`。缓冲区下标现在会过滤掉 `T_STRING`。这个缺陷已修，v5 以及之后的每一轮里都不再复现。
 
-`sc_fallocate` 是目前唯一还没修的已知模型缺陷，上面已经写清楚了；只是推迟到 v8 跑完再动，以免它自己那一轮的结果前后不一致。
-
 已知但尚未解决的瓶颈写在明处而不是藏起来：见 [engine/README.zh-CN.md](engine/README.zh-CN.md) 的"吞吐上限"一节——每次执行都是一次完整的 Asterinas QEMU 启动，约 22 秒，没有快照恢复。
 
 `docs/DESIGN_AND_ROADMAP.md` 覆盖了从 Hydra 和 LFUZZ 延伸出来的技术脉络、完整的 campaign 数据，以及计划中的 diff 感知路由和快照加速工作。该文档是中文的。`docs/` 里还放着四个已写成报告的内核 bug（各自带复现方法，其中一个还带补丁）：GPT 分区解析 panic、ext2 上 `fallocate` 返回成功、`removexattr` 对 POSIX ACL 名字处理有误、以及 xattr 名字先于路径的顺序 bug。
+
+`oracle/_fallocate_check.py` 是模型判错某个系统调用时值得照搬的做法：把对照内核在整个输入空间上跑一遍，而不是只跑你恰好想得到的那几个用例，把答案抄进检查里，再把这个检查放进仓库。
 
 ## 配置说明
 

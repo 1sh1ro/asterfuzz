@@ -33,6 +33,7 @@ E_IO, E_NXIO, E_BADF, E_CHILD, E_AGAIN = 5, 6, 9, 10, 11
 E_NOMEM, E_ACCES, E_FAULT, E_BUSY = 12, 13, 14, 16
 E_EXIST, E_XDEV, E_NODEV, E_NOTDIR = 17, 18, 19, 20
 E_ISDIR, E_INVAL, E_NFILE, E_MFILE = 21, 22, 23, 24
+E_ESPIPE = 29
 E_NOSPC, E_ROFS, E_TXTBSY, E_FBIG = 28, 30, 26, 27
 E_NAMETOOLONG, E_LOOP, E_NODATA = 36, 40, 61
 # ERANGE is 34, not ENAMETOOLONG: the xattr name-length rule reports it, and
@@ -68,6 +69,22 @@ RENAME_ALL_FLAGS = RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT
 O_ACCMODE, O_WRONLY, O_RDWR = 3, 1, 2
 O_CREAT, O_EXCL, O_TRUNC, O_APPEND = 0o100, 0o200, 0o1000, 0o2000
 O_DIRECTORY, O_NOFOLLOW = 0o200000, 0o400000
+
+# fallocate's mode bits. Note what is missing: 0x04. In the kernel this is
+# measured against (5.15) it is a reserved codepoint in uapi/linux/falloc.h,
+# not FALLOC_FL_NO_MODIFY_SIZE, so it is outside FALLOC_FL_SUPPORTED_MASK and
+# any mode carrying it is rejected outright. The previous version of this file
+# treated 0x04 as a real flag and 0x40 as INSERT_RANGE; 0x40 is UNSHARE_RANGE.
+FA_KEEP_SIZE, FA_PUNCH_HOLE = 0x01, 0x02
+FA_COLLAPSE_RANGE, FA_ZERO_RANGE = 0x08, 0x10
+FA_INSERT_RANGE, FA_UNSHARE_RANGE = 0x20, 0x40
+FA_SUPPORTED_MASK = 0x7b          # 1|2|8|16|32|64 -- 0x04 deliberately absent
+
+# What ext2 can actually do: punch hole, and nothing else. Of modes 0..63 on
+# an O_RDWR descriptor, exactly mode 3 -- PUNCH_HOLE|KEEP_SIZE -- succeeded;
+# every other mode came back EOPNOTSUPP. Punch hole keeps the size, so no
+# fallocate on ext2 ever moves it, which is why nothing below touches it.
+FA_EXT2_MODES = FA_PUNCH_HOLE | FA_KEEP_SIZE
 
 SEEK_DATA, SEEK_HOLE = 3, 4
 
@@ -1061,20 +1078,56 @@ class SysReplay:
         if k != "fd":
             return E_BADF
         mode = self._int(self._a(sc, 3))
-        if mode & ~0x40:
+        off, length = self._int(self._a(sc, 1)), self._int(self._a(sc, 2))
+
+        # The order of these checks is the substance of the function, and it
+        # is vfs_fallocate's order (fs/open.c). Flag validation comes first,
+        # so a bad mode reports EOPNOTSUPP or EINVAL even on a descriptor that
+        # is not open for writing; the FMODE_WRITE test comes next; the object
+        # type and the permission bits come after that. Measured on 5.15, 30 of
+        # the 64 modes answer EOPNOTSUPP purely because of which check fires
+        # first, so swapping any two of these changes the answer for a large
+        # slice of the corpus.
+        if off < 0 or length <= 0:
+            return E_INVAL
+        if mode & ~FA_SUPPORTED_MASK:
             return E_OPNOTSUPP
+        if (mode & (FA_PUNCH_HOLE | FA_ZERO_RANGE)) == \
+                (FA_PUNCH_HOLE | FA_ZERO_RANGE):
+            return E_OPNOTSUPP
+        if (mode & FA_PUNCH_HOLE) and not (mode & FA_KEEP_SIZE):
+            return E_OPNOTSUPP
+        if (mode & FA_COLLAPSE_RANGE) and (mode & ~FA_COLLAPSE_RANGE):
+            return E_INVAL
+        if (mode & FA_INSERT_RANGE) and (mode & ~FA_INSERT_RANGE):
+            return E_INVAL
+        if (mode & FA_UNSHARE_RANGE) and \
+                (mode & ~(FA_UNSHARE_RANGE | FA_KEEP_SIZE)):
+            return E_INVAL
+
         node = self.t.nodes.get(fd.path)
-        if node is None or node["type"] != "file":
+        if node is None:
             return E_BADF
+        # A descriptor that was not opened for writing is EBADF, not EACCES.
+        # Linux rejects it before it ever looks at the inode's mode bits, so
+        # EACCES is unreachable here; the old code returned it and turned
+        # every read-only fallocate in the corpus into a finding.
+        if not (fd.flags & O_ACCMODE):
+            return E_BADF
+        if node["type"] == "dir":
+            return E_ISDIR
+        if node["type"] == "fifo":
+            return E_ESPIPE
+        if node["type"] != "file":
+            return E_NODEV
         if not can(self.uid, node, "w"):
             return E_ACCES
-        off, length = self._int(self._a(sc, 1)), self._int(self._a(sc, 2))
-        end = off + length
-        if mode & 0x40:                          # INSERT_RANGE
-            self.t.nodes[fd.path + ".ins"] = self.t._node("file", uid=self.uid)
-        elif not (mode & 1):                     # not KEEP_SIZE
-            node["size"] = max(node["size"], end)
-        return E_OK
+        # ext2 punches holes and does nothing else. Every mode that is not
+        # exactly PUNCH_HOLE|KEEP_SIZE is unsupported, including the plain
+        # allocate that a mode of 0 asks for.
+        if mode != FA_EXT2_MODES:
+            return E_OPNOTSUPP
+        return E_OK                           # punch hole; size is unchanged
 
     def sc_fsync(self, sc):
         k, fd = self._arg(self._a(sc, 0))
