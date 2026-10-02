@@ -1,0 +1,610 @@
+"""Build the canary: a frozen, deterministic set of cases CI replays every run.
+
+Two kinds of case, because the campaign found bugs in two different places:
+
+  program cases   a syscall sequence, judged by L2 (errno divergence)
+  image cases     a filesystem image, judged by L1 (panic during mount)
+
+Why a hand-written set rather than a sample of the corpus.  A corpus is
+selected for coverage, which makes it a moving target: it grows every
+campaign, so a CI red/green flip means "the corpus changed", not "the kernel
+changed".  A canary is written once, frozen, and re-read; its whole value is
+that the same input produces the same verdict, so a flip is information.
+
+Why these particular cases.  The 25 program cases are not random -- they are
+one per (syscall family x permission situation) cell of the matrix in
+docs/CI_ROADMAP.md, aimed at the code the changelog says moves most: the
+namespace calls, the mode/flag arguments, the role switch, and xattr.  The 10
+probes are the confirmed bugs, in their minimal form, plus a control for the
+image ones -- a control that does NOT panic is what makes the other four
+meaningful, because "the guest booted" must be a possible outcome.
+
+Determinism is a hard requirement, not a nicety.  There is no RNG anywhere in
+this file: given the same seed image, `mkcanary.py` must produce byte-identical
+outputs, or the CI diff is noise.
+
+Usage:
+    python3 tools/mkcanary.py [--out canary] [--seed /path/to/seed.img]
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import struct
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+
+AT_FDCWD = (1 << 64) - 100
+NR = {
+    "read": 0, "write": 1, "close": 3, "lseek": 8, "sendfile": 40,
+    "ftruncate": 77, "truncate": 76, "fallocate": 285, "fsync": 74,
+    "getdents64": 217, "setuid": 105, "setgid": 106, "setresuid": 117,
+    "setresgid": 119, "chmod": 90, "chown": 92, "fchown": 93, "fchmod": 91,
+    "mkdir": 83, "rmdir": 84, "unlink": 87, "rename": 82, "link": 86,
+    "symlink": 88, "readlink": 89, "utimes": 235,
+    "openat": 257, "mkdirat": 258, "mknodat": 259, "fchownat": 260,
+    "futimesat": 261, "fstatat": 262, "unlinkat": 263, "renameat": 264,
+    "linkat": 265, "symlinkat": 266, "readlinkat": 267, "fchmodat": 268,
+    "utimensat": 280, "statx": 332, "renameat2": 316, "faccessat2": 439,
+    "fchmodat2": 452, "setxattr": 188, "getxattr": 191, "listxattr": 194,
+    "removexattr": 197, "lsetxattr": 189, "lgetxattr": 192, "llistxattr": 195,
+    "lremovexattr": 198, "flock": 73, "ioctl": 16, "fcntl": 72,
+}
+
+O_RDONLY, O_WRONLY, O_RDWR = 0, 1, 2
+O_CREAT, O_EXCL, O_TRUNC, O_APPEND = 0o100, 0o200, 0o1000, 0o2000
+O_NONBLOCK, O_DIRECTORY, O_NOFOLLOW = 0o4000, 0o200000, 0o400000
+AT_SYMLINK_NOFOLLOW, AT_REMOVEDIR, AT_EMPTY_PATH = 0x100, 0x200, 0x1000
+FA_KEEP_SIZE, FA_PUNCH_HOLE = 0x01, 0x02
+UID_ROOT, UID_USER = 0, 1000
+
+sys.path.insert(0, ROOT)
+
+
+def _pkg():
+    """Import the program/syscalls modules under whichever name is live.
+
+    The package is `oracle/` in the repository and `asterfuzz/` once deployed
+    to the fuzzing host, and this script has to run in both places: mkcanary
+    is a repo tool, but CI regenerates the canary on the runner where the
+    package has the deployed name.  Hard-coding either one makes the other
+    half fail at import.
+    """
+    for name in ("oracle", "asterfuzz"):
+        try:
+            return __import__(name + ".program", fromlist=["x"]), \
+                __import__(name + ".syscalls", fromlist=["x"])
+        except ImportError:
+            continue
+    sys.exit("neither `oracle` nor `asterfuzz` is importable from " + ROOT)
+
+
+_pm, S = _pkg()
+Arg, Program, Syscall, serialize = _pm.Arg, _pm.Program, _pm.Syscall, _pm.serialize
+PUCHAR = _pm.PUCHAR
+LONG = _pm.LONG
+
+
+class Case:
+    """One canary entry under construction."""
+
+    def __init__(self, cid, kind, domain, note):
+        self.id = cid
+        self.kind = kind
+        self.domain = domain
+        self.note = note
+        self.prog = Program() if kind == "program" else None
+        self.recipe = None
+        self.image_note = ""
+
+    # -- program construction sugar ---------------------------------------
+    def p(self, path):
+        return self.prog.new_path_str(path)
+
+    def v(self, name=None, kind=0):
+        return self.prog.new_var(name, LONG, 8, b"", kind)
+
+    def buf(self):
+        return self.prog.new_var(None, PUCHAR, S.PAGE, b"")
+
+    def times(self, sec1, nsec1, sec2, nsec2):
+        """A 32-byte `struct timespec[2]` in the program's variable area.
+
+        utimensat takes a pointer, not two integers, so passing literals
+        there would have the guest read whatever address they add up to and
+        answer EFAULT -- an EFAULT the model cannot predict and that says
+        nothing about the kernel.  The bytes are what both ends read, so they
+        go in the variable explicitly.
+        """
+        raw = (struct.pack("<qq", sec1, nsec1) +
+               struct.pack("<qq", sec2, nsec2))
+        return self.prog.new_var(None, LONG, 32, raw)
+
+    def call(self, name, args, ret=-1):
+        self.prog.syscalls.append(Syscall(NR[name], name, args, ret_index=ret))
+
+    def at(self, name, path, *rest, ret=-1):
+        """A syscall whose second argument is the path (openat, unlinkat...)."""
+        idx = self.p(path)
+        self.call(name, [Arg.lit(AT_FDCWD), Arg.var(idx)] + _args(rest),
+                  ret=ret)
+
+    def at2(self, name, path1, path2, *rest, ret=-1):
+        """A syscall taking two paths (renameat, linkat, symlinkat).
+
+        symlinkat's first string is the link *target*, not a path the kernel
+        resolves, so it goes through the same helper -- it just is not
+        registered in var_paths, which is why it uses new_str directly.
+        """
+        i1 = self.prog.new_str(path1)
+        i2 = self.p(path2)
+        self.call(name, [Arg.lit(AT_FDCWD), Arg.var(i1), Arg.var(i2)] +
+                  _args(rest), ret=ret)
+
+    def blob(self):
+        b = serialize(self.prog)
+        b += b"\x00" * ((4096 - len(b) % 4096) % 4096)
+        return b
+
+
+def L(v):
+    return Arg.lit(v)
+
+
+def V(i):
+    return Arg.var(i)
+
+
+def _args(rest):
+    """Literals and prebuilt Args are equally acceptable call arguments."""
+    return [a if isinstance(a, Arg) else Arg.lit(a) for a in rest]
+
+
+# ---------------------------------------------------------------------------
+# 25 program cases: one per (family x permission situation) cell
+# ---------------------------------------------------------------------------
+
+def program_cases():
+    out = []
+
+    # -- 1-4: open + basic lifecycle, across the mode ladder ----------------
+    c = Case("c01-open-rw", "program", "namespace",
+             "open O_RDWR on an owned 0644 file, then close")
+    fd = c.v("fd", 1)
+    c.at("openat", "d1/a_rw", O_RDWR, 0o644, ret=fd)
+    c.call("close", [V(fd)])
+    out.append(c)
+
+    c = Case("c02-open-ro-then-write", "program", "permission",
+             "O_RDONLY fd then write: EBADF from the fd, not EACCES from the inode")
+    fd = c.v("fd", 1)
+    b = c.buf()
+    c.at("openat", "d1/a_rw", O_RDONLY, 0, ret=fd)
+    c.call("write", [V(fd), V(b), L(64)])
+    c.call("close", [V(fd)])
+    out.append(c)
+
+    c = Case("c03-open-mode0-as-user", "program", "permission",
+             "mode-0 file opened by a non-owner must be refused")
+    c.at("openat", "d1/a_none", O_RDONLY, 0)
+    c.call("setresuid", [L(UID_USER), L(UID_USER), L(UID_USER)])
+    c.at("openat", "d1/a_none", O_RDONLY, 0)
+    c.call("setresuid", [L(UID_ROOT), L(UID_ROOT), L(UID_ROOT)])
+    out.append(c)
+
+    c = Case("c04-open-o-wronly-trunc", "program", "flags",
+             "O_WRONLY|O_TRUNC on a read-only file")
+    c.at("openat", "d1/a_ro", O_WRONLY | O_TRUNC, 0)
+    out.append(c)
+
+    # -- 5-8: truncation -----------------------------------------------------
+    c = Case("c05-truncate-grow", "program", "size",
+             "truncate up on an owned file must succeed")
+    c.at("truncate", "d1/a_rw", 8192)
+    out.append(c)
+
+    c = Case("c06-ftruncate-negative", "program", "size",
+             "negative length is EINVAL")
+    fd = c.v("fd", 1)
+    c.at("openat", "d1/a_rw", O_RDWR, 0, ret=fd)
+    c.call("ftruncate", [V(fd), L((1 << 64) - 4096)])
+    c.call("close", [V(fd)])
+    out.append(c)
+
+    c = Case("c07-truncate-dir", "program", "type",
+             "truncate on a directory is EISDIR")
+    c.at("truncate", "d1", 0)
+    out.append(c)
+
+    c = Case("c08-truncate-held-fd-after-chmod", "program", "permission",
+             "held-fd rule: access is fixed at open, chmod afterwards is inert")
+    fd = c.v("fd", 1)
+    c.at("openat", "d1/a_ro", O_RDONLY, 0, ret=fd)
+    c.at("fchmodat", "d1/a_ro", 0, 0)
+    c.call("close", [V(fd)])
+    out.append(c)
+
+    # -- 9-12: directory / namespace ----------------------------------------
+    c = Case("c09-mkdir-then-rmdir", "program", "namespace",
+             "create a directory and remove it again")
+    c.at("mkdirat", "d1/newdir", 0o755)
+    c.at("unlinkat", "d1/newdir", AT_REMOVEDIR)
+    out.append(c)
+
+    c = Case("c10-rmdir-nonempty", "program", "namespace",
+             "ENOTEMPTY, not ENOENT, on a populated directory")
+    c.at("unlinkat", "d1", AT_REMOVEDIR)
+    out.append(c)
+
+    c = Case("c11-unlink-setgid-dir-as-user", "program", "permission",
+             "setgid directory denies a non-owner the unlink")
+    c.call("setresuid", [L(UID_USER), L(UID_USER), L(UID_USER)])
+    c.at("unlinkat", "d1/a_other", 0)
+    c.call("setresuid", [L(UID_ROOT), L(UID_ROOT), L(UID_ROOT)])
+    out.append(c)
+
+    c = Case("c12-unlink-sticky-other-owner", "program", "permission",
+             "sticky bit: root may unlink, and the model must say so")
+    c.at("unlinkat", "d3/s2", 0)
+    out.append(c)
+
+    # -- 13-15: rename / link ------------------------------------------------
+    c = Case("c13-rename-into-missing-dir", "program", "namespace",
+             "ENOENT when the rename target's parent does not exist")
+    c.at2("renameat", "d1/a_rw", "d1/nodir/x", 0)
+    out.append(c)
+
+    c = Case("c14-link-then-unlink", "program", "link",
+             "hardlink raises nlink; unlink leaves the original")
+    c.at2("linkat", "d1/hub", "d1/hub2", 0)
+    c.at("unlinkat", "d1/hub2", 0)
+    out.append(c)
+
+    c = Case("c15-renameat2-noreplace", "program", "flags",
+             "RENAME_NOREPLACE onto an existing name is EEXIST")
+    c.at2("renameat2", "d1/a_rw", "d1/a_ro", 1)
+    out.append(c)
+
+    # -- 16-18: ownership / mode --------------------------------------------
+    c = Case("c16-chown-other-file-as-user", "program", "permission",
+             "chown to another uid needs privilege")
+    c.call("setresuid", [L(UID_USER), L(UID_USER), L(UID_USER)])
+    c.at("chown", "d1/a_rw", 1001, 1001)
+    c.call("setresuid", [L(UID_ROOT), L(UID_ROOT), L(UID_ROOT)])
+    out.append(c)
+
+    c = Case("c17-fchmodat2-flags", "program", "flags",
+             "fchmodat2 with AT_SYMLINK_NOFOLLOW on a regular file")
+    c.at("fchmodat2", "d1/a_rw", 0o640, AT_SYMLINK_NOFOLLOW)
+    out.append(c)
+
+    c = Case("c18-utimensat-now", "program", "time",
+             "UTIME_NOW/UTIME_OMIT sentinels must be honoured, not taken as times")
+    t = c.times(0, (1 << 30) - 1, 0, (1 << 30) - 2)
+    c.at("utimensat", "d1/a_rw", V(t), 0)
+    out.append(c)
+
+    # -- 19-21: read paths / types ------------------------------------------
+    c = Case("c19-getdents-on-file-fd", "program", "type",
+             "getdents64 on a file descriptor is ENOTDIR")
+    fd = c.v("fd", 1)
+    b = c.buf()
+    c.at("openat", "d1/a_rw", O_RDONLY, 0, ret=fd)
+    c.call("getdents64", [V(fd), V(b), L(256)])
+    c.call("close", [V(fd)])
+    out.append(c)
+
+    c = Case("c20-open-dir-then-write", "program", "type",
+             "write on a directory descriptor is EBADF")
+    fd = c.v("fd", 2)
+    b = c.buf()
+    c.at("openat", "d1", O_RDONLY | O_DIRECTORY, 0, ret=fd)
+    c.call("write", [V(fd), V(b), L(16)])
+    c.call("close", [V(fd)])
+    out.append(c)
+
+    c = Case("c21-lseek-dir", "program", "type",
+             "lseek on a directory descriptor is ESPIPE")
+    fd = c.v("fd", 2)
+    c.at("openat", "d1", O_RDONLY | O_DIRECTORY, 0, ret=fd)
+    c.call("lseek", [V(fd), L(0), L(1)])
+    c.call("close", [V(fd)])
+    out.append(c)
+
+    # -- 22-23: symlink / xattr ---------------------------------------------
+    c = Case("c22-symlink-then-open-nofollow", "program", "symlink",
+             "O_NOFOLLOW on a symlink is ELOOP, not ENOENT")
+    c.at2("symlinkat", "d1/a_rw", "d1/lnk", 0)
+    c.at("openat", "d1/lnk", O_RDONLY | O_NOFOLLOW, 0)
+    out.append(c)
+
+    c = Case("c23-xattr-roundtrip", "program", "xattr",
+             "set/get/list/remove xattr on an owned file")
+    v = c.buf()
+    ni = c.prog.new_str("user.foo")
+    vi = c.prog.new_str("bar")
+    c.call("setxattr", [Arg.lit(AT_FDCWD), V(c.p("d1/xattr_f")), V(ni),
+                        V(vi), L(0)])
+    c.call("getxattr", [Arg.lit(AT_FDCWD), V(c.p("d1/xattr_f")), V(ni),
+                        V(v), L(64)])
+    c.call("listxattr", [Arg.lit(AT_FDCWD), V(c.p("d1/xattr_f")), V(v),
+                         L(256)])
+    c.call("removexattr", [Arg.lit(AT_FDCWD), V(c.p("d1/xattr_f")), V(ni)])
+    out.append(c)
+
+    # -- 24-25: fallocate, the domain with three confirmed bugs -------------
+    c = Case("c24-fallocate-punch", "program", "fallocate",
+             "PUNCH_HOLE|KEEP_SIZE is the one mode ext2 implements")
+    fd = c.v("fd", 1)
+    c.at("openat", "d1/a_rw", O_RDWR, 0, ret=fd)
+    c.call("fallocate", [V(fd), L(FA_PUNCH_HOLE | FA_KEEP_SIZE), L(0), L(4096)])
+    c.call("close", [V(fd)])
+    out.append(c)
+
+    c = Case("c25-fallocate-badflag", "program", "fallocate",
+             "a bit outside the supported mask is EOPNOTSUPP, not EINVAL")
+    fd = c.v("fd", 1)
+    c.at("openat", "d1/a_rw", O_RDWR, 0, ret=fd)
+    c.call("fallocate", [V(fd), L(0x04), L(0), L(4096)])
+    c.call("close", [V(fd)])
+    out.append(c)
+
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 10 probes: the confirmed bugs in minimal form + the image-side controls
+# ---------------------------------------------------------------------------
+
+def probe_cases():
+    out = []
+
+    # P1: fallocate mode 0 -- the kernel answers EINVAL where Linux says
+    # EOPNOTSUPP.  One op, no setup beyond the open.
+    c = Case("p01-fallocate-mode0", "program", "fallocate",
+             "CONFIRMED: fallocate mode 0 returns EINVAL, Linux returns EOPNOTSUPP")
+    fd = c.v("fd", 1)
+    c.at("openat", "d1/a_rw", O_RDWR, 0, ret=fd)
+    c.call("fallocate", [V(fd), L(0), L(0), L(4096)])
+    c.call("close", [V(fd)])
+    out.append(c)
+
+    # P2: fallocate mode 5 = PUNCH_HOLE|ZERO_RANGE, mutually exclusive.  Linux
+    # rejects it with EOPNOTSUPP; the kernel accepted it and changed the file
+    # (100 -> 4101 bytes) while reporting success.
+    c = Case("p02-fallocate-mode5", "program", "fallocate",
+             "CONFIRMED: mutually-exclusive flags reported success and wrote")
+    fd = c.v("fd", 1)
+    c.at("openat", "d1/a_rw", O_RDWR, 0, ret=fd)
+    c.call("fallocate", [V(fd), L(FA_PUNCH_HOLE | 0x10), L(0), L(4096)])
+    c.call("close", [V(fd)])
+    out.append(c)
+
+    # P3/P4: xattr name-before-path argument order.
+    c = Case("p03-setxattr-order", "program", "xattr",
+             "CONFIRMED: setxattr validates the name before the path")
+    ni = c.prog.new_str("user.foo")
+    vi = c.prog.new_str("bar")
+    pi = c.p("d1/a_rw")
+    c.call("setxattr", [Arg.lit(AT_FDCWD), V(ni), V(vi), L(0)])
+    out.append(c)
+
+    c = Case("p04-removexattr-acl", "program", "xattr",
+             "CONFIRMED: removexattr accepts system.posix_acl_*")
+    ni = c.prog.new_str("system.posix_acl_access")
+    c.call("removexattr", [Arg.lit(AT_FDCWD), V(c.p("d1/a_rw")), V(ni)])
+    out.append(c)
+
+    # P5: the control for the four image cases.  A GPT header with sane
+    # fields must NOT panic.  Without this, "the guest booted" could just mean
+    # "parse_gpt was not reached".
+    c = Case("p05-gpt-control", "image", "block",
+             "CONTROL: well-formed GPT header fields must boot cleanly")
+    c.image_note = "GPT header, size_of_partition_entry=128, nr=128, lba=2"
+    c.recipe = {"kind": "gpt", "size_of_entry": 128, "nr_entries": 128,
+                "entry_lba": 2}
+    out.append(c)
+
+    c = Case("p06-gpt-zero-entry-size", "image", "block",
+             "CONFIRMED: size_of_partition_entry=0 divides by zero "
+             "(partition.rs:223)")
+    c.image_note = "size_of_partition_entry=0"
+    c.recipe = {"kind": "gpt", "size_of_entry": 0, "nr_entries": 128,
+                "entry_lba": 2}
+    out.append(c)
+
+    c = Case("p07-gpt-huge-entry-size", "image", "block",
+             "CONFIRMED: size_of_partition_entry=1024 divides by zero "
+             "(partition.rs:224)")
+    c.image_note = "size_of_partition_entry=1024"
+    c.recipe = {"kind": "gpt", "size_of_entry": 1024, "nr_entries": 128,
+                "entry_lba": 2}
+    out.append(c)
+
+    c = Case("p08-gpt-entry-lba-out-of-range", "image", "block",
+             "CONFIRMED: partition_entry_lba past the end is an unwrapped "
+             "InvalidArgs (partition.rs:228)")
+    c.image_note = "partition_entry_lba=0x00FFFFF0"
+    c.recipe = {"kind": "gpt", "size_of_entry": 128, "nr_entries": 128,
+                "entry_lba": 0x00FFFFF0}
+    out.append(c)
+
+    # One-sector device: too small to hold a GPT header at all.  Same code
+    # path as partition.rs:214, reached by size rather than by field value.
+    c = Case("p09-tiny-device", "image", "block",
+             "CONFIRMED: a 512-byte device panics reading the GPT header "
+             "(partition.rs:214)")
+    c.image_note = "512-byte device"
+    c.recipe = {"kind": "zeros", "bytes": 512}
+    out.append(c)
+
+    # The pristine ext2 image with no GPT anywhere: the everyday case, and
+    # the one a broken harness would also break.
+    c = Case("p10-plain-image", "image", "block",
+             "CONTROL: a plain image with no partition table boots cleanly")
+    c.image_note = "pristine seed image, no GPT"
+    c.recipe = {"kind": "seed"}
+    out.append(c)
+
+    return out
+
+
+# GPT header layout, from include/uapi/linux/... as the kernel reads it:
+# signature(8) revision(4) header_size(4) crc(4) reserved(4) my_lba(8)
+# alternate_lba(8) first_usable_lba(8) last_usable_lba(8)
+# disk_guid(16) partition_entry_lba(8) nr_partition_entries(4)
+# sizeof_partition_entry(4) partition_entry_array_crc(4)
+GPT_ENTRY_LBA_OFF = 72
+GPT_NR_ENTRIES_OFF = 80
+GPT_ENTRY_SIZE_OFF = 84
+
+
+def gpt_header(size_of_entry, nr_entries, entry_lba, disk_bytes=8 << 20):
+    """An 8 MiB image whose LBA 1 is a GPT header with the given fields.
+
+    LBA 0 stays all zero, which is exactly the condition in `parse()` that
+    takes the GPT arm: `mbr.check_signature()` is false, so the code reads a
+    GPT header it never asked for.  That is the bug; the control reproduces
+    the same shape with values that happen to be safe.
+    """
+    img = bytearray(disk_bytes)
+    h = 512
+    img[h:h + 8] = b"EFI PART"
+    struct.pack_into("<I", img, h + 8, 0x00010000)      # revision
+    struct.pack_into("<I", img, h + 12, 92)            # header size
+    struct.pack_into("<Q", img, h + 24, 1)             # my_lba
+    struct.pack_into("<Q", img, h + 32, disk_bytes // 512 - 1)   # alternate
+    struct.pack_into("<Q", img, h + 40, 34)            # first usable
+    struct.pack_into("<Q", img, h + 48, disk_bytes // 512 - 34)  # last usable
+    img[h + 56:h + 72] = b"\x11" * 16                  # disk guid
+    struct.pack_into("<Q", img, h + GPT_ENTRY_LBA_OFF, entry_lba)
+    struct.pack_into("<I", img, h + GPT_NR_ENTRIES_OFF, nr_entries)
+    struct.pack_into("<I", img, h + GPT_ENTRY_SIZE_OFF, size_of_entry)
+    return bytes(img)
+
+
+def build_image(rec, seed_bytes):
+    """Materialise an image case from its recorded recipe.
+
+    The images are not committed: five 8 MiB blobs would dominate the
+    repository for no benefit, since each is a dozen bytes of header on top
+    of zeros.  The recipe is committed instead and rebuilt on the runner, so
+    what is under version control is the *intent* -- "partition_entry_lba is
+    0x00FFFFF0" -- rather than a hex dump nobody can review.
+    """
+    recipe = rec.get("image_recipe") or {}
+    kind = recipe.get("kind")
+    if kind == "gpt":
+        return gpt_header(recipe["size_of_entry"], recipe["nr_entries"],
+                          recipe["entry_lba"], recipe.get("bytes", 8 << 20))
+    if kind == "zeros":
+        return b"\x00" * recipe["bytes"]
+    if kind == "seed":
+        if seed_bytes is None:
+            raise ValueError("case %s needs a seed image" % rec["id"])
+        return seed_bytes
+    raise ValueError("unknown image recipe %r" % kind)
+
+
+# ---------------------------------------------------------------------------
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("out", nargs="?", default=os.path.join(ROOT, "canary"),
+                    help="canary directory (default: ./canary)")
+    ap.add_argument("--seed", default=None,
+                    help="pristine seed image; only needed for --check or "
+                         "--write-images")
+    ap.add_argument("--write-images", action="store_true",
+                    help="also materialise the image cases under <out>/images "
+                         "(8 MiB each -- for local debugging, not for git)")
+    ap.add_argument("--check", action="store_true",
+                    help="regenerate and fail if anything changed; the CI "
+                         "form of this script is a drift detector")
+    args = ap.parse_args()
+
+    cases = program_cases() + probe_cases()
+
+    ids = [c.id for c in cases]
+    assert len(ids) == len(set(ids)), "duplicate case id"
+
+    seed_bytes = None
+    if args.seed:
+        seed_bytes = open(args.seed, "rb").read()
+
+    manifest = []
+    for c in cases:
+        rec = {"id": c.id, "kind": c.kind, "domain": c.domain,
+               "note": c.note, "ops": 0, "file": None, "sha256": None}
+        if c.kind == "program":
+            blob = c.blob()
+            rec["file"] = "cases/" + c.id + ".prog"
+            rec["ops"] = len(c.prog.syscalls)
+            rec["sha256"] = hashlib.sha256(blob).hexdigest()[:16]
+            rec["summary"] = [repr(s) for s in c.prog.syscalls]
+        else:
+            rec["image_recipe"] = c.recipe
+            rec["summary"] = c.image_note
+            if args.write_images:
+                data = build_image(rec, seed_bytes)
+                with open(os.path.join(args.out, "images", c.id + ".img"),
+                          "wb") as f:
+                    f.write(data)
+                rec["sha256"] = hashlib.sha256(data).hexdigest()[:16]
+        manifest.append(rec)
+
+    doc = {"version": 1, "seed_sha256":
+           hashlib.sha256(seed_bytes).hexdigest()[:16] if seed_bytes else None,
+           "cases": manifest}
+    text = json.dumps(doc, indent=2) + "\n"
+    mpath = os.path.join(args.out, "manifest.json")
+
+    if args.check:
+        drift = []
+        if os.path.exists(mpath):
+            old = json.load(open(mpath))
+            old_by = {r["id"]: r for r in old.get("cases", [])}
+            for r in manifest:
+                o = old_by.get(r["id"])
+                if o is None:
+                    drift.append("new case %s" % r["id"])
+                elif o.get("sha256") != r["sha256"] or \
+                        o.get("ops") != r["ops"]:
+                    drift.append("%s changed (%s -> %s)"
+                                 % (r["id"], o.get("sha256"), r["sha256"]))
+            for cid in old_by:
+                if cid not in ids:
+                    drift.append("case %s was deleted" % cid)
+        else:
+            drift.append("manifest.json does not exist yet")
+        if drift:
+            for d in drift:
+                print("DRIFT: " + d)
+            print("\nRun `python3 tools/mkcanary.py` and commit the result if "
+                  "the change is intended.")
+            return 1
+        print("canary: up to date (%d cases)" % len(manifest))
+        return 0
+
+    os.makedirs(os.path.join(args.out, "cases"), exist_ok=True)
+    if args.write_images:
+        os.makedirs(os.path.join(args.out, "images"), exist_ok=True)
+    for c in cases:
+        if c.kind != "program":
+            continue
+        with open(os.path.join(args.out, "cases", c.id + ".prog"), "wb") as f:
+            f.write(c.blob())
+    with open(mpath, "w") as f:
+        f.write(text)
+
+    n_prog = sum(1 for r in manifest if r["kind"] == "program")
+    print("canary: %d cases (%d program, %d image) in %s"
+          % (len(manifest), n_prog, len(manifest) - n_prog, args.out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

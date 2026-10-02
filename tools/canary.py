@@ -1,0 +1,351 @@
+"""Replay the canary and decide, per finding, whether it is news.
+
+The verdict is three-way on purpose.  A binary pass/fail cannot tell these
+apart, and they call for opposite responses:
+
+    new       (red)    the kernel changed behaviour in a way nobody recorded
+    known     (green)  the recorded divergence is still there, unchanged
+    vanished  (yellow) a recorded divergence stopped happening
+
+`vanished` is the one a two-state oracle throws away, and it is the most
+informative: a bug that went away is either a fix (close the issue, retire the
+baseline entry) or a regression in the *model* (the canary stopped judging
+something it used to).  Reporting it as green would call both "fine".
+
+Everything here is deliberately not the fuzzer.  No mutation, no corpus, no
+randomness -- a fixed 35-case set replayed byte-for-byte, so the only variable
+is the kernel under test.
+"""
+
+import argparse
+import concurrent.futures as futures
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+
+sys.path.insert(0, ROOT)
+sys.path.insert(0, HERE)
+
+# What the guest prints for each syscall it issued:
+#   [SX 7] openat r=3 e=0
+SX_RE = re.compile(r"\[SX\s+(\d+)\]\s+(\w+)\s+r=(-?\d+)\s+e=(-?\d+)")
+
+# Asterinas prints the panic site, which is the only stable identity a crash
+# has: the message text changes with wording, the file:line does not.
+PANIC_RE = re.compile(r"Uncaught panic:(.*?)\n\s*at\s+(\S+)", re.S)
+LOCATION_RE = re.compile(r"([\w./-]+\.rs):(\d+)")
+
+EXIT_OK = 33            # (ExitCode::Success 0x10 << 1) | 1
+EXIT_PANIC = 65         # (ExitCode::Failure 0x20 << 1) | 1
+
+DEFAULT_ISO = "/home/ubuntu/asterfuzz/asterfuzz.iso"
+DEFAULT_OVMF = "/root/ovmf/release/OVMF.fd"
+DEFAULT_SEED = "/home/ubuntu/asterfuzz/seed_ext2_v2.img"
+
+
+# --------------------------------------------------------------------------
+# what counts as a finding
+# --------------------------------------------------------------------------
+
+def l1_findings(console, rc, timed_out):
+    """Crash- and hang-class findings, as stable signature strings."""
+    out = []
+    if timed_out:
+        out.append("L1:hang")
+    m = PANIC_RE.search(console)
+    if m:
+        loc = LOCATION_RE.search(m.group(2) or "")
+        if loc:
+            out.append("L1:panic:%s:%s" % (os.path.basename(loc.group(1)),
+                                           loc.group(2)))
+        else:
+            first = (m.group(1).strip().splitlines() or ["?"])[0]
+            out.append("L1:panic:%s" % first[:60])
+    if rc not in (EXIT_OK, EXIT_PANIC) and not out:
+        # Neither a clean exit nor a panic we recognised: a triple fault, a
+        # reboot loop cut short, a QEMU that refused to start.  Worth its own
+        # signature rather than being folded into "hang".
+        out.append("L1:exit:%d" % rc)
+    return out
+
+
+def l2_findings(console, expects, enabled, notes=()):
+    """Errno divergences, as `name:actual:expected`.
+
+    The order is the one the campaign's own reports use, so a signature in a
+    GitHub issue and a signature in the baseline are the same string.
+    """
+    seen = {}
+    for m in SX_RE.finditer(console):
+        i = int(m.group(1))
+        if not (0 <= i < len(expects)) or not enabled[i]:
+            continue
+        actual, want = int(m.group(4)), expects[i]
+        if actual != want:
+            seen.setdefault("%s:%d:%d" % (m.group(2), actual, want), i)
+    return sorted(seen)
+
+
+def unmodelled(notes=()):
+    return sorted({n for n in notes if "no model" in n})
+
+
+# --------------------------------------------------------------------------
+# one boot
+# --------------------------------------------------------------------------
+
+def qemu_cmd(iso, ovmf, work, timeout_s):
+    return (
+        "qemu-system-x86_64 "
+        "-drive file=%s,format=raw,index=2,media=cdrom "
+        "-cpu Icelake-Server,+x2apic,+vmx -smp 1 -m 1G --no-reboot "
+        "-machine q35,kernel-irqchip=split -accel tcg "
+        "-serial file:%s -display none "
+        "-device isa-debug-exit,iobase=0xf4,iosize=0x04 "
+        "-device virtio-blk-pci,bus=pcie.0,addr=0x6,drive=x0,serial=vfz,"
+        "disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1,"
+        "request-merging=off,backend_defaults=off,discard=off,"
+        "write-zeroes=off,event_idx=off,indirect_desc=off "
+        "-drive if=none,format=raw,id=x0,file=%s "
+        "-device virtio-blk-pci,bus=pcie.0,addr=0xd,drive=x3,serial=vw2,"
+        "disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1 "
+        "-drive if=none,format=raw,id=x3,file=%s "
+        "-bios %s"
+    ) % (iso, os.path.join(work, "console"), os.path.join(work, "disk.img"),
+         os.path.join(work, "ops.img"), ovmf)
+
+
+def boot_case(rec, manifest, seed_bytes, work, env, timeout_s=150):
+    """Run one case in its own directory; return its raw observations."""
+    os.makedirs(work, exist_ok=True)
+
+    if rec["kind"] == "program":
+        workload = open(os.path.join(manifest["dir"], rec["file"]),
+                        "rb").read()
+        disk = seed_bytes
+    else:
+        import mkcanary
+        disk = mkcanary.build_image(rec, seed_bytes)
+        # An image case still needs *a* workload: the guest's init reads the
+        # second disk before it mounts anything, so an absent ops.img is a
+        # harness failure indistinguishable from the panic being observed.
+        workload = open(os.path.join(manifest["dir"],
+                                     manifest["carrier"]["file"]), "rb").read()
+
+    open(os.path.join(work, "ops.img"), "wb").write(
+        workload + b"\x00" * ((-len(workload)) % 512))
+    open(os.path.join(work, "disk.img"), "wb").write(disk)
+
+    started = time.time()
+    proc = subprocess.run(
+        "timeout %d %s" % (timeout_s, qemu_cmd(env["iso"], env["ovmf"],
+                                               work, timeout_s)),
+        shell=True, capture_output=True)
+    rc = proc.returncode
+    timed_out = rc == 124
+    con_path = os.path.join(work, "console")
+    console = (open(con_path, errors="replace").read()
+               if os.path.exists(con_path) else "")
+    console = re.sub(r"\x1b\[[0-9;]*m", "", console)
+
+    return {"id": cid, "rc": rc, "timed_out": timed_out,
+            "console": console, "secs": round(time.time() - started, 1),
+            "stderr": (proc.stderr or b"").decode(errors="replace")[-400:]}
+
+
+# --------------------------------------------------------------------------
+# the run
+# --------------------------------------------------------------------------
+
+def run_case(rec, ctx):
+    work = os.path.join(ctx["scratch"], rec["id"])
+    shutil.rmtree(work, ignore_errors=True)
+    try:
+        obs = boot_case(rec, ctx["manifest"], ctx["seed"], work, ctx["env"],
+                        ctx["timeout"])
+    except Exception as exc:                      # harness bug, not a finding
+        shutil.rmtree(work, ignore_errors=True)
+        return {"id": rec["id"], "error": repr(exc), "findings": [],
+                "l2": [], "unmodelled": [], "notes": [], "secs": 0}
+    shutil.rmtree(work, ignore_errors=True)
+
+    rec_case = ctx["by_id"][rec["id"]]
+    expects, enabled, notes = [], [], []
+    if rec["kind"] == "program":
+        expects, enabled, notes = predict(rec_case, ctx)
+    findings = l1_findings(obs["console"], obs["rc"], obs["timed_out"])
+    l2 = l2_findings(obs["console"], expects, enabled, notes)
+    obs.update({"findings": findings, "l2": l2,
+                "unmodelled": unmodelled(notes), "notes": notes[:3],
+                "expect_error": None})
+    return obs
+
+
+def predict(rec, ctx):
+    """The model's answer for this case, from the seed image's own contents."""
+    import mkcanary
+    from oracle.program import deserialize
+    from oracle.model import tree_from_image
+    from oracle.model import SysReplay, Tree
+
+    blob = open(os.path.join(ctx["manifest"]["dir"], rec["file"]),
+                "rb").read()
+    prog = deserialize(blob, for_execution=True)
+    base = tree_from_image(ctx["seed"])
+    if base is None:
+        base = Tree()
+    r = SysReplay(prog, base).replay()
+    return r.expects, r.enabled, r.notes
+
+
+def load_baseline(path):
+    if not path or not os.path.exists(path):
+        return {}
+    doc = json.load(open(path))
+    return {e["sig"]: e for e in doc.get("entries", [])}
+
+
+def classify(findings, baseline):
+    """Split this run's signatures into new / known / vanished."""
+    seen = set(findings)
+    known_sigs = set(baseline)
+    return {
+        "new": sorted(s for s in seen if s not in known_sigs),
+        "known": sorted(s for s in seen if s in known_sigs),
+        "vanished": sorted(s for s in known_sigs if s not in seen),
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--canary", default=os.path.join(ROOT, "canary"))
+    ap.add_argument("--known", default=os.path.join(ROOT, "canary",
+                                                   "known-divergences.json"))
+    ap.add_argument("--out", default=None, help="write the JSON report here")
+    ap.add_argument("--iso", default=os.environ.get("SMOKE_ISO", DEFAULT_ISO))
+    ap.add_argument("--ovmf", default=os.environ.get("SMOKE_OVMF",
+                                                     DEFAULT_OVMF))
+    ap.add_argument("--seed", default=os.environ.get("SMOKE_SEED",
+                                                     DEFAULT_SEED))
+    ap.add_argument("--scratch", default="/tmp/asterfuzz-canary")
+    ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--timeout", type=int, default=150)
+    ap.add_argument("--only", default=None,
+                    help="comma-separated case ids or prefixes (p0, c1)")
+    ap.add_argument("--update", action="store_true",
+                    help="rewrite the baseline from what this run observed")
+    ap.add_argument("--no-new-is-fine", action="store_true",
+                    help="exit 0 even with new findings (for the drift check)")
+    args = ap.parse_args()
+
+    manifest_path = os.path.join(args.canary, "manifest.json")
+    if not os.path.exists(manifest_path):
+        sys.exit("no manifest at %s -- run tools/mkcanary.py first"
+                 % manifest_path)
+    manifest = json.load(open(manifest_path))
+    manifest["dir"] = args.canary
+    # The program an image case carries along: the cheapest one there is, so
+    # that an image finding is about the image and nothing else.
+    program_cases = [c for c in manifest["cases"] if c["kind"] == "program"]
+    manifest["carrier"] = min(program_cases, key=lambda c: c["ops"])
+    cases = manifest["cases"]
+
+    if args.only:
+        wanted = [w.strip() for w in args.only.split(",") if w.strip()]
+        cases = [c for c in cases if any(c["id"] == w or c["id"].startswith(w)
+                                         for w in wanted)]
+
+    for path, what in ((args.iso, "ISO"), (args.ovmf, "OVMF")):
+        if not os.path.exists(path):
+            sys.exit("INFRA: %s not found: %s" % (what, path))
+    if not os.path.exists(args.seed):
+        sys.exit("INFRA: seed image not found: %s" % args.seed)
+
+    seed_bytes = open(args.seed, "rb").read()
+    ctx = {"manifest": manifest, "seed": seed_bytes, "env": args.__dict__,
+           "timeout": args.timeout, "by_id": {c["id"]: c for c in cases},
+           "scratch": args.scratch}
+    os.makedirs(args.scratch, exist_ok=True)
+
+    baseline = load_baseline(args.known)
+    print("canary: %d cases, %d baseline entries, %d jobs"
+          % (len(cases), len(baseline), args.jobs))
+
+    results = []
+    started = time.time()
+    with futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for obs in pool.map(lambda c: run_case(c, ctx), cases):
+            results.append(obs)
+            mark = "!" if obs.get("error") or obs["findings"] or obs["l2"] else "."
+            print("  %s %-24s %5.1fs rc=%-4s %s"
+                  % (mark, obs["id"], obs["secs"], obs.get("rc"),
+                     "; ".join(obs["findings"] + obs["l2"]) or "clean"),
+                  flush=True)
+
+    all_sigs = sorted({s for o in results for s in o["findings"] + o["l2"]})
+    verdict = classify(all_sigs, baseline)
+    errors = [o for o in results if o.get("error")]
+
+    print("\n%d cases in %.0fs" % (len(results), time.time() - started))
+    print("observed %d distinct signatures: %d known, %d new"
+          % (len(all_sigs), len(verdict["known"]), len(verdict["new"])))
+    for s in verdict["new"]:
+        where = [o["id"] for o in results
+                 if s in o["findings"] + o["l2"]]
+        print("  NEW      %-28s %s" % (s, ",".join(where)))
+    for s in verdict["vanished"]:
+        print("  VANISHED %-28s (a fix, or the model stopped judging)" % s)
+    for o in errors:
+        print("  HARNESS  %-28s %s" % (o["id"], o["error"]))
+
+    report = {"cases": len(results), "signatures": all_sigs,
+              "new": verdict["new"], "known": verdict["known"],
+              "vanished": verdict["vanished"],
+              "results": [{k: o.get(k) for k in
+                           ("id", "rc", "secs", "findings", "l2",
+                            "unmodelled", "error")} for o in results]}
+    if args.out:
+        with open(args.out, "w") as f:
+            json.dump(report, f, indent=2)
+            f.write("\n")
+        print("report: %s" % args.out)
+
+    if args.update:
+        entries = []
+        for s in all_sigs:
+            prev = baseline.get(s, {})
+            entries.append({
+                "sig": s,
+                "status": prev.get("status", "open"),
+                "cases": [o["id"] for o in results
+                          if s in o["findings"] + o["l2"]],
+                "note": prev.get("note", ""),
+                "issue": prev.get("issue", ""),
+            })
+        doc = {"version": 1,
+               "description": "Recorded kernel behaviour that differs from "
+                              "Linux. The canary is expected to keep "
+                              "reproducing these; a new signature is a red "
+                              "build, a vanished one is a yellow build.",
+               "entries": entries}
+        with open(args.known, "w") as f:
+            json.dump(doc, f, indent=2)
+            f.write("\n")
+        print("baseline updated: %s (%d entries)" % (args.known, len(entries)))
+
+    if errors:
+        return 2
+    if verdict["new"] and not args.no_new_is_fine:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

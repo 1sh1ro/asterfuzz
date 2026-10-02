@@ -1247,6 +1247,57 @@ class SysReplay:
         return self._chown(node, self._int(self._a(sc, 2)),
                            self._int(self._a(sc, 3)))
 
+    def sc_renameat(self, sc):
+        # renameat is renameat2 with no flags word; `_a` defaults the missing
+        # fifth argument to 0, so the handler is literally the same code.  It
+        # was missing, and a syscall the model cannot judge is one the oracle
+        # reports as "no model" and skips -- which reads as coverage and is
+        # not: the canary's rename-into-a-missing-directory case was silently
+        # unjudged until this was noticed.
+        return self.sc_renameat2(sc)
+
+    def sc_fchmodat2(self, sc):
+        # fchmodat2 differs from fchmodat only in that it accepts AT_EMPTY_PATH.
+        # Both take (dirfd, path, mode, flags), and `_lookup` already refuses
+        # an empty path with ENOENT, which is not what either call does --
+        # but that is a separate question from this one, and an unmodelled
+        # syscall is worse than a slightly wrong one because it is invisible.
+        return self.sc_fchmodat(sc)
+
+    def _chown_by_path(self, sc, follow=True, base=0):
+        """(path, uid, gid) at `base`, or (dirfd, path, uid, gid) from `base`.
+
+        chown/chownat are the same operation with the dirfd in different
+        places, and getting that wrong is the kind of error that predicts a
+        plausible errno for an argument the kernel never looked at.
+        """
+        if base:
+            path = self._abs(self._a(sc, base), self._str(self._a(sc, base + 1)))
+            u, g = base + 2, base + 3
+        else:
+            path = self._abs(Arg_lit(AT_FDCWD), self._str(self._a(sc, base)))
+            u, g = base + 1, base + 2
+        e, node, _ = self._lookup(path, follow)
+        if e:
+            return e
+        return self._chown(node, self._int(self._a(sc, u)),
+                           self._int(self._a(sc, g)))
+
+    def sc_chown(self, sc):
+        # chown(2) follows a final symlink; lchown(2) does not.  Both exist in
+        # the kernel's dispatch table at their i386 numbers, so both are
+        # reachable from a generated program.
+        return self._chown_by_path(sc, follow=True, base=0)
+
+    def sc_lchown(self, sc):
+        return self._chown_by_path(sc, follow=False, base=0)
+
+    def sc_chownat(self, sc):
+        return self._chown_by_path(sc, follow=True, base=1)
+
+    def sc_lchownat(self, sc):
+        return self._chown_by_path(sc, follow=False, base=1)
+
     def sc_utimensat(self, sc):
         flags = self._int(self._a(sc, 3))
         # utimensat's flags word is a from_bits over exactly two bits, and

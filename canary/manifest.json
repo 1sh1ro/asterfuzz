@@ -1,0 +1,479 @@
+{
+  "version": 1,
+  "seed_sha256": null,
+  "cases": [
+    {
+      "id": "c01-open-rw",
+      "kind": "program",
+      "domain": "namespace",
+      "note": "open O_RDWR on an owned 0644 file, then close",
+      "ops": 2,
+      "file": "cases/c01-open-rw.prog",
+      "sha256": "2cdb4f25d887889c",
+      "summary": [
+        "openat(dirfd=-100, path=v3, flags=2, mode=420)",
+        "close(fd=v2)"
+      ]
+    },
+    {
+      "id": "c02-open-ro-then-write",
+      "kind": "program",
+      "domain": "permission",
+      "note": "O_RDONLY fd then write: EBADF from the fd, not EACCES from the inode",
+      "ops": 3,
+      "file": "cases/c02-open-ro-then-write.prog",
+      "sha256": "2e6561f9355da1b8",
+      "summary": [
+        "openat(dirfd=-100, path=v4, flags=0, mode=0)",
+        "write(fd=v2, buf=v3, count=64)",
+        "close(fd=v2)"
+      ]
+    },
+    {
+      "id": "c03-open-mode0-as-user",
+      "kind": "program",
+      "domain": "permission",
+      "note": "mode-0 file opened by a non-owner must be refused",
+      "ops": 4,
+      "file": "cases/c03-open-mode0-as-user.prog",
+      "sha256": "e5fb46a58dbc6e11",
+      "summary": [
+        "openat(dirfd=-100, path=v2, flags=0, mode=0)",
+        "setresuid(ruid=1000, euid=1000, suid=1000)",
+        "openat(dirfd=-100, path=v3, flags=0, mode=0)",
+        "setresuid(ruid=0, euid=0, suid=0)"
+      ]
+    },
+    {
+      "id": "c04-open-o-wronly-trunc",
+      "kind": "program",
+      "domain": "flags",
+      "note": "O_WRONLY|O_TRUNC on a read-only file",
+      "ops": 1,
+      "file": "cases/c04-open-o-wronly-trunc.prog",
+      "sha256": "0645d9fcc2b16e7d",
+      "summary": [
+        "openat(dirfd=-100, path=v2, flags=513, mode=0)"
+      ]
+    },
+    {
+      "id": "c05-truncate-grow",
+      "kind": "program",
+      "domain": "size",
+      "note": "truncate up on an owned file must succeed",
+      "ops": 1,
+      "file": "cases/c05-truncate-grow.prog",
+      "sha256": "c2bad5db417f58e9",
+      "summary": [
+        "truncate(path=-100, length=v2)"
+      ]
+    },
+    {
+      "id": "c06-ftruncate-negative",
+      "kind": "program",
+      "domain": "size",
+      "note": "negative length is EINVAL",
+      "ops": 3,
+      "file": "cases/c06-ftruncate-negative.prog",
+      "sha256": "5ab5ffc5c7a5614d",
+      "summary": [
+        "openat(dirfd=-100, path=v3, flags=2, mode=0)",
+        "ftruncate(fd=v2, length=-4096)",
+        "close(fd=v2)"
+      ]
+    },
+    {
+      "id": "c07-truncate-dir",
+      "kind": "program",
+      "domain": "type",
+      "note": "truncate on a directory is EISDIR",
+      "ops": 1,
+      "file": "cases/c07-truncate-dir.prog",
+      "sha256": "1eb2a640fb72ae71",
+      "summary": [
+        "truncate(path=-100, length=v2)"
+      ]
+    },
+    {
+      "id": "c08-truncate-held-fd-after-chmod",
+      "kind": "program",
+      "domain": "permission",
+      "note": "held-fd rule: access is fixed at open, chmod afterwards is inert",
+      "ops": 3,
+      "file": "cases/c08-truncate-held-fd-after-chmod.prog",
+      "sha256": "56b1d09bcd48b92b",
+      "summary": [
+        "openat(dirfd=-100, path=v3, flags=0, mode=0)",
+        "fchmodat(dirfd=-100, path=v4, mode=0, flags=0)",
+        "close(fd=v2)"
+      ]
+    },
+    {
+      "id": "c09-mkdir-then-rmdir",
+      "kind": "program",
+      "domain": "namespace",
+      "note": "create a directory and remove it again",
+      "ops": 2,
+      "file": "cases/c09-mkdir-then-rmdir.prog",
+      "sha256": "aa6c5a8ede384468",
+      "summary": [
+        "mkdirat(dirfd=-100, path=v2, mode=493)",
+        "unlinkat(dirfd=-100, path=v3, flags=512)"
+      ]
+    },
+    {
+      "id": "c10-rmdir-nonempty",
+      "kind": "program",
+      "domain": "namespace",
+      "note": "ENOTEMPTY, not ENOENT, on a populated directory",
+      "ops": 1,
+      "file": "cases/c10-rmdir-nonempty.prog",
+      "sha256": "78dc6a26aa578efa",
+      "summary": [
+        "unlinkat(dirfd=-100, path=v2, flags=512)"
+      ]
+    },
+    {
+      "id": "c11-unlink-setgid-dir-as-user",
+      "kind": "program",
+      "domain": "permission",
+      "note": "setgid directory denies a non-owner the unlink",
+      "ops": 3,
+      "file": "cases/c11-unlink-setgid-dir-as-user.prog",
+      "sha256": "f9d2201575888ba0",
+      "summary": [
+        "setresuid(ruid=1000, euid=1000, suid=1000)",
+        "unlinkat(dirfd=-100, path=v2, flags=0)",
+        "setresuid(ruid=0, euid=0, suid=0)"
+      ]
+    },
+    {
+      "id": "c12-unlink-sticky-other-owner",
+      "kind": "program",
+      "domain": "permission",
+      "note": "sticky bit: root may unlink, and the model must say so",
+      "ops": 1,
+      "file": "cases/c12-unlink-sticky-other-owner.prog",
+      "sha256": "c3cc47f90f0b6479",
+      "summary": [
+        "unlinkat(dirfd=-100, path=v2, flags=0)"
+      ]
+    },
+    {
+      "id": "c13-rename-into-missing-dir",
+      "kind": "program",
+      "domain": "namespace",
+      "note": "ENOENT when the rename target's parent does not exist",
+      "ops": 1,
+      "file": "cases/c13-rename-into-missing-dir.prog",
+      "sha256": "66fd44670a476bee",
+      "summary": [
+        "renameat(a0=-100, a1=v2, a2=v3, a3=0)"
+      ]
+    },
+    {
+      "id": "c14-link-then-unlink",
+      "kind": "program",
+      "domain": "link",
+      "note": "hardlink raises nlink; unlink leaves the original",
+      "ops": 2,
+      "file": "cases/c14-link-then-unlink.prog",
+      "sha256": "a1df7409f3237dd8",
+      "summary": [
+        "linkat(olddirfd=-100, oldpath=v2, newdirfd=v3, newpath=0)",
+        "unlinkat(dirfd=-100, path=v4, flags=0)"
+      ]
+    },
+    {
+      "id": "c15-renameat2-noreplace",
+      "kind": "program",
+      "domain": "flags",
+      "note": "RENAME_NOREPLACE onto an existing name is EEXIST",
+      "ops": 1,
+      "file": "cases/c15-renameat2-noreplace.prog",
+      "sha256": "3b0edadb2ff59c16",
+      "summary": [
+        "renameat2(olddirfd=-100, oldpath=v2, newdirfd=v3, newpath=1)"
+      ]
+    },
+    {
+      "id": "c16-chown-other-file-as-user",
+      "kind": "program",
+      "domain": "permission",
+      "note": "chown to another uid needs privilege",
+      "ops": 3,
+      "file": "cases/c16-chown-other-file-as-user.prog",
+      "sha256": "d53eb8934f7648bd",
+      "summary": [
+        "setresuid(ruid=1000, euid=1000, suid=1000)",
+        "chown(a0=-100, a1=v2, a2=1001, a3=1001)",
+        "setresuid(ruid=0, euid=0, suid=0)"
+      ]
+    },
+    {
+      "id": "c17-fchmodat2-flags",
+      "kind": "program",
+      "domain": "flags",
+      "note": "fchmodat2 with AT_SYMLINK_NOFOLLOW on a regular file",
+      "ops": 1,
+      "file": "cases/c17-fchmodat2-flags.prog",
+      "sha256": "8315cb604c4e1922",
+      "summary": [
+        "fchmodat2(a0=-100, a1=v2, a2=416, a3=256)"
+      ]
+    },
+    {
+      "id": "c18-utimensat-now",
+      "kind": "program",
+      "domain": "time",
+      "note": "UTIME_NOW/UTIME_OMIT sentinels must be honoured, not taken as times",
+      "ops": 1,
+      "file": "cases/c18-utimensat-now.prog",
+      "sha256": "96b51432ba230ee5",
+      "summary": [
+        "utimensat(dirfd=-100, path=v3, times=v2, flags=0)"
+      ]
+    },
+    {
+      "id": "c19-getdents-on-file-fd",
+      "kind": "program",
+      "domain": "type",
+      "note": "getdents64 on a file descriptor is ENOTDIR",
+      "ops": 3,
+      "file": "cases/c19-getdents-on-file-fd.prog",
+      "sha256": "5fe86056d64d6942",
+      "summary": [
+        "openat(dirfd=-100, path=v4, flags=0, mode=0)",
+        "getdents64(fd=v2, dirp=v3)",
+        "close(fd=v2)"
+      ]
+    },
+    {
+      "id": "c20-open-dir-then-write",
+      "kind": "program",
+      "domain": "type",
+      "note": "write on a directory descriptor is EBADF",
+      "ops": 3,
+      "file": "cases/c20-open-dir-then-write.prog",
+      "sha256": "0771292164652e72",
+      "summary": [
+        "openat(dirfd=-100, path=v4, flags=65536, mode=0)",
+        "write(fd=v2, buf=v3, count=16)",
+        "close(fd=v2)"
+      ]
+    },
+    {
+      "id": "c21-lseek-dir",
+      "kind": "program",
+      "domain": "type",
+      "note": "lseek on a directory descriptor is ESPIPE",
+      "ops": 3,
+      "file": "cases/c21-lseek-dir.prog",
+      "sha256": "36dc0365a59ca416",
+      "summary": [
+        "openat(dirfd=-100, path=v3, flags=65536, mode=0)",
+        "lseek(fd=v2, offset=0, whence=1)",
+        "close(fd=v2)"
+      ]
+    },
+    {
+      "id": "c22-symlink-then-open-nofollow",
+      "kind": "program",
+      "domain": "symlink",
+      "note": "O_NOFOLLOW on a symlink is ELOOP, not ENOENT",
+      "ops": 2,
+      "file": "cases/c22-symlink-then-open-nofollow.prog",
+      "sha256": "5d27394b43bd78cb",
+      "summary": [
+        "symlinkat(target=-100, newdirfd=v2, newpath=v3)",
+        "openat(dirfd=-100, path=v4, flags=131072, mode=0)"
+      ]
+    },
+    {
+      "id": "c23-xattr-roundtrip",
+      "kind": "program",
+      "domain": "xattr",
+      "note": "set/get/list/remove xattr on an owned file",
+      "ops": 4,
+      "file": "cases/c23-xattr-roundtrip.prog",
+      "sha256": "64f9cbce4a6055d6",
+      "summary": [
+        "setxattr(path=-100, name=v5, value=v3, flags=v4)",
+        "getxattr(path=-100, name=v6, value=v3)",
+        "listxattr(path=-100, list=v7)",
+        "removexattr(path=-100, name=v8)"
+      ]
+    },
+    {
+      "id": "c24-fallocate-punch",
+      "kind": "program",
+      "domain": "fallocate",
+      "note": "PUNCH_HOLE|KEEP_SIZE is the one mode ext2 implements",
+      "ops": 3,
+      "file": "cases/c24-fallocate-punch.prog",
+      "sha256": "80beedbb68cd5099",
+      "summary": [
+        "openat(dirfd=-100, path=v3, flags=2, mode=0)",
+        "fallocate(fd=v2, offset=3, len=0, mode=4096)",
+        "close(fd=v2)"
+      ]
+    },
+    {
+      "id": "c25-fallocate-badflag",
+      "kind": "program",
+      "domain": "fallocate",
+      "note": "a bit outside the supported mask is EOPNOTSUPP, not EINVAL",
+      "ops": 3,
+      "file": "cases/c25-fallocate-badflag.prog",
+      "sha256": "7160362e6e001ccd",
+      "summary": [
+        "openat(dirfd=-100, path=v3, flags=2, mode=0)",
+        "fallocate(fd=v2, offset=4, len=0, mode=4096)",
+        "close(fd=v2)"
+      ]
+    },
+    {
+      "id": "p01-fallocate-mode0",
+      "kind": "program",
+      "domain": "fallocate",
+      "note": "CONFIRMED: fallocate mode 0 returns EINVAL, Linux returns EOPNOTSUPP",
+      "ops": 3,
+      "file": "cases/p01-fallocate-mode0.prog",
+      "sha256": "20b146b51e3372df",
+      "summary": [
+        "openat(dirfd=-100, path=v3, flags=2, mode=0)",
+        "fallocate(fd=v2, offset=0, len=0, mode=4096)",
+        "close(fd=v2)"
+      ]
+    },
+    {
+      "id": "p02-fallocate-mode5",
+      "kind": "program",
+      "domain": "fallocate",
+      "note": "CONFIRMED: mutually-exclusive flags reported success and wrote",
+      "ops": 3,
+      "file": "cases/p02-fallocate-mode5.prog",
+      "sha256": "9853e068d80af50e",
+      "summary": [
+        "openat(dirfd=-100, path=v3, flags=2, mode=0)",
+        "fallocate(fd=v2, offset=18, len=0, mode=4096)",
+        "close(fd=v2)"
+      ]
+    },
+    {
+      "id": "p03-setxattr-order",
+      "kind": "program",
+      "domain": "xattr",
+      "note": "CONFIRMED: setxattr validates the name before the path",
+      "ops": 1,
+      "file": "cases/p03-setxattr-order.prog",
+      "sha256": "44c1e78242f723b0",
+      "summary": [
+        "setxattr(path=-100, name=v2, value=v3, flags=0)"
+      ]
+    },
+    {
+      "id": "p04-removexattr-acl",
+      "kind": "program",
+      "domain": "xattr",
+      "note": "CONFIRMED: removexattr accepts system.posix_acl_*",
+      "ops": 1,
+      "file": "cases/p04-removexattr-acl.prog",
+      "sha256": "067972636deeb216",
+      "summary": [
+        "removexattr(path=-100, name=v3)"
+      ]
+    },
+    {
+      "id": "p05-gpt-control",
+      "kind": "image",
+      "domain": "block",
+      "note": "CONTROL: well-formed GPT header fields must boot cleanly",
+      "ops": 0,
+      "file": null,
+      "sha256": null,
+      "image_recipe": {
+        "kind": "gpt",
+        "size_of_entry": 128,
+        "nr_entries": 128,
+        "entry_lba": 2
+      },
+      "summary": "GPT header, size_of_partition_entry=128, nr=128, lba=2"
+    },
+    {
+      "id": "p06-gpt-zero-entry-size",
+      "kind": "image",
+      "domain": "block",
+      "note": "CONFIRMED: size_of_partition_entry=0 divides by zero (partition.rs:223)",
+      "ops": 0,
+      "file": null,
+      "sha256": null,
+      "image_recipe": {
+        "kind": "gpt",
+        "size_of_entry": 0,
+        "nr_entries": 128,
+        "entry_lba": 2
+      },
+      "summary": "size_of_partition_entry=0"
+    },
+    {
+      "id": "p07-gpt-huge-entry-size",
+      "kind": "image",
+      "domain": "block",
+      "note": "CONFIRMED: size_of_partition_entry=1024 divides by zero (partition.rs:224)",
+      "ops": 0,
+      "file": null,
+      "sha256": null,
+      "image_recipe": {
+        "kind": "gpt",
+        "size_of_entry": 1024,
+        "nr_entries": 128,
+        "entry_lba": 2
+      },
+      "summary": "size_of_partition_entry=1024"
+    },
+    {
+      "id": "p08-gpt-entry-lba-out-of-range",
+      "kind": "image",
+      "domain": "block",
+      "note": "CONFIRMED: partition_entry_lba past the end is an unwrapped InvalidArgs (partition.rs:228)",
+      "ops": 0,
+      "file": null,
+      "sha256": null,
+      "image_recipe": {
+        "kind": "gpt",
+        "size_of_entry": 128,
+        "nr_entries": 128,
+        "entry_lba": 16777200
+      },
+      "summary": "partition_entry_lba=0x00FFFFF0"
+    },
+    {
+      "id": "p09-tiny-device",
+      "kind": "image",
+      "domain": "block",
+      "note": "CONFIRMED: a 512-byte device panics reading the GPT header (partition.rs:214)",
+      "ops": 0,
+      "file": null,
+      "sha256": null,
+      "image_recipe": {
+        "kind": "zeros",
+        "bytes": 512
+      },
+      "summary": "512-byte device"
+    },
+    {
+      "id": "p10-plain-image",
+      "kind": "image",
+      "domain": "block",
+      "note": "CONTROL: a plain image with no partition table boots cleanly",
+      "ops": 0,
+      "file": null,
+      "sha256": null,
+      "image_recipe": {
+        "kind": "seed"
+      },
+      "summary": "pristine seed image, no GPT"
+    }
+  ]
+}
