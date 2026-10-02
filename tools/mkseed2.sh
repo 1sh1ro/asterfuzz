@@ -25,14 +25,23 @@ truncate -s "${SIZE_MB}M" "$OUT"
 # has to cross group boundaries. meta_bg off keeps group descriptors linear.
 # -i 2048 puts one inode per 2KB, roughly tripling inode-table density against
 # the default one-per-16KB.
+# -E hash_seed pins s_hash_seed: mke2fs generates it randomly otherwise, and
+# it lands in the superblock and every group backup (16 bytes x 5 places) --
+# the last nondeterminism after the filler source was fixed.
 mke2fs -q -t ext2 -b 4096 -I 128 -g 256 -i 2048 -L fuzzseed \
        -O ^resize_inode,^meta_bg -U 11111111-2222-3333-4444-555555555555 \
+       -E hash_seed=11111111-2222-3333-4444-555555555555 \
        "$OUT" > "$WORK/mke2fs.log" 2>&1
 
 # Content is filler; existing and being a known size is what matters.
+# The source MUST be deterministic: /dev/urandom here made every build
+# differ byte-wise (91 blocks), which breaks canary replay -- the model
+# reads the image, so its expectations change with every build.  faketime
+# freezes timestamps but cannot freeze randomness.  seq is an incrementing
+# digit stream: deterministic, and varied enough for filler.
 for spec in "small:100" "med:4096" "big:16384" "zero:0"; do
     n="${spec%%:*}"; s="${spec##*:}"
-    head -c "$((s * 2))" /dev/urandom | base64 | head -c "$s" > "$WORK/host/$n"
+    seq 1 $((s * 2)) | base64 | head -c "$s" > "$WORK/host/$n"
 done
 
 # ---------------------------------------------------------------- entry table

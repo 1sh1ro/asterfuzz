@@ -104,17 +104,26 @@ runner 上内核 ISO + OVMF 是现成的；CI 层面以内核源码树 hash 为�
 
 ## 三、施工图（按阶段，每项可打勾）
 
-### 阶段 0：仓库可测化（半天）
+### 阶段 0：仓库可测化（已完成 ✅）
 
-- [ ] `tools/mkseed2.sh` 确定性验证：连跑两次 md5 对比；不确定则改造
-      （固定时间戳字段）或改为 CI 缓存产物。**验收**：两次构建 md5 一致。
-- [ ] `tests/` 目录 + pytest 化：把 `oracle/_fallocate_check.py` 变成
-      `tests/test_model_fallocate.py`（函数化，去掉 `__main__` 壳），
-      再补一个模型语义快照测试（固定程序 → 固定预期 errno 序列，
-      防模型回归）。**验收**：`pytest -q` 本地全绿、<10 s、无 QEMU 依赖。
-- [ ] `tools/smoke.sh`：一个 hand-crafted 程序跑一次 boot，断言
-      `[SXBOOT]` 与 `[FDONE]` 存在、无 `Uncaught panic`。**验收**：
-      ~25 s 出结果，退出码语义 0/非 0。
+- [x] `tools/mkseed2.sh` 确定性验证：**实测不确定，已修复**。逐字节
+      对比两次构建把三个随机源全部揪出：①填充文件内容来自
+      `/dev/urandom`（91 个块、8508 字节差异——注释里"Content is
+      filler"正是它该被替换的理由）→ 改 `seq` 数字流；②`mke2fs` 的
+      **`s_hash_seed`** 默认随机、且落在主 superblock 和全部 4 个组
+      副本（16 字节 × 5 处）→ `-E hash_seed=` 钉死；③构建时间戳 →
+      CI 侧用 `faketime` 包一层。修复后两次构建 md5 完全一致
+      （`6f269e4e…`），且新种子模型解析 112 节点、真实 boot 通过。
+      **验收**：达成（脚本已带三处修复注释）。
+- [x] `tests/` 目录 + pytest 化：`tests/test_model_fallocate.py`
+      （实测矩阵 128 组合参数化）+ `tests/test_model_semantics.py`
+      （语义快照：降权后 held fd 不复检、字面量路径 EFAULT、close 后
+      EBADF、AFS1 魔数）。**验收**：达成——`pytest -q` 133 用例全绿、
+      0.12 s、无 QEMU 依赖。
+- [x] `tools/smoke.sh` + `tools/mksmoke.py`：固定 2-op 程序一次 boot，
+      断言退出码 33、`[SXBOOT]`、`[FDONE]`、无 panic；路径全部环境
+      变量可覆盖，infra 缺失与 guest 失败退出码分色（2/1）。**验收**：
+      达成——服务器实跑 `SMOKE OK`（~25 s）。
 
 ### 阶段 1：L0 进 PR 路径（半天）
 
@@ -283,12 +292,20 @@ ops 集，与同预算的随机战役对照改动区域产出。
 
 ## 七、今天就跑的命令
 
-文档不替代动手。当前仓库里能立刻执行的下一行：
+阶段 0 已完成。它的验证命令现在是这样（faketime 是确定性的第三块拼图）：
 
 ```sh
-# 阶段 0 第一项:验证种子镜像确定性(在装了工具链的机器上)
-bash tools/mkseed2.sh /tmp/s1.img && bash tools/mkseed2.sh /tmp/s2.img \
-  && md5sum /tmp/s1.img /tmp/s2.img
+# 种子镜像确定性（已验证：两次 md5 一致）
+faketime '2026-01-01 00:00:00 UTC' bash tools/mkseed2.sh /tmp/s1.img 8
+faketime '2026-01-01 00:00:00 UTC' bash tools/mkseed2.sh /tmp/s2.img 8
+md5sum /tmp/s1.img /tmp/s2.img
+
+# oracle 回归（133 用例，秒级，无 QEMU）
+python -m pytest tests/ -q
+
+# 启动冒烟（~25 s，一次 boot）
+bash tools/smoke.sh
 ```
 
-md5 一致 → 直接进 pytest 化；不一致 → 先修确定性，这是整条链的地基。
+下一项是阶段 1：注册 self-hosted runner，写 `l0.yml`——把上面两条
+本地命令变成 PR 路径上的两个绿勾。
