@@ -127,6 +127,36 @@ python3 tools/seedan.py seed_ext2_v2.img
 为了让战役能干净跑完全程，先排掉了三个 harness 缺陷——其中两个一直在
 悄悄污染前面每一轮的结果。
 
+### 重验后的 bug 清单
+
+全部结论都做过一次独立重验：每条声称的 bug 重新构造输入、重新 boot、
+重新对照 Linux。结果 **7 个实例、4 个问题域**成立，每条都带复现程序、
+新鲜重验和 Linux 对照：
+
+| # | 问题域 | bug | 重验方式 |
+|---|---|---|---|
+| 1 | 块层输入校验 | `parse_gpt` 除零 panic（`size_of_partition_entry=0`），`partition.rs:223` | 重建畸形镜像现场 boot，逐字 panic |
+| 2 | 块层输入校验 | `parse_gpt` 除零 panic（`size_of_partition_entry=1024`），`partition.rs:224` | 同上 |
+| 3 | 块层输入校验 | `parse_gpt` `InvalidArgs` unwrap panic（`partition_entry_lba` 越界），`partition.rs:228` | 同上 |
+| 4 | 块层输入校验 | `parse_gpt` `InvalidArgs` unwrap panic（设备只有 1 个扇区），`partition.rs:214` | 512 字节负载盘现场重触发 |
+| 5 | errno 翻译 | `fallocate` mode 0 答 `EINVAL`，Linux 同镜像答 `ENOTSUP` | guest 353 条 console 记录 + 新鲜 boot；Linux 侧重测 |
+| 6 | 假成功 | `fallocate` mode 5 返回**成功**且文件 100→4101，Linux 拒绝且分毫不动 | 现编两 op 程序（openat + fallocate），两侧同日实测 |
+| 7 | xattr 语义 | 名字校验先于路径解析（带补丁）；`removexattr` 对 ACL 名误用 `getxattr` 语义 | Linux 对照重测（坏路径+坏前缀 → ENOENT；从未设置的 ACL → 0） |
+
+Linux 对全部四张畸形 GPT 镜像只报一句 "failed to read partition
+table"——内核没崩，报错给用户。这是 1–4 与它的全部差别。
+
+**撤回 2 条**：战役 L3 层记录的两个"报错却把文件撑大"实例（100→16384、
+100→11219）在干净种子镜像上重放完整程序与全部相关前缀均无法复现，语料
+里也没有任何成功的 truncate 能解释那两个大小；最可能是镜像管线的残留
+状态。它们不再计入上面的清单。同一 bug 的"假成功"一半（第 6 条）是
+端到端新鲜验证过的，不受影响。
+
+**模型侧记录在案的缺陷与局限**（不算内核 bug，但同样是这次战役的产出）：
+降权后错误复检（99 个假发现，已修）、stdio 描述符未建模（`fsetxattr`
+误报，已记录）、缓冲区下标混入字符串变量（引擎缺陷，已修）、`mknodat`
+mode 校验缺失（已修）、`removexattr` 语义套用错误（已修）。
+
 ### 从第一次尝试到干净战役之间的三个 harness 缺陷
 
 第一次全量尝试在 25 次启动后中止。这不是 fuzzer 的 bug，前后花了三次独立实验才定位清楚。
@@ -258,6 +288,8 @@ ext2 根本没有实现 `fallocate`，Linux 对每一种 mode 都答 `ENOTSUP`�
 [docs/ORACLE_DESIGN.md](docs/ORACLE_DESIGN.md) 回答另一个问题：**测 Rust 内核，判定层该怎么设计**。主打提案瞄准一个 C 内核根本做不出的承诺：Asterinas 源码里有一套完整的按线程 panic 恢复机器（每个用户任务都包在 `catch_panics_as_oops` 里），但开关 `PANIC_ON_OOPS` 硬编码为关——把它打开，panic 就从"整轮报废的终点"变成"观察点"，配幸存性、盘上善后、泄漏、oops 风暴四类判据。配套提案：panic 位点清单（第二覆盖率）、失败原子性、errno 映射矩阵、资源普查、挂起分诊，附完整架构图和实施顺序。
 
 [docs/PILOT_PROPOSAL.md](docs/PILOT_PROPOSAL.md) 是提交给星绽领航计划的完整方案：文件系统模糊测试背景（Janus S&P'19 / Hydra SOSP'19 两篇论文的解读）、迁移到 Rust 内核的工程清单与对比、已实证的 bug 与覆盖率数字、以及一套不必每次提交全量跑的 CI/CD 分层设计（差分金丝雀 + 已知分歧清单 + 增量语料库）。
+
+[docs/CI_ROADMAP.md](docs/CI_ROADMAP.md) 是 CI/CD 的落地施工图：如实盘点现状（workflow/金丝雀/清单目前零实现），给出关键设计决策（金丝雀的三向判定——新分歧红、已知绿、消失黄；基准集 = 语料子集 + 每 bug 探针；infra/kernel 失败分色）、五个阶段的任务表（每项含文件名与验收标准）、依赖关键路径，以及今天就能跑的第一条命令。
 
 `docs/` 里还放着四个已写成报告的内核 bug（各自带复现方法，其中一个还带补丁）：GPT 分区解析 panic、ext2 上 `fallocate` 返回成功、`removexattr` 对 POSIX ACL 名字处理有误、以及 xattr 名字先于路径的顺序 bug。
 
