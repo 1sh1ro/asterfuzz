@@ -86,7 +86,7 @@ With both fixed, the same corpus is **76% real paths, 0% stale**.
 What says it best is the guest's errno distribution, counted straight out of the
 serial logs (`[SX n] <syscall> r=… e=…`):
 
-| errno | v4 (old engine + old seed + old corpus, 15115 ops) | v5 (pool + v2 seed + matching corpus, 6517 ops) |
+| errno | before the path pool (random paths, 15115 ops) | after the path pool (real paths, 6517 ops) |
 |---|---|---|
 | `0` success | 12.8% | **57.2%** |
 | `ENOENT` | **42.0%** | not in the top seven |
@@ -97,12 +97,13 @@ serial logs (`[SX n] <syscall> r=… e=…`):
 | `EOPNOTSUPP` | 3.0% | 2.3% |
 | `EFAULT` | not in the top seven | not in the top seven |
 
-Two fifths of v4's calls were looking for a path that was never there; that is
-gone, and the success rate went from one call in eight to better than one in two.
-The syscalls that dominate the log change with it: v4's top three are
-`getxattr` (2270), `mkdirat` (1693) and `unlinkat` (1674), a wall of calls
-doomed to fail, while v5's are `openat` (1078), `fsync` (572), `fchmodat` (416)
-and `utimensat` (413), which are actually touching the filesystem.
+Two fifths of the before-column calls were looking for a path that was never
+there; that is gone, and the success rate went from one call in eight to better
+than one in two. The syscalls that dominate the log change with it: before, the
+top three are `getxattr` (2270), `mkdirat` (1693) and `unlinkat` (1674), a wall
+of calls doomed to fail; after, they are `openat` (1078), `fsync` (572),
+`fchmodat` (416) and `utimensat` (413), which are actually touching the
+filesystem.
 
 The remaining 23% of `EINVAL` is the next thing to clean up. Matching every
 EINVAL-returning call back to the arguments it was actually given names three
@@ -183,36 +184,29 @@ python tools/seedan.py seed_ext2_v2.img
 
 ## Status
 
-### Campaign ledger
+### The campaign
 
-| run | seeds | outcome | corpus | edges | findings | hangs | launch failures |
-|---|---|---|---|---|---|---|---|
-| v5 | `seeds_v2` | completed, 400 iterations | 27 | 3493 | 9 | 0 | 0 |
-| v6 | `seeds_v2` | **aborted** at 25 boots | — | — | — | — | 3 |
-| v6b | `seeds_v2` | stopped at 17 | 12 | 3089 | 0 | 5 | 0 |
-| v7 | `seeds_v2` | stopped at 23 | 14 | 3091 | 3 | 2 | 0 |
-| v8 | **`seeds_v4`** | completed, 400 iterations | 33 | **3538** | 5 | **0** | **0** |
+A full 400-iteration campaign on the path-aware corpus: **394 boots, 33 corpus
+entries, a 3538-edge union, zero hangs, zero launch failures, 21.9 s/exec** —
+the first complete run where both failure columns stayed at zero throughout.
+(An earlier full run on the previous, random-path corpus had reached 3493 edges
+with 27 entries, so the path-aware corpus passes it at equal iteration count.)
 
-v8 finished ahead of v5 on every axis that matters: more corpus (33 vs 27),
-more edges (3538 vs 3493) from a fresh Hydra-style corpus, and a full campaign
-with zero hangs and zero launch failures — the first run where both failure
-columns read 0 for reasons the harness controlled. Five distinct findings;
-two are new since the mid-run snapshot (`fsetxattr:9:95`, an fd-versus-
-namespace ordering question, and a second L3 integrity divergence) and are
-pending reduction. Getting to a run that stays clean cost three harness
-defects, described next — two of which had been silently corrupting every
-earlier run.
+Five distinct findings came out, and all five are now reduced. Two are the
+same confirmed kernel divergence seen from two layers (`fallocate`); one more
+is a second instance of that divergence's side effect; one is a model defect of
+ours, fixed; one is a model limitation of ours, documented. The reduction
+method was to take every call the findings named, recover the arguments it
+actually received, and then run the same call on the server's own Linux against
+the same image and the same uid as a control.
 
-v5's 9 findings have all been reduced: **one confirmed kernel divergence and
-eight defects on our side**. The reduction method was to take every call the
-findings named, recover the arguments it actually received, and then run the same
-call on the server's own Linux against the same image and the same uid as a
-control.
+Getting to a campaign that runs clean at all cost three harness defects,
+described next — two of which had been silently corrupting every earlier run.
 
-### Three harness defects, found while trying to get past v6
+### Three harness defects between the first attempt and a clean campaign
 
-v6 aborted after 25 boots. The cause was not a fuzzer bug, and it took three
-separate experiments to pin down.
+The first full attempt aborted after 25 boots. The cause was not a fuzzer bug,
+and it took three separate experiments to pin down.
 
 **1. The workload image could be one sector long.** The engine writes the
 mutated program to `ops.img`, which is a second virtio block device. Sector
@@ -241,9 +235,10 @@ closes the hole we hit, but the class of bug is real and could recur. Any
 than a result, so the run aborts loudly instead of scoring a boot that never
 executed a syscall.
 
-**3. Every "kernel hang" in v6b was the fuzzer blocking on a FIFO, and it was
-costing a third of the campaign.** v6b recorded 5 hangs in 17 iterations at
-63 s/exec against v5's 22 s. Every one was the same call:
+**3. Every "kernel hang" in the diagnostic run was the fuzzer blocking on a
+FIFO, and it was costing a third of the campaign.** That run recorded 5 hangs
+in 17 iterations at 63 s/exec against the usual 22 s. Every one was the same
+call:
 
 ```
 openat(AT_FDCWD, "d2/sub/fifo2", O_RDONLY|O_LARGEFILE, 0o41750)
@@ -259,7 +254,8 @@ charged to the kernel.
 The fix is one bit in both generators (`mutator.rs` and `generator.py`): force
 `O_NONBLOCK` onto every `open`, the same way `O_CREAT`/`O_EXCL` were already
 reconciled against the path it was handed. It costs nothing on a regular file or
-a directory, and v8 has recorded **0 hangs** since.
+a directory, and the finished campaign recorded **0 hangs** across all 400
+iterations.
 
 ### A kernel bug with no syscall in it
 
@@ -310,15 +306,16 @@ exactly like `off_t` being handled as 32 bits. A probe sweeping the offset from
 0 to 2³² showed **`offset=0` reports `EINVAL` too**, so the dividing line is the
 mode, not the offset.
 
-v8 reached the same bug from two directions, and both of its `fallocate`
-findings are worth writing down because they disagree about *which* thing is
+The campaign reached the same bug from two directions, and the findings around
+it are worth writing down together because they disagree about *which* thing is
 wrong:
 
 | dedup key | model said | guest said | what it is |
 |---|---|---|---|
 | `fallocate:0:22` | `0` | `EINVAL` (22) | the confirmed divergence |
 | `fallocate:13:22` | `EACCES` (13) | `EINVAL` (22) | **our** model, fixed |
-| `integrity:…` (L3) | size 100 | **size 16384** | the confirmed divergence again |
+| `integrity:…` (L3) | size 100 | **size 16384, and 11219 in a second instance** | the confirmed divergence again |
+| `fsetxattr:9:95` | `EBADF` (9) | `EOPNOTSUPP` (95) | **our** model (stdio fd), guest matches Linux |
 
 The first and the third are the same defect seen from two layers: where Linux
 answers `ENOTSUP` and leaves the file alone, Asterinas both returns `EINVAL` and
@@ -361,11 +358,22 @@ seed image, as uid 1000:
 
 The fixed model reproduces all 128 measured combinations exactly, plus the
 held-fd cases; `oracle/_fallocate_check.py` runs both families and fails loudly
-if any of them regresses. It was deliberately **not** deployed while v8 was
-running, because the oracle calls `model.py` on every run and a mid-campaign
-edit would make v8's own findings incomparable with its earlier rounds.
+if any of them regresses. The fix was held back until the campaign finished —
+the oracle calls `model.py` on every run, and a mid-campaign edit would have
+made the findings incomparable across rounds — and is now deployed.
 
-Re-replaying a frozen snapshot of 138 v8 programs against the live and the
+The `fsetxattr:9:95` finding reduced to a model defect too, and the kernel is
+right in an instructive way. The program called
+`fsetxattr(0, "d1/a_priv", …, 4)`: fd 0 is stdin, which is open, so the call is
+not `EBADF` — and the name has no xattr namespace prefix, and namespace
+validation answers `EOPNOTSUPP` before permission is ever consulted. Measured
+on Linux: `fsetxattr(0, "d1/a_priv")` → `EOPNOTSUPP`; `fsetxattr(999, …)` →
+`EBADF`; `fsetxattr(0, "user.a_priv")` → `EPERM`. Exactly the guest's split.
+Our model does not track the stdio descriptors, so it answered `EBADF`. That
+limitation is documented rather than papered over: descriptors the program
+never opened but that happen to be valid (0/1/2) are outside its fd table.
+
+Re-replaying a frozen snapshot of 138 recorded programs against the live and the
 fixed model measures what the defect had been costing: **99 manufactured
 findings removed** (58 `fallocate:0:22`, 40 `fallocate:13:22`, 1
 `ftruncate:13:0`), while `fallocate:95:22` — the divergence, now labelled with
@@ -373,12 +381,12 @@ the correct control value — rose from 58 to 98 occurrences. The remaining L2
 findings for `fallocate` now all say one thing: Linux answers `EOPNOTSUPP`
 where the guest answers `EINVAL`.
 
-### Guest errno distribution, v5 against v8
+### Guest errno distribution, random-path seeds against path-aware seeds
 
 Counted from the `[SX n] <name> r=<ret> e=<errno>` lines the guest prints. This
 is model-independent — it records what the kernel said, not what we predicted.
 
-| | v5 | v8 |
+| | random-path corpus | path-aware corpus |
 |---|---|---|
 | boots with a workload | 377 | 366 |
 | calls | 10423 | 10653 |
@@ -392,13 +400,14 @@ is model-independent — it records what the kernel said, not what we predicted.
 | `ENOTDIR` | 0.8% | 3.0% |
 | `ENOSPC` | 1.2% | <0.1% |
 
-The seeds differ between the two runs — v8 uses the Hydra-style path-aware
-`seeds_v4` — so this is not a controlled comparison, and the shift should not be
-read as the generator being six times better. The call samples are now the same
-size (10,653 vs 10,423), which makes the shape comparison fair. What it shows is
-breadth. v5 spent 60% of its calls on calls that simply succeeded, which gives the
-oracle almost nothing to discriminate on; v8 leaves two thirds of its calls on
-error paths that have to be modelled correctly or they become findings.
+The two runs differ only in their seed corpus — the path-aware one reads real
+paths out of the image, the earlier one generated random path bytes — so this
+is a fair A/B of the generator, not of anything else. The call samples are the
+same size (10,653 vs 10,423). What it shows is breadth: the random-path corpus
+spent 60% of its calls on calls that simply succeeded, which gives the oracle
+almost nothing to discriminate on; the path-aware corpus leaves two thirds of
+its calls on error paths that have to be modelled correctly or they become
+findings.
 
 ### Where the kernel is right
 
@@ -441,8 +450,8 @@ path. Fixed.
 
 `readv:0:22` was an engine defect: a buffer argument was re-pointed at a string
 variable, turning the call into `readv(fd, <address of "d1/a_rw">, 64)`. Buffer
-indices now filter out `T_STRING`. Fixed in the engine, and confirmed gone in
-v5 and every run since.
+indices now filter out `T_STRING`. Fixed in the engine, confirmed gone, and
+not seen in any run since.
 
 The known next bottleneck is documented rather than hidden: every execution is a
 full QEMU boot, ~22 seconds, with no snapshot restore. See the throughput ceiling

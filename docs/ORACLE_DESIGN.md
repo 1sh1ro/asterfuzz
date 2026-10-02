@@ -17,7 +17,7 @@ Rust 语言原生提供的 **panic 可恢复性（`catch_unwind`）** 是 C 内�
 ```mermaid
 flowchart TB
     subgraph ENGINE["asterafl 引擎 (Rust, LibAFL 0.13)"]
-        SEED[("seeds_v4<br/>Hydra 式路径感知种子")] --> POOL[("语料池<br/>按新边留取")]
+        SEED[("Hydra 式<br/>路径感知种子")] --> POOL[("语料池<br/>按新边留取")]
         POOL -->|"父本选择（随机）"| MUT["变异器 mutator.rs<br/>程序: 换参/换路径/splice/增删 op<br/>镜像: ext2 字节变异"]
         MUT --> RECON["确定性对账<br/>O_CREAT/O_EXCL 按路径存在性<br/>每个 open 强制 O_NONBLOCK"]
         RECON --> WL["ops.img 负载<br/>≥4 KiB 扇区对齐"]
@@ -62,12 +62,12 @@ flowchart TB
 | L2 预期 / L3 比对 | **确定**（`model.py` 逐 op 重放） |
 
 注意 `ops.img` 补齐到 4 KiB 与 `[SXBOOT]` 前 panic 记为启动失败这两处，
-是流程正确性的前提而不是优化——历史上它们分别造成过 v6 的连环中止和
+是流程正确性的前提而不是优化——历史上它们分别造成过第一次全量尝试的连环中止和
 0 边假成功稀释语料。
 
 ## 二、Rust 相对 C，bug 分布怎么偏移
 
-v5+v8 至今的全部内核发现：4 个 `parse_gpt` panic、`fallocate` 的 errno
+战役至今的全部内核发现：4 个 `parse_gpt` panic、`fallocate` 的 errno
 映射错、`fallocate` 失败不原子（size 100→16384）、xattr 顺序 bug、
 `removexattr` ACL——**零内存安全类**。全是 panic / 逻辑 / 错误翻译。
 这个样本量小，但方向与语言机制的预测完全一致。
