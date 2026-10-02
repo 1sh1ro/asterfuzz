@@ -173,3 +173,44 @@ def test_mkcanary_exposes_the_image_recipe_builder(name):
     """canary.py imports these by name; a rename would break CI at run time."""
     import mkcanary
     assert callable(getattr(mkcanary, name))
+
+
+def test_every_baseline_entry_names_an_issue_document_that_exists():
+    """A signature with no write-up is a bug nobody is going to fix.
+
+    The baseline is the thing CI holds the kernel to, so it is also the place
+    where a finding gets explained. An entry with an empty note or a dangling
+    issue path reads as "we found something" and tells the next person nothing.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    base = json.load(open(os.path.join(root, "canary",
+                                       "known-divergences.json")))
+    sigs = [e["sig"] for e in base["entries"]]
+    assert len(sigs) == len(set(sigs)), "duplicate signature in the baseline"
+    for e in base["entries"]:
+        assert e.get("note"), "no note for %s" % e["sig"]
+        assert e.get("status") in ("open", "fixed", "wontfix"), \
+            "%s has status %r" % (e["sig"], e.get("status"))
+        path = os.path.join(root, e["issue"])
+        assert os.path.exists(path), \
+            "%s points at a document that is not in the tree: %s" \
+            % (e["sig"], e["issue"])
+        assert e.get("cases"), "%s names no case that reproduces it" % e["sig"]
+
+
+def test_every_baseline_case_exists_in_the_generated_manifest():
+    """A baseline entry naming a case mkcanary no longer emits is dead weight.
+
+    It would also be invisible: the case never runs, so its signature never
+    appears, and the entry is reported as *vanished* on every single build --
+    a permanent yellow that nobody will ever look at.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    base = json.load(open(os.path.join(root, "canary",
+                                       "known-divergences.json")))
+    man = json.load(open(os.path.join(root, "canary", "manifest.json")))
+    known = {c["id"] for c in man["cases"]}
+    for e in base["entries"]:
+        missing = set(e.get("cases", [])) - known
+        assert not missing, "%s names cases that do not exist: %s" \
+            % (e["sig"], sorted(missing))

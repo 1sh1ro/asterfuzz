@@ -182,6 +182,24 @@ Inspect any image with:
 python tools/seedan.py seed_ext2_v2.img
 ```
 
+**Check the image against its intent, not against its build log.** The four
+`debugfs` passes each report success on their own and `e2fsck` reports the
+filesystem clean, and the image can still come out with modes nothing asked for.
+That happened: the deployed image carried `/d1` and `/d1/a_ro` at mode 0 instead
+of 0755 and 0444, and `/d1/a_rw` at 0666 instead of 0644. Every permission
+comparison made against it was quietly distorted, and nothing noticed, because a
+wrong mode prints exactly like a right one. `tools/verify_seed.py` reads the
+finished image back through `debugfs` and compares 51 paths — modes, types,
+ownership, all seven symlink targets, and the hardlink set's link count —
+against the table `mkseed2.sh` declares:
+
+```sh
+python3 tools/verify_seed.py /path/to/seed.img   # exits 1 on any mismatch
+```
+
+It is called at the end of every build by `mkseed2.sh`, so the failure lands on
+the build that caused it rather than on some later campaign run.
+
 ## Status
 
 ### The campaign
@@ -283,28 +301,48 @@ Full write-up, verbatim panics, and a three-line fix:
 
 ### The confirmed divergence: `fallocate`
 
-Loop-mounting `seed_ext2_v2.img` and calling it on real Linux as uid 1000, then
-issuing the same calls in the guest against the same ext2 image:
+Loop-mounting `seed_ext2_v2.img` and calling it on real Linux as root, then
+issuing the same calls in the guest against the same ext2 image on the same
+one descriptor:
 
 | mode | Asterinas | Linux |
 |---|---|---|
-| `0` (plain allocate) | `EINVAL` (22) | `ENOTSUP` (95) |
-| `1` `KEEP_SIZE` | — | `ENOTSUP` |
-| `5` `KEEP_SIZE\|NO_MODIFY_SIZE` | **`0`, success** | `ENOTSUP` |
-| `2` `PUNCH_HOLE` | — | `ENOTSUP` |
-| `64` `UNSHARE_RANGE` | **`0`, success** | `ENOTSUP` |
+| `0` (plain allocate) | **`0`, success** | `EOPNOTSUPP` (95) |
+| `1` `KEEP_SIZE` | `EOPNOTSUPP` | `EOPNOTSUPP` |
+| `2` `PUNCH_HOLE` | `EOPNOTSUPP` | `EOPNOTSUPP` |
+| `3` `PUNCH_HOLE｜KEEP_SIZE` | **`EOPNOTSUPP`** | **`0`, success** |
+| `5`, `64`, and every other mode tried | `EOPNOTSUPP` | `EOPNOTSUPP` |
 
-ext2 does not implement `fallocate` at all. Linux answers `ENOTSUP` for every
-mode and the file size stays at 100. Asterinas answers `EINVAL` for mode 0 and
-**success** for the modes that carry flag bits. Reporting success without
-reserving anything is the serious half of this: a program that relies on
-preallocation to guarantee later writes cannot hit `ENOSPC` is silently misled.
+ext2 does not implement `fallocate`. Linux answers `EOPNOTSUPP` for every mode
+**except one** — `PUNCH_HOLE|KEEP_SIZE`, which the generic path can carry out by
+punching holes in blocks that are already allocated, so it needs no allocate
+operation of its own. That is the whole shape of the bug: Asterinas has the
+answer right way round for the only two modes anyone calls, reporting success
+where Linux refuses and refusing where Linux succeeds.
 
-This also corrects a mid-investigation misdiagnosis. The first evidence was
-`EINVAL` at `offset=2147483648` against `ENOTSUP` at `offset=2769`, which looks
-exactly like `off_t` being handled as 32 bits. A probe sweeping the offset from
-0 to 2³² showed **`offset=0` reports `EINVAL` too**, so the dividing line is the
-mode, not the offset.
+Reporting success without reserving anything is the serious half. A program
+that relies on preallocation to guarantee later writes cannot hit `ENOSPC` is
+silently misled; the file size is unchanged afterwards, so nothing was
+reserved.
+
+**This corrects a misdiagnosis that survived a long way into the campaign.** An
+earlier version of this section reported a wider bug: `EINVAL` for mode 0, and
+success for modes 5 and 64. All three were artefacts of *our own* model, which
+had the arguments of `fallocate` in the wrong order — it read `mode` out of the
+fourth slot instead of the second. Every "mode N returns X" claim was really
+"some other argument happened to contain N". The `EINVAL` attributed to mode 0
+was the offset/length range check firing on a shuffled call; the successes for
+modes 5 and 64 were calls where the kernel read an *offset* as the mode. With
+the order fixed, modes 5 and 64 turn out to agree with Linux at `EOPNOTSUPP`,
+and mode 0 does not return `EINVAL` at all.
+
+The lesson generalises past this syscall: **a differential finding is only as
+good as the reference, and a reference that is itself a model needs its own
+control run.** The first evidence for the bug — `EINVAL` at `offset=2147483648`
+against `EOPNOTSUPP` at `offset=2769` — looked exactly like `off_t` being
+handled as 32 bits, and the offset sweep that ruled that out was itself run
+through the wrong-order model. The small C control compiled and run on the
+server's own Linux is what settled it.
 
 The campaign reached the same bug from two directions, and the findings around
 it are worth writing down together because they disagree about *which* thing is
@@ -312,16 +350,15 @@ wrong:
 
 | dedup key | model said | guest said | what it is |
 |---|---|---|---|
-| `fallocate:0:22` | `0` | `EINVAL` (22) | the confirmed divergence |
+| `fallocate:0:95` | `EOPNOTSUPP` (95) | `0` | the confirmed divergence |
+| `fallocate:95:0` | `0` | `EOPNOTSUPP` (95) | the confirmed divergence, other mode |
 | `fallocate:13:22` | `EACCES` (13) | `EINVAL` (22) | **our** model, fixed |
 | `integrity:…` (L3) ×2 | size 100 | 16384 / 11219 | **retracted on re-verification** |
 | `fsetxattr:9:95` | `EBADF` (9) | `EOPNOTSUPP` (95) | **our** model (stdio fd), guest matches Linux |
 
-The first and the third are the same defect seen from two layers: where Linux
-answers `ENOTSUP` and leaves the file alone, Asterinas both returns `EINVAL` and
-**still grows the file**. That is the serious half, and it is why the L3
-integrity pass catches it independently — the model, having predicted the call
-would do nothing, never touched the size, so the remounted image disagreed.
+Both confirmed signatures are pinned in `canary/known-divergences.json` with the
+cases that reproduce them, so a future build that stops producing either one is
+reported rather than ignored.
 
 The second is entirely ours and is now fixed. `sc_fallocate` used to answer
 `EACCES` for a descriptor that is not open for writing; Linux checks the
@@ -376,10 +413,12 @@ never opened but that happen to be valid (0/1/2) are outside its fd table.
 Re-replaying a frozen snapshot of 138 recorded programs against the live and the
 fixed model measures what the defect had been costing: **99 manufactured
 findings removed** (58 `fallocate:0:22`, 40 `fallocate:13:22`, 1
-`ftruncate:13:0`), while `fallocate:95:22` — the divergence, now labelled with
-the correct control value — rose from 58 to 98 occurrences. The remaining L2
-findings for `fallocate` now all say one thing: Linux answers `EOPNOTSUPP`
-where the guest answers `EINVAL`.
+`ftruncate:13:0`), all of them attributable to the wrong argument order and the
+EACCES-instead-of-EBADF rule. That re-run also *inverted* the surviving
+signature, which is the clearest evidence that the old reading was wrong: what
+had been recorded as "Linux answers `EOPNOTSUPP` where the guest answers
+`EINVAL`" is, with the order fixed, "the guest answers `0` where Linux answers
+`EOPNOTSUPP`", on a second case that the old order could not even express.
 
 ### Guest errno distribution, random-path seeds against path-aware seeds
 

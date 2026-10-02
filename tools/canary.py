@@ -155,7 +155,7 @@ def boot_case(rec, manifest, seed_bytes, work, env, timeout_s=150):
                if os.path.exists(con_path) else "")
     console = re.sub(r"\x1b\[[0-9;]*m", "", console)
 
-    return {"id": cid, "rc": rc, "timed_out": timed_out,
+    return {"id": rec["id"], "rc": rc, "timed_out": timed_out,
             "console": console, "secs": round(time.time() - started, 1),
             "stderr": (proc.stderr or b"").decode(errors="replace")[-400:]}
 
@@ -283,15 +283,33 @@ def main():
     with futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for obs in pool.map(lambda c: run_case(c, ctx), cases):
             results.append(obs)
-            mark = "!" if obs.get("error") or obs["findings"] or obs["l2"] else "."
-            print("  %s %-24s %5.1fs rc=%-4s %s"
-                  % (mark, obs["id"], obs["secs"], obs.get("rc"),
-                     "; ".join(obs["findings"] + obs["l2"]) or "clean"),
+            if obs.get("error"):
+                state, why = "HARNESS", obs["error"]
+            elif obs["findings"] or obs["l2"]:
+                state, why = "!", "; ".join(obs["findings"] + obs["l2"])
+            else:
+                state, why = ".", "clean"
+            print("  %-7s %-30s %5.1fs rc=%-5s %s"
+                  % (state, obs["id"], obs["secs"], obs.get("rc"), why),
                   flush=True)
 
     all_sigs = sorted({s for o in results for s in o["findings"] + o["l2"]})
-    verdict = classify(all_sigs, baseline)
     errors = [o for o in results if o.get("error")]
+    ok_ids = {o["id"] for o in results if not o.get("error")}
+    verdict = classify(all_sigs, baseline)
+
+    # A case that never ran cannot be evidence that a bug stopped happening.
+    # Without this a broken harness -- which is exactly what a rebase onto a
+    # rebuilt ISO looks like -- reports every recorded divergence as vanished,
+    # and the yellow state reads as "someone fixed four bugs".
+    if errors:
+        still = [s for s in verdict["vanished"]
+                 if not set(baseline[s].get("cases", [])) <= set(
+                     o["id"] for o in errors)]
+        dropped = [s for s in verdict["vanished"] if s not in still]
+        verdict["vanished"] = still
+    else:
+        dropped = []
 
     print("\n%d cases in %.0fs" % (len(results), time.time() - started))
     print("observed %d distinct signatures: %d known, %d new"
@@ -302,12 +320,15 @@ def main():
         print("  NEW      %-28s %s" % (s, ",".join(where)))
     for s in verdict["vanished"]:
         print("  VANISHED %-28s (a fix, or the model stopped judging)" % s)
+    for s in dropped:
+        print("  SKIPPED  %-28s (its case did not run; not evidence)" % s)
     for o in errors:
         print("  HARNESS  %-28s %s" % (o["id"], o["error"]))
 
     report = {"cases": len(results), "signatures": all_sigs,
               "new": verdict["new"], "known": verdict["known"],
-              "vanished": verdict["vanished"],
+              "vanished": verdict["vanished"], "skipped": dropped,
+              "harness_errors": [o["id"] for o in errors],
               "results": [{k: o.get(k) for k in
                            ("id", "rc", "secs", "findings", "l2",
                             "unmodelled", "error")} for o in results]}

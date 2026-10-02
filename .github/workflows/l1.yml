@@ -1,0 +1,124 @@
+name: L1 canary
+
+# The semantic layer: replay a selection of the canary, compare the findings
+# against the recorded divergences, and block on the ones that are new.
+#
+# Every case is a full QEMU boot (~22 s), so a selection is worth having. The
+# selector reads the changed kernel paths and picks the cases that can see the
+# change; three domains are weighted `full` because a selection there would
+# prove nothing.
+#
+# Colours, which is the whole point of the baseline:
+#   red    a signature the baseline does not contain
+#   green  a signature the baseline contains, still there
+#   yellow a signature the baseline contains that did NOT come back
+#   infra  the harness could not run -- a blind oracle, reported apart from any
+#          regression because it invalidates everything else
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      changed_paths:
+        description: |
+          Kernel paths this change touches, one per line. Leave empty to run
+          the whole canary. The kernel is a separate repository, so CI cannot
+          work this out from the diff itself.
+        required: false
+        type: string
+
+jobs:
+  canary:
+    name: differential canary
+    runs-on: [self-hosted, fuzzing]
+    # Never concurrent with L0's smoke or with a nightly campaign: they share
+    # the ISO, the OVMF and /tmp scratch, and two QEMUs in one scratch
+    # directory produce failures indistinguishable from kernel bugs.
+    concurrency:
+      group: asterfuzz-boot
+      cancel-in-progress: false
+    timeout-minutes: 60
+    env:
+      SMOKE_ISO: /home/ubuntu/asterfuzz/asterfuzz.iso
+      SMOKE_OVMF: /root/ovmf/release/OVMF.fd
+      SMOKE_SEED: /home/ubuntu/asterfuzz/seed_ext2_v2.img
+      SMOKE_PKG_ROOT: /home/ubuntu
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: select cases
+        id: select
+        run: |
+          set -euo pipefail
+          changed="${{ inputs.changed_paths }}"
+          if [ -n "$changed" ]; then
+            printf '%s\n' "$changed" > /tmp/changed.txt
+          else
+            : > /tmp/changed.txt
+          fi
+          if [ -s /tmp/changed.txt ]; then
+            python tools/select_cases.py \
+              --report /tmp/selection.json --explain < /tmp/changed.txt \
+              | tee /tmp/selected.txt
+          else
+            # No diff to focus on: run everything rather than pretend a
+            # subset was enough. This is recorded so the report says so.
+            python -c "import json,sys; print('\n'.join(c['id'] for c in json.load(open('canary/manifest.json'))['cases']))" \
+              | tee /tmp/selected.txt
+            python -c "import json,sys; json.dump({'why': 'no changed paths given: full canary'}, open('/tmp/selection.json','w'))"
+          fi
+          echo "selected $(wc -l < /tmp/selected.txt) cases"
+
+      # The image is the other half of the test. A stale one silently distorts
+      # every comparison made against it, so it is re-checked here rather than
+      # trusted: verify_seed.py exits nonzero on any inode whose mode, type,
+      # ownership, symlink target or link count is not what mkseed2.sh declares.
+      - name: verify the seed image against its intent
+        run: python3 tools/verify_seed.py "$SMOKE_SEED"
+
+      - name: replay
+        id: replay
+        run: |
+          set -uo pipefail
+          python3 tools/canary.py \
+            --only "$(paste -sd, /tmp/selected.txt)" \
+            --jobs 4 \
+            --scratch /home/ubuntu/canary-scratch \
+            --out canary-report.json
+          rc=$?
+          echo "canary exit $rc"
+          exit $rc
+
+      - name: report
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, os
+          path = "canary-report.json"
+          if not os.path.exists(path):
+              print("::warning::no report was produced")
+              raise SystemExit(0)
+          r = json.load(open(path))
+          for s in r["new"]:
+              print("::error::new divergence, not in the baseline: %s" % s)
+          for s in r["known"]:
+              print("::notice::known divergence still reproducing: %s" % s)
+          for s in r["vanished"]:
+              print("::warning::baseline entry no longer reproduces: %s -- "
+                    "confirm this is a deliberate fix, then update "
+                    "canary/known-divergences.json" % s)
+          for e in r.get("harness_errors", []):
+              print("::error::harness could not run a case: %s %s"
+                    % (e["id"], e.get("error")))
+          print("%d cases, %d signatures" % (r["cases"], r["signatures"]))
+          PY
+
+      - name: upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: canary-report
+          path: |
+            canary-report.json
+            /tmp/selection.json

@@ -81,8 +81,12 @@ def predict(flags, mode, path="d1/a_rw", off=0, length=4096):
     r.uid = 1000
     kind = "dir" if path == "d1" else "file"
     r.fds[3] = Fd(kind, path, flags=flags)
-    sc = _Sc([_Arg(index=3, is_variable=1), Arg_lit(off),
-              Arg_lit(length), Arg_lit(mode)])
+    # fallocate(fd, mode, offset, len) -- the kernel's own order.  It was
+    # (fd, offset, len, mode) here for the whole campaign, which made every
+    # "mode N" label in the findings describe whatever number happened to sit
+    # in the offset slot instead.
+    sc = _Sc([_Arg(index=3, is_variable=1), Arg_lit(mode),
+              Arg_lit(off), Arg_lit(length)])
     return r.sc_fallocate(sc)
 
 
@@ -145,12 +149,12 @@ def main():
     held = [
         ("fallocate mode=0 on held O_RDWR fd", 2,
          lambda r: r.sc_fallocate(_Sc([_Arg(index=3, is_variable=1),
-                                       Arg_lit(0), Arg_lit(4096),
-                                       Arg_lit(0)])), E_OPNOTSUPP),
+                                       Arg_lit(0), Arg_lit(0),
+                                       Arg_lit(4096)])), E_OPNOTSUPP),
         ("fallocate mode=3 on held O_RDWR fd", 2,
          lambda r: r.sc_fallocate(_Sc([_Arg(index=3, is_variable=1),
-                                       Arg_lit(0), Arg_lit(4096),
-                                       Arg_lit(3)])), E_OK),
+                                       Arg_lit(3), Arg_lit(0),
+                                       Arg_lit(4096)])), E_OK),
         ("ftruncate on held O_RDWR fd", 2,
          lambda r: r.sc_ftruncate(_Sc([_Arg(index=3, is_variable=1),
                                        Arg_lit(8192)])), E_OK),

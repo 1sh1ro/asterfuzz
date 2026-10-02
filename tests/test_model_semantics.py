@@ -39,9 +39,13 @@ def _program_drop_after_setresuid():
                 [Arg(index=uid, is_variable=1)] * 3),
         Syscall(NR["ftruncate"], "ftruncate",
                 [Arg(index=fd, is_variable=1), Arg(value=16)]),
+        # fallocate(fd, mode, offset, len): mode 0, offset 0, length 4096.
+        # Written the other way round it reads as mode=0, offset=4096,
+        # length=0 and answers EINVAL for a reason that has nothing to do
+        # with the permission rule this test is about.
         Syscall(NR["fallocate"], "fallocate",
                 [Arg(index=fd, is_variable=1), Arg(value=0),
-                 Arg(value=4096), Arg(value=0)]),
+                 Arg(value=0), Arg(value=4096)]),
         Syscall(NR["close"], "close",
                 [Arg(index=fd, is_variable=1)]),
         Syscall(NR["ftruncate"], "ftruncate",

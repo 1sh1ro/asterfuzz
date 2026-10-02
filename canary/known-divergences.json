@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "description": "Recorded kernel behaviour that differs from Linux. The canary is expected to keep reproducing these; a new signature is a red build, a vanished one is a yellow build.",
+  "entries": [
+    {
+      "sig": "L1:panic:partition.rs:214",
+      "status": "open",
+      "cases": ["p09-tiny-device"],
+      "note": "The GPT header parse unwraps an InvalidArgs read on a device shorter than two sectors. Linux attaches the device and reports a failed partition table.",
+      "issue": "docs/github_issue_gpt_partition_parse_panics.md"
+    },
+    {
+      "sig": "L1:panic:partition.rs:223",
+      "status": "open",
+      "cases": ["p06-gpt-zero-entry-size"],
+      "note": "size_of_partition_entry = 0 divides by zero while walking the entries. Linux reports a failed partition table.",
+      "issue": "docs/github_issue_gpt_partition_parse_panics.md"
+    },
+    {
+      "sig": "L1:panic:partition.rs:224",
+      "status": "open",
+      "cases": ["p07-gpt-huge-entry-size"],
+      "note": "size_of_partition_entry = 1024 overflows the entry stride the parser computes. Linux reports a failed partition table.",
+      "issue": "docs/github_issue_gpt_partition_parse_panics.md"
+    },
+    {
+      "sig": "L1:panic:partition.rs:228",
+      "status": "open",
+      "cases": ["p08-gpt-entry-lba-out-of-range"],
+      "note": "partition_entry_lba = 0x00FFFFF0 puts the entry table past the device; the read failure is unwrapped. Linux reports a failed partition table.",
+      "issue": "docs/github_issue_gpt_partition_parse_panics.md"
+    },
+    {
+      "sig": "fallocate:0:95",
+      "status": "open",
+      "cases": ["p01-fallocate-mode0"],
+      "note": "fallocate(fd, 0, 0, 4096) reports success on ext2 without reserving anything, where Linux answers EOPNOTSUPP. Both sides confirmed on the loop-mounted seed image.",
+      "issue": "docs/github_issue_fallocate_returns_success_on_ext2.md"
+    },
+    {
+      "sig": "fallocate:95:0",
+      "status": "open",
+      "cases": ["c24-fallocate-punch"],
+      "note": "The mirror image: fallocate(fd, PUNCH_HOLE|KEEP_SIZE, 0, 4096) answers EOPNOTSUPP where Linux succeeds. Mode 3 is the one mode the generic path can carry out on ext2.",
+      "issue": "docs/github_issue_fallocate_returns_success_on_ext2.md"
+    }
+  ]
+}

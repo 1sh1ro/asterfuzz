@@ -1,0 +1,97 @@
+name: L0
+
+# The cheapest layer: does the oracle still agree with itself, and does a guest
+# still boot? Both run on every pull request. Neither one finds new bugs -- that
+# is the nightly campaign's job -- and both are fast enough that nobody has a
+# reason to skip them.
+#
+# Two jobs on two runners, because they fail for different reasons and a single
+# red job cannot say which. `oracle-regression` is pure Python and runs on a
+# GitHub runner, so it is free and always available; `boot-smoke` needs QEMU and
+# a kernel image and runs on the self-hosted fuzzing host.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  oracle-regression:
+    name: oracle regression + case selection
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # No third-party dependencies, and deliberately so: this job is the one
+      # that has to work when everything else is broken. pytest is the only
+      # install, and the suite is 0.3 s.
+      - name: install
+        run: python -m pip install --quiet pytest
+
+      - name: model + oracle tests
+        run: python -m pytest tests/ -q
+
+      # `mkcanary.py` has no RNG anywhere, so regenerating must reproduce the
+      # committed cases byte for byte. If it does not, the baseline is
+      # describing cases nobody runs -- which looks green and is not.
+      - name: committed canary is reproducible
+        run: python tools/mkcanary.py --check canary
+
+      # The selector is the thing that decides how much CI costs, so it is
+      # exercised here rather than trusted: a targeted change must select a
+      # strict subset, and the catch-all domains must select everything.
+      - name: selector sanity
+        run: |
+          set -euo pipefail
+          n=$(python tools/select_cases.py \
+                --changed kernel/core/src/syscall/fallocate.rs | wc -l)
+          total=$(python -c "import json;print(len(json.load(open('canary/manifest.json'))['cases']))")
+          echo "targeted change selects $n of $total cases"
+          test "$n" -gt 0
+          test "$n" -lt "$total"
+          n=$(python tools/select_cases.py \
+                --changed kernel/core/src/syscall/mount.rs | wc -l)
+          echo "mount change selects $n of $total cases"
+          test "$n" -eq "$total"
+
+  boot-smoke:
+    name: boot smoke (one real guest boot)
+    runs-on: [self-hosted, fuzzing]
+    # Single concurrency, and never concurrent with the nightly campaign: both
+    # want the same ISO, the same OVMF and the same scratch directory, and a
+    # shared scratch directory between two QEMUs produces failures that look
+    # exactly like kernel bugs.
+    concurrency:
+      group: asterfuzz-boot
+      cancel-in-progress: false
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: report effective configuration
+        run: |
+          set -euo pipefail
+          echo "ISO:  ${SMOKE_ISO:-/home/ubuntu/asterfuzz/asterfuzz.iso}"
+          echo "OVMF: ${SMOKE_OVMF:-/root/ovmf/release/OVMF.fd}"
+          echo "SEED: ${SMOKE_SEED:-/home/ubuntu/asterfuzz/seed_ext2_v2.img}"
+          echo "PKG:  ${SMOKE_PKG_ROOT:-/home/ubuntu}"
+          echo "work: ${SMOKE_WORK:-/tmp/asterfuzz-smoke}"
+
+      # Exit 2 means "the harness could not run" -- a missing ISO, no KVM, a
+      # full disk. That is infrastructure, and it is reported separately from a
+      # guest that booted and misbehaved, because a blind oracle is more urgent
+      # than any single regression.
+      - name: one boot
+        run: bash tools/smoke.sh
+
+      - name: upload console
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-console
+          path: /tmp/asterfuzz-smoke/console
+          if-no-files-found: ignore

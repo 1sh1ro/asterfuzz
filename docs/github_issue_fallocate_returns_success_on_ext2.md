@@ -1,112 +1,115 @@
-# `fallocate` reports success on ext2, and answers `EINVAL` where Linux answers `EOPNOTSUPP`
+# `fallocate` on ext2 answers the wrong errno for the two modes that matter
 
 ## Summary
 
-`fallocate(2)` is implemented by the filesystem. ext2 has no `fallocate`
-operation at all, so on Linux every mode returns `EOPNOTSUPP` and nothing is
-allocated. Asterinas instead:
+Asterinas' ext2 driver does not implement `fallocate`, so on Linux every mode
+returns `EOPNOTSUPP` except one. Asterinas instead answers the two interesting
+modes the wrong way round:
 
-* returns **`EINVAL`** when `mode == 0`, and
-* returns **`0` (success)** when `mode` carries flag bits.
+| call | Linux | Asterinas |
+|---|---|---|
+| `fallocate(fd, 0, 0, 4096)` — plain preallocation | `EOPNOTSUPP` (95) | **`0` (success)** |
+| `fallocate(fd, 3, 0, 4096)` — `PUNCH_HOLE｜KEEP_SIZE` | **`0` (success)** | `EOPNOTSUPP` (95) |
 
-Returning success without reserving blocks is the part that matters. A program
-that preallocates and then writes gets no error from the preallocation step and
-can still hit `ENOSPC` at write time, which is precisely the failure preallocation
-exists to prevent.
+Everything else agrees. This is not an off-by-one in a mode table; the driver
+appears to treat mode `0` as supported and mode `3` as not, which is precisely
+inverted with respect to what ext2 can do.
+
+The first row is the one with consequences. A program that preallocates before
+writing gets no error from the preallocation step, believes the space is
+reserved, and can still hit `ENOSPC` at write time — which is exactly the
+failure preallocation exists to prevent.
 
 ## Reproduction
 
-The seed image is loop-mounted on the host and called as uid 1000; the guest
-mounts the same ext2 image and issues the same calls as root.
+The same ext2 image, on two kernels. On the host it is loop-mounted; in the
+guest Asterinas mounts the identical file. Both open a regular file owned by
+`root` and call `fallocate` on that one descriptor.
 
-```c
-int fd = open("/mnt/d1/a_rw", O_RDWR);   /* uid 1000, mode 0644, size 100 */
-fallocate(fd, mode, 0, 4096);
-```
-
-| mode | Linux | Asterinas |
-|---|---|---|
-| `0` (plain allocate) | `EOPNOTSUPP` (95) | **`EINVAL` (22)** |
-| `1` `KEEP_SIZE` | `EOPNOTSUPP` | — |
-| `2` `PUNCH_HOLE` | `EOPNOTSUPP` | — |
-| `5` `KEEP_SIZE\|NO_MODIFY_SIZE` | `EOPNOTSUPP` | **`0` success** |
-| `64` `UNSHARE_RANGE` | `EOPNOTSUPP` | **`0` success** |
-
-Measured on the same file, with the same uid, against the same image:
+Host control, Linux 5.15, root, file mode 666, size 100:
 
 ```
-before: 100
-after 5: 100
-after 64: 100
+mode=0x00 -> r=-1 errno=95 (EOPNOTSUPP)
+mode=0x01 -> r=-1 errno=95
+mode=0x02 -> r=-1 errno=95
+mode=0x03 -> r=0  errno=0   size_after=100
+mode=0x04 -> r=-1 errno=95
+mode=0x12 -> r=-1 errno=95
+mode=0x20 -> r=-1 errno=95
+mode=0x40 -> r=-1 errno=95
 ```
 
-## The descriptor is valid — that is what makes the `0` mean something
+Guest, Asterinas, root, `openat("/mnt/d1/a_rw", O_RDWR)` returning `3`:
 
-All of the above ran on one descriptor obtained from a single `openat` at the
-start of the program, which returned `3`. The three calls on it disagree with
-each other:
+```
+mode 0, offset       0, len 4096 -> 0     (Linux: 95)
+mode 0, offset   -4096, len 4096 -> 22    (Linux: 22)
+mode 0, offset       0, len    0 -> 22    (Linux: 22)
+mode 3, offset       0, len 4096 -> 95    (Linux: 0)
+mode 4 / 0x12 / 0x20 / 0x40            -> 95   (Linux: 95, all of them)
+```
 
-| call on the same fd | result |
-|---|---|
-| `fallocate(fd, 0, 0, 4096)` | `EINVAL` |
-| `fallocate(fd, 5, 0, 4096)` | `0` |
-| `fallocate(fd, 64, 0, 4096)` | `0` |
+The negative-offset and zero-length rows are in the table on purpose: they are
+**not** divergences. Linux's `vfs_fallocate` rejects a negative offset and a
+non-positive length before it ever reaches the filesystem, so `EINVAL` is the
+right answer and Asterinas gets it right. That is what narrows the bug down to
+the mode dispatch and nothing else — the argument handling is fine.
 
-A bad descriptor cannot produce that: it would fail every one of them the same
-way. So the `0` is a real answer to a real call, not a descriptor problem being
-reported as success.
+## The `0` is a real answer, not a descriptor problem
 
-## The `EINVAL` is not an offset-range check
-
-This was the first thing suspected and it is worth stating plainly because it
-looks right: an early sample showed `EINVAL` at `offset=2147483648` (2^31) and
-`ENOTSUP` at `offset=2769`, which is the signature of `off_t` being handled as a
-signed 32-bit value. It is not. Sweeping the offset with `mode == 0`:
-
-| offset | Linux | Asterinas |
-|---|---|---|
-| `0` | `EOPNOTSUPP` | **`EINVAL`** |
-| `2147483647` (2^31−1) | `EOPNOTSUPP` | `EINVAL` |
-| `2147483648` (2^31) | `EOPNOTSUPP` | `EINVAL` |
-| `2147483649` | `EOPNOTSUPP` | `EINVAL` |
-| `4294967296` (2^32) | `EOPNOTSUPP` | `EINVAL` |
-| `9223372036854775807` (2^63−1) | `EFBIG` (27) | — |
-
-`offset = 0` fails the same way, so the split is on `mode`, not on the offset.
-For reference Linux only rejects at the true 64-bit boundary, with `EFBIG`.
+All of the above ran on a single descriptor from a single `openat`. A bad
+descriptor cannot produce that pattern, because it would fail every call the
+same way. Instead the same fd returns `0`, `22`, `22`, `95`, `95`, `95`, `95`
+across seven calls. The file's size is unchanged afterwards (100 before,
+100 after), so nothing was reserved — the success is unbacked.
 
 ## What Linux does, and why
 
-`fallocate` is a thin wrapper over `vfs_fallocate`, which dispatches to the
-filesystem's `->fallocate` operation. A filesystem that does not implement it
-gets `EOPNOTSUPP` from the generic path — before any argument validation that
-depends on the mode, and independently of the offset, which is a signed 64-bit
-`loff_t` and legal well past 2^31. `ftruncate` to 2 GiB on the very same file
-succeeds on Linux, which shows the offset is not the problem.
+`fallocate(2)` is a thin wrapper over `vfs_fallocate`, which dispatches to the
+filesystem's `->fallocate` operation. ext2 has none, so the generic path runs
+and answers `EOPNOTSUPP` for any mode that the generic path cannot carry out.
+Exactly one mode is not in that class: `PUNCH_HOLE | KEEP_SIZE` (3), which the
+generic path implements by punching holes in already-allocated blocks — work
+that is meaningful on ext2 even though it has no allocate operation of its own.
+That is why Linux returns `0` for mode 3 and `EOPNOTSUPP` for mode 0, and why
+the table above has exactly one `0` in it.
 
-The mode itself is validated by `vfs_fallocate_write` only once a filesystem has
-agreed to handle the call. That ordering is why ext2 never reaches the mode
-check and every mode looks the same from outside.
+The mode word is validated only after the filesystem has agreed to handle the
+call. That ordering is what makes every mode look alike from outside on a
+filesystem without `fallocate`.
 
 ## Suggested fix
 
-Return `EOPNOTSUPP` when the underlying filesystem does not implement
-`fallocate`, and do so before considering `mode`. Concretely: have the ext2
-driver leave its `fallocate` operation unimplemented and let the generic path
-produce the error, rather than validating `mode` locally and returning `EINVAL`
-or `0`.
+Return `EOPNOTSUPP` from the mode dispatch for every mode except
+`PUNCH_HOLE | KEEP_SIZE`, and implement that one mode by punching holes rather
+than by rejecting it. Concretely: leave the ext2 `fallocate` operation to the
+generic path instead of validating `mode` locally and returning the opposite of
+the truth.
 
-If a `fallocate` implementation is intended for ext2, then `mode == 0` must
-actually allocate, and the unsupported modes must fail rather than succeed.
+If an ext2 `fallocate` implementation is intended, then mode `0` must actually
+allocate blocks, and mode `3` must actually punch them.
 
-## How this was found
+## How this was found, and a correction
 
 Coverage-guided syscall-sequence fuzzing (LibAFL + a QEMU TCG plugin) against a
 mounted ext2 image, with a Python model predicting each return value and the
 image remounted afterwards for an integrity comparison. The finding arrived as
-`fallocate:9:22` — the model expected `EBADF` where the guest returned `EINVAL`
-— and was reduced by replaying the exact arguments on the server's own Linux
-with the seed image loop-mounted.
+`fallocate:0:22` — the model expected `0` where the guest returned `EINVAL`.
+
+An earlier version of this report described a wider bug: `EINVAL` for mode 0,
+and success for modes 5 and 64. **That was wrong, and the reason is worth
+recording.** The fuzzer's own model had the arguments of `fallocate` in the
+wrong order — it read `mode` out of the fourth slot instead of the second — so
+every "mode N returns X" claim was really "some other argument happened to
+contain N". The `EINVAL` attributed to mode 0 was the offset/length range check
+firing on a call whose arguments had been shuffled, and the successes reported
+for modes 5 and 64 were calls where the kernel read an *offset* as the mode.
+After correcting the order, modes 5 and 64 turn out to agree with Linux at
+`EOPNOTSUPP`, and mode 0 does not return `EINVAL` at all — it returns `0`.
+
+The finding is narrower than first reported and better supported: two modes,
+each confirmed twice on two independent kernels, with a host control run rather
+than a model as the reference.
 
 See `README.md` for the campaign and `docs/` for the sibling xattr ordering
 report.

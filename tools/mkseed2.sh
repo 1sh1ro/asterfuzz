@@ -231,6 +231,14 @@ debugfs -w -f "$WORK/cmds4" "$OUT" > "$WORK/debugfs4.log" 2>&1 || true
 
 e2fsck -fy "$OUT" > "$WORK/fsck.log" 2>&1 || true
 
+echo "--- intent check (must say 0 wrong) ---"
+# The four debugfs passes above each report success on their own, and so does
+# e2fsck, and the image can still come out with modes nothing asked for. Only
+# an independent read of the finished image catches that, so it is not
+# optional decoration -- a wrong seed silently distorts every comparison made
+# against it, and the wrong answer reads exactly like the right one.
+python3 "$(dirname "$0")/verify_seed.py" "$OUT"
+
 echo "--- debugfs errors (should be empty) ---"
 grep -hiE 'not found|not a directory|already exists|Usage:|No space|cannot' \
      "$WORK"/debugfs*.log | sort -u | head -10

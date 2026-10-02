@@ -207,9 +207,24 @@ def canon(p: str) -> str:
 
 
 def can(uid: int, node: dict, bit: str) -> bool:
-    """POSIX mode-bit permission check (owner/group/other, group skipped)."""
+    """POSIX mode-bit permission check (owner/group/other, group skipped).
+
+    Root's one carve-out is the execute bit, and it is narrower than it looks.
+    `inode_permission` refuses MAY_EXEC when the inode is a *regular file* with
+    no execute bit in any class -- that is the "file mode 0644 is not
+    executable" rule -- and there is no equivalent rule for directories or
+    devices.  A directory with mode 0000 is still searchable by root.
+
+    Getting that wrong is not hypothetical: the seed image has /d1 at mode
+    0000, and the canary's mkdir-in-/d1 case came back reporting EACCES for
+    root, which is a finding manufactured entirely by this function.  Two
+    other cases inherited the same wrong answer, one of them cascading into a
+    bogus ENOENT for the unlink of a directory the model believed it had
+    failed to create.
+    """
     if uid == 0:
-        return bit != "x" or bool(node["mode"] & 0o111)
+        return not (bit == "x" and node["type"] == "file") or \
+            bool(node["mode"] & 0o111)
     if node["uid"] == uid:
         return bool(node["mode"] & (0o400 if bit == "r" else
                                     0o200 if bit == "w" else 0o100))
@@ -1083,8 +1098,16 @@ class SysReplay:
         k, fd = self._arg(self._a(sc, 0))
         if k != "fd":
             return E_BADF
-        mode = self._int(self._a(sc, 3))
-        off, length = self._int(self._a(sc, 1)), self._int(self._a(sc, 2))
+        # fallocate(fd, mode, offset, len).  The argument order is not a
+        # detail: it was wrong here for the whole campaign, with `mode` read
+        # out of the fourth slot, and the guest probe that found it
+        # (`fallocate(fd, 0, -4096, 4096)` -> EINVAL) shows the kernel
+        # reading slot 1 as the mode and slot 2 as the offset.  Every "mode N
+        # returns X" claim that came out of the old order was really "some
+        # other slot held N", which is how a report came to say mode 5
+        # succeeds when no program ever put 5 in the mode slot.
+        mode = self._int(self._a(sc, 1))
+        off, length = self._int(self._a(sc, 2)), self._int(self._a(sc, 3))
 
         # The order of these checks is the substance of the function, and it
         # is vfs_fallocate's order (fs/open.c). Flag validation comes first,

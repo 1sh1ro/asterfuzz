@@ -308,9 +308,9 @@ _add(_sc("lseek", [ArgSpec("fd", "FD_ANY"), ArgSpec("offset", "OFF"),
                    ArgSpec("whence", "TABLE", table="WHENCE")], ret="off"))
 _add(_sc("ftruncate", [ArgSpec("fd", "FD_FILE"), ArgSpec("length", "LEN")]))
 _add(_sc("truncate", [ArgSpec("path", "PATH"), ArgSpec("length", "LEN")]))
-_add(_sc("fallocate", [ArgSpec("fd", "FD_FILE"), ArgSpec("offset", "OFF"),
-                      ArgSpec("len", "LEN"),
-                      ArgSpec("mode", "TABLE", table="FALLOC_MODE")]))
+_add(_sc("fallocate", [ArgSpec("fd", "FD_FILE"), ArgSpec("mode", "TABLE",
+                                                          table="FALLOC_MODE"),
+                      ArgSpec("offset", "OFF"), ArgSpec("len", "LEN")]))
 _add(_sc("fsync", [ArgSpec("fd", "FD_ANY")]))
 _add(_sc("fdatasync", [ArgSpec("fd", "FD_ANY")]))
 _add(_sc("sendfile", [ArgSpec("out_fd", "FD_FILE"), ArgSpec("in_fd", "FD_FILE"),

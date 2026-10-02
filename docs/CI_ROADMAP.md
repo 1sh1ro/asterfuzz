@@ -34,6 +34,12 @@ workflow 文件、没有测试目录、没有金丝雀脚本、没有分歧清�
 | 基准程序集 | 没有 `corpus/canary/` 固定集 |
 | runner | 未注册 self-hosted runner |
 
+> 本文写作时这张表已经过期。阶段 0、1、2 全部完成，`l0.yml` 与
+> `l1.yml` 已落地，`tools/canary.py`、`canary/known-divergences.json`
+>（6 条）、`tools/select_cases.py` 全部就位，183 个 pytest 全绿。
+> 唯一剩下的机械动作是注册 self-hosted runner。
+> 目录名也变了：基准集在 `canary/`，不在 `corpus/canary/`。
+
 **一个必须先堵的坑**：`tools/mkseed2.sh` 造的 8 MB 种子镜像如果含
 时间戳或随机成分，金丝雀的重放就不确定性（模型从镜像起建，镜像变
 则预期全变）。要么验证它确定性，要么把镜像作为缓存产物固定下来。
@@ -125,55 +131,73 @@ runner 上内核 ISO + OVMF 是现成的；CI 层面以内核源码树 hash 为�
       变量可覆盖，infra 缺失与 guest 失败退出码分色（2/1）。**验收**：
       达成——服务器实跑 `SMOKE OK`（~25 s）。
 
-### 阶段 1：L0 进 PR 路径（半天）
+### 阶段 1：L0 进 PR 路径（已完成 ✅）
 
-- [ ] 注册 self-hosted runner（单并发，与夜间任务错峰）。
-- [ ] `.github/workflows/l0.yml`：
+- [x] `.github/workflows/l0.yml`，两个 job 两种失败原因：
+      `oracle-regression` 跑在 `ubuntu-latest`（纯 Python、无三方依赖、
+      0.3 s），`boot-smoke` 跑在 self-hosted `fuzzing` runner（需要
+      QEMU + 内核 ISO）。单个红 job 说明不了是哪一边坏了。
+      两个 job 共用 `concurrency: asterfuzz-boot`，与夜间战役错峰——
+      同一个 scratch 目录里跑两个 QEMU，产生的故障和内核 bug 长得
+      一模一样。
+- [x] `tools/select_cases.py` + `ci/domain-map.json`：改动路径 → 用例
+      域 → 用例 id。**实测**：`syscall/fallocate.rs` 选中 **13/35**，
+      `fs/vfs/path/mod.rs` 选中 17/35，`syscall/mod.rs` 与
+      `syscall/mount.rs` 选中 35/35（catch-all 与 VFS-文件系统边界
+      按 `full` 处理——在那里做选择等于没做）。
+- [x] `.github/workflows/l1.yml`：合并到主线跑金丝雀，按新/已知/消失
+      三色出 annotation，报告与选例结果作为 artifact 上传。
+- [x] **差分选择的端到端实测**：目标改动选 13 个 case 实跑 **69 s**
+      （全量 35 个是 201 s），判定结果与全量**完全一致**——6 个签名
+      全部命中、0 个新增。快 3 倍，结论不变。
 
-```yaml
-on: [pull_request]
-jobs:
-  oracle-regression:
-    runs-on: [self-hosted]
-    steps:
-      - uses: actions/checkout@v4
-      - run: pytest tests/ -q
-  boot-smoke:
-    runs-on: [self-hosted]
-    steps:
-      - uses: actions/checkout@v4
-      - run: bash tools/smoke.sh
-```
+**尚未完成**：self-hosted runner 尚未在服务器上注册（workflow 按
+`[self-hosted, fuzzing]` 标签写好，注册是一条命令的事）。
 
-**验收**：PR 上出现两个绿勾；故意改坏模型一处常数 → oracle-regression
-变红；故意损坏 ISO 路径 → boot-smoke 变 `infra-failure` 红。
+### 阶段 2：L1 差分金丝雀（已完成 ✅）
 
-### 阶段 2：L1 差分金丝雀（1–2 天，核心）
+- [x] `tools/mkcanary.py`：35 个确定性用例（25 程序 + 10 探针），无
+      任何 RNG，字节级可复现。`mkcanary.py --check canary` 在 CI 里
+      当一步跑，防止基线描述着一批没人执行的用例。**实测**：
+      `canary/` 144 KB。
+- [x] `canary/known-divergences.json`：6 条，每条带 `cases` / `note` /
+      `issue`，且有 pytest 强制这些字段非空、issue 文档存在、引用的
+      用例确实存在于 manifest（一条引用了已删除用例的基线项会在每次
+      构建都报"消失"，变成没人看的常驻黄灯）。
+- [x] `tools/canary.py`：三向判定，退出码 0/1/2（干净 / 有新增 /
+      harness 跑不起来）。harness 错误与语义回归分开报——判定链瞎了
+      比任何单点回归都更紧急。
+- [x] **35 个用例服务端实跑校准**：`--jobs 4` 共 **201 s**，观察���
+      **6 个签名，与预期逐条一致**。过程中修掉 6 个假阳性：4 个来自
+      `can()` 对 root 的执行位豁免过宽（Linux 的豁免只适用于普通
+      文件，目录 mode 0000 对 root 仍可搜索），2 个来自 `fallocate`
+      参数顺序错误。
 
-- [ ] `tools/mkcanary.py`：从战役语料按覆盖贡献挑 25 条拷入
-      `corpus/canary/`；从现有构造脚本生成 10 个探针程序入
-      `corpus/probes/`（每个探针旁放一个 `expected.json`：预期 panic
-      位置或预期 errno）。**验收**：`corpus/` 总大小 < 1 MB。
-- [ ] `known-divergences.json` 初始建档：
+**这一轮暴露出的最重要的一件事**：那 6 个假阳性不是模型的小 bug，而是
+**判定链自己的参照物错了**。`fallocate` 的参数顺序整个战役都是错的
+（`mode` 从第四个槽位读），所以"mode N 返回 X"其实都是"别的参数里恰好
+是 N"。已 filed 的那份缺陷报告因此重写了——详见
+`docs/github_issue_fallocate_returns_success_on_ext2.md` 的更正段落。
+差分判定的参照物如果是另一个模型，就必须再有一个不依赖任何模型的对照
+（这里是在服务器自己的 Linux 上编译运行的 C 程序）。
 
-```json
-{"divergences": [
-  {"dedup": "fallocate:95:22",
-   "status": "confirmed-kernel-bug",
-   "evidence": "docs/github_issue_fallocate_returns_success_on_ext2.md",
-   "note": "guest EINVAL (mode 0) / 假成功 (mode 5) vs Linux ENOTSUP"},
-  {"dedup": "parse_gpt:panic:223", "status": "confirmed-kernel-bug", "...": "..."}
-]}
-```
+### 阶段 2.5：种子镜像自检（计划外，已完成 ✅）
 
-- [ ] `tools/canary.py`：重放 `corpus/canary/` + `corpus/probes/`，
-      产出 findings 集合，与清单做三向比较（决策表见上），写
-      `canary-report.json`，按信号决定退出码。**验收**：
-      - 手动注入一个清单外的假 finding → 红；
-      - 从清单删掉一条真实存在的 → 黄（毕业报告）；
-      - 全对 → 绿。整轮 ≤20 分钟。
-- [ ] `.github/workflows/l1.yml`：merge 到主线时跑 canary，报告作为
-      artifact 上传。
+排查假阳性时发现镜像 `/d1`、`/d1/a_ro` 的 mode 是 0，而
+`mkseed2.sh` 声明的是 0755/0444——**三个 inode 全错，且没有任何报错**：
+构建日志里每个 `sif` 都记录为已执行，`e2fsck` 报告文件系统干净。
+
+根因不是脚本 bug，是**服务器上那张镜像是旧的**，早于 mode 那一遍
+补丁。用当前脚本重建两次，md5 完全一致（`86cf1eafa48230d…`），
+36 个路径的 mode/类型/属主全部正确。
+
+新增 `tools/verify_seed.py`：把意图表放在检查器旁边，重读成品镜像，
+比对 **51 个路径**的 mode、类型、属主、7 个符号链接目标和硬链接链数，
+不匹配就退出 1。`mkseed2.sh` 每次构建末尾调用它——失败落在造成它的
+那次构建上，而不是几周后的某场战役。
+
+教训写进 README：**错的 mode 和对的 mode 打印出来长得一模一样**，
+所以"检查构建日志"和"重读产物"不是同一件事。
 
 ### 阶段 3：L2 每夜增量（1 天）
 
@@ -307,5 +331,12 @@ python -m pytest tests/ -q
 bash tools/smoke.sh
 ```
 
-下一项是阶段 1：注册 self-hosted runner，写 `l0.yml`——把上面两条
-本地命令变成 PR 路径上的两个绿勾。
+阶段 1、2 已完成。下一个动作只剩一条命令：在服务器上注册带
+`fuzzing` 标签的 self-hosted runner，两个 workflow 就会真正跑起来。
+
+差分选择器的端到端验证（目标改动 → 13 个 case → 与全量同判定）：
+
+```sh
+python tools/select_cases.py --explain     --changed kernel/core/src/syscall/fallocate.rs
+python tools/canary.py --only "$(python tools/select_cases.py     --changed kernel/core/src/syscall/fallocate.rs | paste -sd,)"     --jobs 4 --out /tmp/l1.json
+```
