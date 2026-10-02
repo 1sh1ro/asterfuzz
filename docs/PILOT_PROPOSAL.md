@@ -209,6 +209,34 @@ panic）。其次是运行时长——他们是数周级战役，我们是数百
   **判定层的输出是可解释、可复现的**（冻结语料重放，同输入同判决）。
 - **组件穿透力**：仅 `block` 组件 26 个 panic 位点已命中 4 个。
 
+### 3.3 创新点定位与相关工作对照
+
+对本工作创新性的诚实分级——方案里主张什么、不主张什么，一表说清：
+
+| 级别 | 创新点 | 状态 | 为什么站得住 |
+|---|---|---|---|
+| **一级** | **首个面向生产级 Rust 内核的文件系统语义差分模糊测试**，附带 bug 分布搬家的实证（全部发现零内存安全类） | 已完成，有数据 | Asterinas 是第一个接近生产级的 Rust 内核；全部发现落在 panic / errno 翻译 / 失败原子性 / 纯逻辑，验证"Rust 把 bug 从内存安全面搬到语义面" |
+| **一级** | **oops 模式：面向 panic 可恢复性的判据族**（幸存性 / 盘上善后 / 泄漏 / 风暴收割） | 设计完成，待实现（列里程碑） | "语言特性 → 判据设计"的正向推导：真 unwind + payload 是 Rust 独有，C 内核工具无对应物 |
+| 二级 | 语义判据的**校准方法学**（实测矩阵 / 冻结 A/B / 一次归约揪出自身 10 缺陷 / 对己不利的撤回） | 已完成 | 被学术工作普遍忽略、对 CI 落地是生死线的部分；"判据先校准再上岗" |
+| 二级 | 差分金丝雀的**三向判定**（新分歧红 / 已知绿 / 分歧消失黄·毕业） | 设计完成 | 把 fuzzing 产出沉淀为"可毕业的确定性语义门禁"，先例未见 |
+| 三级 | 二维输入空间（Janus）、路径池（Hydra）、LibAFL | 移植与继承 | 方案主张有效性而非原创性 |
+
+**与 LLM-for-fuzzing 相关工作的差异（必须对照，不能裸奔）**：2025 年
+该赛道已有多项工作——SyzAgent（LLM 引导定向内核 fuzzing）、SyzHarness
+（patch 基 LLM 复现已知 bug）、KnitFuzz（LLM 上下文敏感内核变异）。
+"LLM 引导内核 fuzzing"本身不作为本方案的创新主张；可防守的差异在
+组合，不在单点：
+
+| 相关工作 | 本方案 |
+|---|---|
+| 全部针对 Linux（C），判据为崩溃 / sanitizer | **Rust 内核 + 语义差分判据**——agent 伺候的不是"碰没碰那行代码"，而是"语义面变没变" |
+| SyzHarness 用 patch **复现已知** bug | 用 diff **对新改动守缝隙**（guard-the-gap）：上游修一类，组合空间的残余缝隙是靶子（`fallocate` 即实证） |
+| agent 参与输入生成 / 分诊 | agent 只在 PR 冷路径出**调度菜单**（温度 0、可审、可复现），且**经验回流知识库**自校准——"调度 × 语义差分 × CI 闭环"的组合未见先例 |
+
+**诚实边界**：agent 调度部分为提案级（第一步实验与 A/B 验收已预设计，
+见 `CI_ROADMAP.md` 第五、六节）；oops 判据为设计级。除此之外的一切
+主张均以已完成的战役数据与可复现实验背书。
+
 ---
 
 ## 四、与 CI/CD 的融合
@@ -378,8 +406,17 @@ commit 绑定——**战役是"继续"而不是"重来"**，每晚的探索在�
   [代码](https://github.com/sslab-gatech/hydra)
 - syzkaller（内核模糊测试的工业基线，判据为崩溃 + sanitizer 报告）——
   <https://github.com/google/syzkaller>
+- SyzAgent：**Towards Large Language Model Guided Kernel Direct
+  Fuzzing**，2025——
+  [论文](https://link.springer.com/chapter/10.1007/978-3-031-90900-9_2)
+- SyzHarness：**Patch-Based Kernel Bug Reproduction with LLM**，
+  arXiv 2025——[论文](https://arxiv.org/html/2609.23889v1)
+- KnitFuzz：**LLM-guided Kernel Fuzzing via Context-Sensitive
+  Analysis**，ACM 2025——
+  [论文](https://dl.acm.org/doi/pdf/10.1145/3800506.3803511)
 - 本仓库：`DESIGN_AND_ROADMAP.md`（技术脉络与战役数据）、
-  `ORACLE_DESIGN.md`（Rust 特化 Oracle 设计）、`README.zh-CN.md`
+  `ORACLE_DESIGN.md`（Rust 特化 Oracle 设计）、`CI_ROADMAP.md`
+  （CI 落地施工图与 agent 调度设计）、`README.zh-CN.md`
   （复现步骤）、`docs/github_issue_*.md`（4 份内核 bug 报告与补丁）
 
 *战役已跑满 400 轮（33 语料、3538 边、5 发现项全部归约、0 挂起、0 启动
