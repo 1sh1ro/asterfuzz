@@ -192,13 +192,13 @@ the first complete run where both failure columns stayed at zero throughout.
 (An earlier full run on the previous, random-path corpus had reached 3493 edges
 with 27 entries, so the path-aware corpus passes it at equal iteration count.)
 
-Five distinct findings came out, and all five are now reduced. Two are the
-same confirmed kernel divergence seen from two layers (`fallocate`); one more
-is a second instance of that divergence's side effect; one is a model defect of
-ours, fixed; one is a model limitation of ours, documented. The reduction
-method was to take every call the findings named, recover the arguments it
-actually received, and then run the same call on the server's own Linux against
-the same image and the same uid as a control.
+Five distinct findings came out, and all five are now reduced — including one
+that reduced against us. Two are the confirmed `fallocate` divergence; one is a
+model defect of ours, fixed; one is a model limitation of ours, documented; and
+the two L3 growth records, on re-verification, could not be reproduced and are
+retracted (below). The reduction method was to take every call the findings
+named, recover the arguments it actually received, and then run the same call
+on the server's own Linux against the same image and the same uid as a control.
 
 Getting to a campaign that runs clean at all cost three harness defects,
 described next — two of which had been silently corrupting every earlier run.
@@ -314,7 +314,7 @@ wrong:
 |---|---|---|---|
 | `fallocate:0:22` | `0` | `EINVAL` (22) | the confirmed divergence |
 | `fallocate:13:22` | `EACCES` (13) | `EINVAL` (22) | **our** model, fixed |
-| `integrity:…` (L3) | size 100 | **size 16384, and 11219 in a second instance** | the confirmed divergence again |
+| `integrity:…` (L3) ×2 | size 100 | 16384 / 11219 | **retracted on re-verification** |
 | `fsetxattr:9:95` | `EBADF` (9) | `EOPNOTSUPP` (95) | **our** model (stdio fd), guest matches Linux |
 
 The first and the third are the same defect seen from two layers: where Linux

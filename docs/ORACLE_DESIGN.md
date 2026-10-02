@@ -68,7 +68,7 @@ flowchart TB
 ## 二、Rust 相对 C，bug 分布怎么偏移
 
 战役至今的全部内核发现：4 个 `parse_gpt` panic、`fallocate` 的 errno
-映射错、`fallocate` 失败不原子（size 100→16384）、xattr 顺序 bug、
+映射错、`fallocate` 假成功并撑大文件（实测 100→4101，Linux 同镜像 `ENOTSUP`）、xattr 顺序 bug、
 `removexattr` ACL——**零内存安全类**。全是 panic / 逻辑 / 错误翻译。
 这个样本量小，但方向与语言机制的预测完全一致。
 
@@ -156,7 +156,7 @@ panic，并且能观察每个 panic 留下了什么**。
 
 | 序 | 提案 | 一句话 | Rust 特有？ |
 |---|---|---|---|
-| C1 | 失败原子性 | 返回错误的调用不得留痕；L3 加 per-op 检查点（已捡到 `size 100 != 16384` 实例） | 否，通用 |
+| C1 | 失败原子性 | 返回错误的调用不得留痕；L3 加 per-op 检查点（已捡到 `fallocate` 假成功 + 100→4101 实例；两条旧 L3 记录重验后撤回） | 否，通用 |
 | C2 | errno 映射矩阵 | 每个 syscall × 每种失败前置条件逐格注入对照 Linux；先例 `oracle/_fallocate_check.py` 128 格 | 否，通用 |
 | C3 | panic 位点清单 | grep 全部 unwrap/assert 位点进插件 ranges，"雷区触达数"当第二覆盖率（`block` 已打掉 4/26） | 是 |
 | C4 | 资源普查 | `[FDONE]` 时 dump 计数对比模型，抓泄漏 | 否，通用 |
@@ -183,7 +183,7 @@ C3 与主打提案直接互补：清单负责把变异**瞄准**雷区，oops �
 ## 六、与战役数据的互相印证
 
 - 判定层已在产出的：L1 panic（`parse_gpt` ×4）、L2 errno（`fallocate`）、
-  L3 完整性（`size 100 != 16384`）——三层各有着实产出，无一来自内存安全。
+  L3 完整性（`fallocate` 假成功 + 文件 100→4101，与 L2 互相印证）——三层各有着实产出，无一来自内存安全。
 - 判定层已排除的：FIFO 假挂起（L1 分诊缺失的代价）、降权后凭据复检
   造成的 99 个假 L2 发现（`oracle/_fallocate_check.py` 固化）。
 - 尚未打开的类：panic 善后（开关焊死）、死锁（`-smp 1`）、泄漏（无
