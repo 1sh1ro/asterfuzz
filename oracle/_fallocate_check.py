@@ -21,6 +21,7 @@ Run from the directory that contains the `oracle` package:
 """
 from oracle.model import (Arg_lit, Fd, SysReplay, Tree, _Arg,
                           E_ACCES, E_BADF, E_INVAL, E_OPNOTSUPP, E_OK)
+from oracle.program import STRING, Variable
 
 BADF, OPNOTSUPP, INVAL, OK = 9, 95, 22, 0
 
@@ -65,7 +66,8 @@ class _Sc:
 
 
 class _Prog:
-    variables = []
+    def __init__(self, variables=None):
+        self.variables = variables or []
 
 
 def predict(flags, mode, path="d1/a_rw", off=0, length=4096):
@@ -195,13 +197,15 @@ def main():
 
     # The one thing that must NOT have changed: a path-based truncate on the
     # same file, with the same current uid, still says EACCES.  Dropping the
-    # descriptor-side check must not leak into the path-side one.
+    # descriptor-side check must not leak into the path-side one.  The path
+    # argument has to be a STRING variable: a literal in a path slot is an
+    # unmapped address and _str answers EFAULT before any lookup happens.
     t = Tree()
     t.nodes["d1"] = t._node("dir", mode=0o755, nlink=2)
     t.nodes["d1/a_ro"] = t._node("file", mode=0o444, uid=1000, size=100)
-    r = SysReplay(_Prog(), t)
+    r = SysReplay(_Prog([Variable("p0", STRING, size=8, value=b"d1/a_ro")]), t)
     r.uid = 1000
-    got = r.sc_truncate(_Sc([Arg_lit(0), Arg_lit(8192)]))
+    got = r.sc_truncate(_Sc([_Arg(index=0, is_variable=1), Arg_lit(8192)]))
     ok = got == E_ACCES
     bad += 0 if ok else 1
     print("%-4s path truncate on the 444 file     -> %-12s (want %s)"

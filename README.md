@@ -191,19 +191,23 @@ python tools/seedan.py seed_ext2_v2.img
 | v6 | `seeds_v2` | **aborted** at 25 boots | — | — | — | — | 3 |
 | v6b | `seeds_v2` | stopped at 17 | 12 | 3089 | 0 | 5 | 0 |
 | v7 | `seeds_v2` | stopped at 23 | 14 | 3091 | 3 | 2 | 0 |
-| v8 | **`seeds_v4`** | running, 400 iterations | 19 | 3124 | 3 | **0** | **0** |
+| v8 | **`seeds_v4`** | completed, 400 iterations | 33 | **3538** | 5 | **0** | **0** |
+
+v8 finished ahead of v5 on every axis that matters: more corpus (33 vs 27),
+more edges (3538 vs 3493) from a fresh Hydra-style corpus, and a full campaign
+with zero hangs and zero launch failures — the first run where both failure
+columns read 0 for reasons the harness controlled. Five distinct findings;
+two are new since the mid-run snapshot (`fsetxattr:9:95`, an fd-versus-
+namespace ordering question, and a second L3 integrity divergence) and are
+pending reduction. Getting to a run that stays clean cost three harness
+defects, described next — two of which had been silently corrupting every
+earlier run.
 
 v5's 9 findings have all been reduced: **one confirmed kernel divergence and
 eight defects on our side**. The reduction method was to take every call the
 findings named, recover the arguments it actually received, and then run the same
 call on the server's own Linux against the same image and the same uid as a
 control.
-
-v8, from a fresh Hydra-style corpus, has produced three distinct findings and
-two of them are the same kernel divergence seen from a different angle — see
-"fallocate" below for both. Getting to a run that stays clean cost three harness
-defects, described next — two of which had been silently corrupting every earlier
-run.
 
 ### Three harness defects, found while trying to get past v6
 
@@ -376,24 +380,25 @@ is model-independent — it records what the kernel said, not what we predicted.
 
 | | v5 | v8 |
 |---|---|---|
-| boots with a workload | 377 | 57 |
-| calls | 10423 | 1425 |
-| success | 60.0% | 35.9% |
-| `EINVAL` | 22.6% | 17.8% |
-| `EBADF` | 5.8% | 11.2% |
-| `EACCES` | 1.7% | 10.4% |
-| `EPERM` | 3.0% | 9.1% |
-| `EISDIR` | 0.6% | 3.3% |
-| `EOPNOTSUPP` | 1.7% | 3.2% |
-| `ENOTDIR` | 0.8% | 2.9% |
-| `ENOSPC` | 1.2% | 0% |
+| boots with a workload | 377 | 366 |
+| calls | 10423 | 10653 |
+| success | 60.0% | 32.8% |
+| `EINVAL` | 22.6% | 18.8% |
+| `EBADF` | 5.8% | 14.3% |
+| `EACCES` | 1.7% | 10.8% |
+| `EPERM` | 3.0% | 6.2% |
+| `EISDIR` | 0.6% | 1.1% |
+| `EOPNOTSUPP` | 1.7% | 6.9% |
+| `ENOTDIR` | 0.8% | 3.0% |
+| `ENOSPC` | 1.2% | <0.1% |
 
 The seeds differ between the two runs — v8 uses the Hydra-style path-aware
 `seeds_v4` — so this is not a controlled comparison, and the shift should not be
-read as the generator being six times better. What it does show is breadth. v5
-spent 60% of its calls on calls that simply succeeded, which gives the oracle
-almost nothing to discriminate on; v8 pushes most of its calls down error paths
-that have to be modelled correctly or they become findings.
+read as the generator being six times better. The call samples are now the same
+size (10,653 vs 10,423), which makes the shape comparison fair. What it shows is
+breadth. v5 spent 60% of its calls on calls that simply succeeded, which gives the
+oracle almost nothing to discriminate on; v8 leaves two thirds of its calls on
+error paths that have to be modelled correctly or they become findings.
 
 ### Where the kernel is right
 
