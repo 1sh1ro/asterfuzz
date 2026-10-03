@@ -1,0 +1,142 @@
+{
+  "version": 1,
+  "_comment": [
+    "Argument values worth spending fuzzing time on, each one tied to the code",
+    "that decides it. This is the file the agent writes and a human reviews;",
+    "the fuzzer only ever reads it.",
+    "",
+    "An entry is a claim: 'passing this value to this argument reaches something",
+    "worth looking at'. The claim is only as good as its `evidence`, which is",
+    "why every entry carries a symbol and a sha256 of that symbol's body rather",
+    "than a line number. Line numbers move every time anyone inserts a line",
+    "above them -- upstream moved `parse_gpt` a few lines down without fixing a",
+    "single one of its three bugs, which turned a line-keyed baseline into four",
+    "phantom fixes and four phantom regressions on the same kernel. A symbol and",
+    "a body hash survive that; a line does not.",
+    "",
+    "`tools/operators.py validate` resolves every anchor against the kernel tree",
+    "and reports four states: ok, edited (the symbol moved body -- unreviewed, not",
+    "wrong), moved (the symbol is now in another file), and gone. The last three",
+    "are what make this file maintainable instead of folklore.",
+    "",
+    "Field notes:",
+    "  arg    zero-based index into the syscall's argument list",
+    "  value  the literal to try; negative values are passed as signed",
+    "  weight relative draw against the generic out-of-range havoc",
+    "  linux  what Linux does, where it was checked on a real kernel",
+    "  status 'confirmed' means the campaign observed the divergence"
+  ],
+
+  "operators": [
+    {
+      "id": "fallocate-mode-allocate",
+      "syscall": "fallocate",
+      "arg": 1,
+      "value": 0,
+      "weight": 6,
+      "domains": ["fallocate"],
+      "why": "The default mode. ext2's fallocate has an explicit arm for FallocMode::Allocate that reserves blocks and grows the file, so mode 0 is the one mode that reaches the block allocator at all. Every other mode stops at the `_ =>` arm below it. If the block allocator or the size expansion is wrong, this is the value that finds it -- and on ext2 today it also diverges from Linux.",
+      "linux": "EOPNOTSUPP (ext2 does not implement fallocate at all)",
+      "asterinas": "0",
+      "status": "confirmed",
+      "issue": "docs/github_issue_fallocate_returns_success_on_ext2.md",
+      "evidence": {
+        "file": "kernel/core/src/fs/fs_impls/ext2/inode/file.rs",
+        "symbol": "fallocate",
+        "sha256": "619a2c2c38b9da9129aa20cd5b67891ad93b7bada5037dc2b992dd3d8f9ed2d3",
+        "lines": [135, 178]
+      }
+    },
+    {
+      "id": "fallocate-mode-punch-hole-keep-size",
+      "syscall": "fallocate",
+      "arg": 1,
+      "value": 3,
+      "weight": 6,
+      "domains": ["fallocate"],
+      "why": "PUNCH_HOLE|KEEP_SIZE is the mirror of the entry above, and it is the more interesting of the two: it passes every check in the syscall layer's flag decoder, so it looks valid all the way down, and then ext2's `_ =>` arm rejects it. A value that survives validation and fails at the filesystem is the shape that finds a missing capability check; a value rejected at the door finds nothing.",
+      "linux": "0 (the one mode ext2 can carry out)",
+      "asterinas": "EOPNOTSUPP",
+      "status": "confirmed",
+      "issue": "docs/github_issue_fallocate_returns_success_on_ext2.md",
+      "evidence": {
+        "file": "kernel/core/src/fs/fs_impls/ext2/inode/file.rs",
+        "symbol": "fallocate",
+        "sha256": "619a2c2c38b9da9129aa20cd5b67891ad93b7bada5037dc2b992dd3d8f9ed2d3",
+        "lines": [135, 178]
+      }
+    },
+    {
+      "id": "fallocate-mode-reserved-bit",
+      "syscall": "fallocate",
+      "arg": 1,
+      "value": 4,
+      "weight": 4,
+      "domains": ["fallocate", "flags"],
+      "why": "Bit 0x04 is not any of the six FALLOC_FL_* flags, so RawFallocMode::from_bits returns None and the syscall answers EOPNOTSUPP before any filesystem code runs. Linux 5.15 answers EINVAL for an unrecognised mode. Two different answers to 'this mode does not exist' is a plausible divergence, and it is one hex digit away from the neighbouring modes -- which is exactly the kind of boundary an arbitrary-value havoc almost never lands on.",
+      "linux": "EINVAL",
+      "asterinas": "EOPNOTSUPP (expected from from_bits returning None)",
+      "status": "candidate",
+      "evidence": {
+        "file": "kernel/core/src/syscall/fallocate.rs",
+        "symbol": "try_from",
+        "sha256": "11bc540bd1ab88426f40f88fe92bf43736f56f9b82c82b0b9dab1021c7be891b",
+        "lines": [96, 162]
+      }
+    },
+    {
+      "id": "fallocate-mode-punch-without-keep-size",
+      "syscall": "fallocate",
+      "arg": 1,
+      "value": 2,
+      "weight": 3,
+      "domains": ["fallocate", "flags"],
+      "why": "PUNCH_HOLE alone. The decoder rejects it explicitly with EOPNOTSUPP ('PUNCH_HOLE must be combined with KEEP_SIZE'), which is a different answer from the same function's EINVAL arms for COLLAPSE_RANGE and INSERT_RANGE. A decoder that is inconsistent about whether 'you combined the flags wrongly' and 'I do not support that mode' are the same errno is a real thing to test, and it is the control that proves mode 3 was rejected for its partner and not by accident.",
+      "linux": "EINVAL",
+      "asterinas": "EOPNOTSUPP",
+      "status": "candidate",
+      "evidence": {
+        "file": "kernel/core/src/syscall/fallocate.rs",
+        "symbol": "try_from",
+        "sha256": "11bc540bd1ab88426f40f88fe92bf43736f56f9b82c82b0b9dab1021c7be891b",
+        "lines": [96, 162]
+      }
+    },
+    {
+      "id": "fallocate-offset-negative",
+      "syscall": "fallocate",
+      "arg": 2,
+      "value": -1,
+      "weight": 3,
+      "domains": ["fallocate", "size"],
+      "why": "offset < 0 is rejected by check_offset_and_len with EINVAL, before the file is even looked up. Worth having because the rejection happens in the wrong order relative to Linux, which resolves the descriptor first: an invalid fd with a negative offset answers EBADF on Linux and EINVAL here. That ordering difference is invisible unless both arguments are wrong at once, so it needs its own case rather than a slot in the generic havoc.",
+      "linux": "EINVAL (with a valid fd); EBADF when the fd is also invalid",
+      "asterinas": "EINVAL before the fd is resolved",
+      "status": "candidate",
+      "evidence": {
+        "file": "kernel/core/src/syscall/fallocate.rs",
+        "symbol": "check_offset_and_len",
+        "sha256": "88a49bd9623f6ee89f58e301d10e48910e750099ae99eadc690908f9b1bdd409",
+        "lines": [41, 62]
+      }
+    },
+    {
+      "id": "fallocate-length-huge",
+      "syscall": "fallocate",
+      "arg": 3,
+      "value": 1099511627776,
+      "weight": 3,
+      "domains": ["fallocate", "size"],
+      "why": "1 TiB with a valid offset. check_offset_and_len compares offset+len against RLIMIT_FSIZE and answers EFBIG, while ext2's own checked_add would have caught the same thing with EINVAL -- two different errnos for one overflow, depending on which layer notices first. A length just past the limit is the boundary that separates them, and no random 64-bit draw lands near it.",
+      "linux": "EFBIG",
+      "asterinas": "EFBIG from the syscall layer; EINVAL if ext2's checked_add runs first",
+      "status": "candidate",
+      "evidence": {
+        "file": "kernel/core/src/fs/fs_impls/ext2/inode/file.rs",
+        "symbol": "fallocate",
+        "sha256": "619a2c2c38b9da9129aa20cd5b67891ad93b7bada5037dc2b992dd3d8f9ed2d3",
+        "lines": [135, 178]
+      }
+    }
+  ]
+}

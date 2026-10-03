@@ -1,33 +1,21 @@
 {
-  "version": 1,
+  "version": 2,
   "description": "Recorded kernel behaviour that differs from Linux. The canary is expected to keep reproducing these; a new signature is a red build, a vanished one is a yellow build.",
+  "signature_scheme": "A panic is identified by its file plus what went wrong (divide-by-zero, unwrap-none, index-oob, ...), never by its line number. Line numbers move whenever anything is inserted above the panic, and upstream moved parse_gpt a few lines without fixing any of its three bugs -- which made a line-keyed baseline report every case both new and vanished at once. The line is still recorded per result as `panic_at`, because that is what a human needs in order to look.",
+  "cases_note": "A signature says what kind of crash happened; a case says which input provoked it. Because two different bugs can share one crash class -- zero and huge GPT entry sizes both divide by zero -- the report also lists, per entry, any recorded case that stopped reproducing it (`cases_no_longer_reproducing`). A fix to one of two bugs behind a signature is invisible in the signature alone.",
   "entries": [
     {
-      "sig": "L1:panic:partition.rs:214",
+      "sig": "L1:panic:partition.rs:divide-by-zero",
       "status": "open",
-      "cases": ["p09-tiny-device"],
-      "note": "The GPT header parse unwraps an InvalidArgs read on a device shorter than two sectors. Linux attaches the device and reports a failed partition table.",
+      "cases": ["p06-gpt-zero-entry-size", "p07-gpt-huge-entry-size"],
+      "note": "The GPT entry walk divides by size_of_partition_entry without checking it: p06 sets it to 0, p07 sets it to 1024 which collapses the computed stride. Linux reports a failed partition table for both.",
       "issue": "docs/github_issue_gpt_partition_parse_panics.md"
     },
     {
-      "sig": "L1:panic:partition.rs:223",
+      "sig": "L1:panic:partition.rs:unwrap-none",
       "status": "open",
-      "cases": ["p06-gpt-zero-entry-size"],
-      "note": "size_of_partition_entry = 0 divides by zero while walking the entries. Linux reports a failed partition table.",
-      "issue": "docs/github_issue_gpt_partition_parse_panics.md"
-    },
-    {
-      "sig": "L1:panic:partition.rs:224",
-      "status": "open",
-      "cases": ["p07-gpt-huge-entry-size"],
-      "note": "size_of_partition_entry = 1024 overflows the entry stride the parser computes. Linux reports a failed partition table.",
-      "issue": "docs/github_issue_gpt_partition_parse_panics.md"
-    },
-    {
-      "sig": "L1:panic:partition.rs:228",
-      "status": "open",
-      "cases": ["p08-gpt-entry-lba-out-of-range"],
-      "note": "partition_entry_lba = 0x00FFFFF0 puts the entry table past the device; the read failure is unwrapped. Linux reports a failed partition table.",
+      "cases": ["p08-gpt-entry-lba-out-of-range", "p09-tiny-device"],
+      "note": "Two reads whose failure is unwrapped: p09 points the parser at a device shorter than two sectors, so even the header read fails; p08 sets partition_entry_lba to 0x00FFFFF0, putting the entry table past the end of the device. Linux attaches the device and reports a failed partition table for both.",
       "issue": "docs/github_issue_gpt_partition_parse_panics.md"
     },
     {

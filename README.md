@@ -161,6 +161,52 @@ python -m oracle.main --help
 See `engine/README.md` for the full invocation, the throughput ceiling, and how
 to reproduce a finding.
 
+## The operator knowledge base
+
+The generator's out-of-range havoc used to draw from five fixed literals and
+two random numbers. That is not bad luck, it is arithmetic: out of the whole
+64-bit space, the values worth trying are the ones sitting next to a boundary
+somebody else wrote down — `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE` will
+essentially never come out of `randrange(0, 1 << 64)`.
+
+`ci/operators.json` is a table of those values, each tied to the code that makes
+it interesting. It is read once when a `Generator` is constructed, and after
+that it costs one dict lookup per havoc. **With no knowledge base the generator
+behaves exactly as it did before**, which is what makes the file safe to grow.
+
+Measured over 4000 out-of-range draws for `fallocate`'s mode argument: without
+it, the four modes worth testing account for 13% of draws (and that is `0`
+falling out of the generic pool by luck). With it, 96% — while the generic pool
+still keeps its share, because a knowledge base that could only emit its own
+values would make the campaign narrower than the one it replaced.
+
+```sh
+# what a Rust function is made of, as a digest
+python tools/operators.py extract /home/ubuntu/asterinas/kernel/core/src/syscall/fallocate.rs
+
+# a skeleton entry, anchored and pre-filled, waiting for a value and a reason
+python tools/operators.py draft <file> --symbol try_from \
+    --syscall fallocate --arg 1
+
+# does every anchor still mean what it said it meant?
+python tools/operators.py validate
+
+# a diff, turned into the operators worth running now
+python tools/operators.py plan --changed kernel/core/src/syscall/fallocate.rs
+```
+
+Anchors are `{file, symbol, sha256}` — a symbol name and the hash of *that
+function's body*, never a line number. Upstream moved `parse_gpt` down a few
+lines without fixing any of its three bugs, which turned a line-keyed baseline
+into four phantom fixes and four phantom regressions on the same kernel.
+`validate` reports that as `edited` (the entry needs re-reading), `moved` (the
+symbol changed file), `ambiguous` (the name was never specific enough) or
+`gone`; the last three fail CI. The same check covers `ci/domain-map.json`,
+whose patterns had rotted into 29 rules that could not match a real file.
+
+`l0.yml` runs the tree-bound half on the fuzzing host, and the rest on a stock
+runner.
+
 ## Building a seed image
 
 `tools/mkseed2.sh` builds an 8 MB ext2 image tuned for mutation rather than for

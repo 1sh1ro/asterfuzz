@@ -58,6 +58,97 @@ jobs:
           echo "mount change selects $n of $total cases"
           test "$n" -eq "$total"
 
+      # The knowledge base of argument values, checked against the kernel. This
+      # job has no kernel checkout, so `validate` checks the file against
+      # itself -- shape, unique ids, every (syscall, arg) pair real, every
+      # domain one the map defines -- and skips the half that needs the tree.
+      # The tree-bound half runs in `kb-drift` below, where the checkout is.
+      - name: operator knowledge base is well formed
+        run: python tools/operators.py validate
+
+      # `plan` is how a diff turns into an operator set. Exercised here so that
+      # a change to either file that breaks the join fails a pull request
+      # rather than a nightly run nobody reads.
+      - name: a diff plans into operator triples
+        run: |
+          set -euo pipefail
+          python tools/operators.py plan \
+            --changed kernel/core/src/syscall/fallocate.rs --json \
+            | python -c "
+          import json, sys
+          p = json.load(sys.stdin)
+          assert p['ops'], 'a fallocate change planned no operators'
+          assert ['fallocate', 1, 0] in p['ops'], p['ops']
+          print('planned %d operators from domains %s'
+                % (len(p['operators']), ','.join(p['domains'])))
+          "
+
+  kb-drift:
+    name: knowledge base vs the kernel tree
+    runs-on: [self-hosted, fuzzing]
+    # Read-only: it walks a checkout and prints a report. It shares the boot
+    # concurrency group anyway, so a pull request cannot have it reading the
+    # tree while a nightly campaign is rebuilding it.
+    concurrency:
+      group: asterfuzz-boot
+      cancel-in-progress: false
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      # The kernel is a different repository, so its state is whatever the
+      # fuzzing host last pulled. Reporting the commit matters: "the knowledge
+      # base is fine" means nothing without saying which kernel it was fine
+      # against, because the answer changes with the pull request.
+      - name: report the kernel under test
+        run: |
+          set -euo pipefail
+          K="${ASTERINAS:-/home/ubuntu/asterinas}"
+          echo "checkout: $K"
+          echo "HEAD: $(git -C "$K" rev-parse HEAD)"
+          echo "subject: $(git -C "$K" log -1 --pretty=%s)"
+          echo "since: $(git -C "$K" log -1 --pretty=%cr)"
+
+      # Three states fail the build, and they mean different things:
+      #   moved      -- a symbol changed file; fix the anchor, the claim stands
+      #   gone       -- a symbol is nowhere; either the bug was fixed or it was
+      #                 renamed, and a human has to say which
+      #   ambiguous  -- the anchor was never specific enough to mean anything
+      # `edited` deliberately does not fail: an entry whose function body moved
+      # is unreviewed, not wrong, and the fix is to re-read that one function.
+      - name: anchors still resolve
+        run: python tools/operators.py validate --out /tmp/kb-drift.json
+
+      - name: report as annotations
+        if: always()
+        run: |
+          set -euo pipefail
+          test -f /tmp/kb-drift.json || exit 0
+          python - <<'PY'
+          import json
+          d = json.load(open("/tmp/kb-drift.json"))
+          for a in d["anchors"]:
+              if a["state"] in ("moved", "gone", "ambiguous"):
+                  print("::warning file=ci/operators.json::%s %s -- %s"
+                        % (a["op"], a["state"], a.get("detail", "")))
+              elif a["state"] == "edited":
+                  print("::notice file=ci/operators.json::%s was edited at "
+                        "%s:%s -- re-read it and confirm the value"
+                        % (a["op"], a.get("file"), a.get("line")))
+          for p in d["dead_patterns"]:
+              print("::error file=ci/domain-map.json::%s: the pattern %s "
+                    "matches no file in the kernel tree; this rule has never "
+                    "fired" % (p["domain"], p["pattern"]))
+          PY
+
+      - name: upload drift report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kb-drift
+          path: /tmp/kb-drift.json
+          if-no-files-found: ignore
+
   boot-smoke:
     name: boot smoke (one real guest boot)
     runs-on: [self-hosted, fuzzing]

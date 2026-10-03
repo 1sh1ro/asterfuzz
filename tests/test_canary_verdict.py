@@ -29,13 +29,52 @@ CONSOLE = """
 
 # ---- L1 ------------------------------------------------------------------
 
-def test_panic_signature_is_file_and_line_not_message_text():
-    """Message wording changes; file:line is the identity that survives."""
+def test_panic_signature_is_file_and_what_went_wrong():
+    """Neither the wording nor the line number: both of those move on their own."""
     con = ("[ 1.0] ERROR : Uncaught panic:\n\tattempt to divide by zero\n"
            "\tat /home/ubuntu/asterinas/kernel/core/comps/block/src/"
            "partition.rs:223")
     assert canary.l1_findings(con, canary.EXIT_PANIC, False) == \
-        ["L1:panic:partition.rs:223"]
+        ["L1:panic:partition.rs:divide-by-zero"]
+
+
+def test_a_line_shift_alone_does_not_change_the_signature():
+    """The receipts: same bug, same file, code inserted above it.
+
+    Upstream moved `parse_gpt` a few lines down without fixing any of its three
+    bugs.  A baseline keyed on the line called every case new *and* every case
+    vanished, for a kernel that was exactly as broken as before.
+    """
+    before = ("[ 1.0] Uncaught panic:\n\tattempt to divide by zero\n"
+              "\tat kernel/core/comps/block/src/partition.rs:223")
+    after = ("[ 1.0] Uncaught panic:\n\tattempt to divide by zero\n"
+             "\tat kernel/core/comps/block/src/partition.rs:231")
+    assert canary.l1_findings(before, canary.EXIT_PANIC, False) == \
+        canary.l1_findings(after, canary.EXIT_PANIC, False)
+
+
+def test_different_panics_in_one_file_stay_distinguishable():
+    """The kind must not be so coarse that two bugs in one file collide."""
+    def sig(msg, line=100):
+        con = "[ 1.0] Uncaught panic:\n\t%s\n\tat kernel/x/partition.rs:%d" \
+            % (msg, line)
+        return canary.l1_findings(con, canary.EXIT_PANIC, False)[0]
+    assert len({sig("attempt to divide by zero"),
+                sig("called `Option::unwrap()` on a `None` value"),
+                sig("index out of bounds: the len is 4 but the index is 9")}) == 3
+
+
+def test_an_arithmetic_overflow_is_not_mistaken_for_an_unwrap():
+    """`unwrap` is matched last, on purpose.
+
+    Nearly every Rust panic ends in a note about `RUST_BACKTRACE`; matching the
+    wrong needle first would file every overflow as an unwrapped Option.
+    """
+    con = ("[ 1.0] Uncaught panic:\n\tattempt to multiply with overflow\n"
+           "\tat kernel/x/inode.rs:12\n\tnote: run with "
+           "`RUST_BACKTRACE=1` and `cargo`\n\tnote: some details are "
+           "omitted, run with `RUST_BACKTRACE=full`")
+    assert canary.panic_kind(con) == "mul-overflow"
 
 
 def test_a_clean_boot_produces_no_l1_finding():
@@ -55,7 +94,7 @@ def test_a_recognised_panic_suppresses_the_bare_exit_code():
     """rc=65 plus a panic is one bug, not two."""
     con = "[ 1.0] Uncaught panic:\n\tboom\n\tat /x/y.rs:7"
     assert canary.l1_findings(con, canary.EXIT_PANIC, False) == \
-        ["L1:panic:y.rs:7"]
+        ["L1:panic:y.rs:other"]
 
 
 # ---- L2 ------------------------------------------------------------------
@@ -115,6 +154,52 @@ def test_classify_is_stable_regardless_of_input_order():
     a = canary.classify(["c:2:0", "a:1:0"], base)
     b = canary.classify(["a:1:0", "c:2:0"], base)
     assert a == b
+
+
+# ---- granularity recovered from the case id -------------------------------
+
+BASE = {"L1:panic:partition.rs:divide-by-zero":
+        {"cases": ["p06-gpt-zero-entry-size", "p07-gpt-huge-entry-size"]}}
+
+
+def test_one_fix_behind_a_shared_signature_is_still_visible():
+    """The signature cannot see it; the case id can.
+
+    Zero and huge GPT entry sizes are different bugs that happen to die the
+    same way, so one signature covers both.  Fixing only the zero case leaves
+    the signature reproducing -- green -- and only the per-case view shows that
+    half the recorded problem went away.
+    """
+    results = [
+        {"id": "p06-gpt-zero-entry-size", "findings": [], "l2": []},
+        {"id": "p07-gpt-huge-entry-size", "rc": 65,
+         "findings": ["L1:panic:partition.rs:divide-by-zero"], "l2": []},
+    ]
+    assert canary.classify(["L1:panic:partition.rs:divide-by-zero"], BASE) == {
+        "new": [], "known": ["L1:panic:partition.rs:divide-by-zero"],
+        "vanished": []}
+    assert canary.per_case_coverage(results, BASE) == \
+        {"L1:panic:partition.rs:divide-by-zero": ["p06-gpt-zero-entry-size"]}
+
+
+def test_per_case_coverage_is_silent_while_every_case_still_reproduces():
+    results = [{"id": c, "findings": ["L1:panic:partition.rs:divide-by-zero"],
+                "l2": []} for c in BASE["L1:panic:partition.rs:divide-by-zero"
+                                         ]["cases"]]
+    assert canary.per_case_coverage(results, BASE) == {}
+
+
+def test_a_case_that_errored_is_not_reported_as_fixed():
+    """A broken harness is not a fixed bug."""
+    results = [{"id": "p06-gpt-zero-entry-size", "findings": [], "l2": [],
+                "error": "OSError(28)"}]
+    assert canary.per_case_coverage(results, BASE) == {}
+
+
+def test_a_case_that_did_not_run_is_not_reported_as_fixed():
+    """`--only p0` reruns half the set; the rest is silence, not a fix."""
+    results = [{"id": "p01-fallocate-mode0", "findings": [], "l2": []}]
+    assert canary.per_case_coverage(results, BASE) == {}
 
 
 # ---- baseline file --------------------------------------------------------

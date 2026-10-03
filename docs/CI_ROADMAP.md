@@ -302,6 +302,58 @@ invalid×12、errno×8、reject×5、incorrect×4、wrong×3。
 `docs/github_issue_*.md` 两份报告），据此构造一场定向夜间战役的
 ops 集，与同预算的随机战役对照改动区域产出。
 
+### 5.5 已落地：算子知识库（2026-10-03）
+
+上面那个"第一步"已经做完，落地形态是三个文件：
+
+| 文件 | 作用 |
+|---|---|
+| `ci/operators.json` | 知识库本体。每条 = 一个 `(syscall, arg, value)` 三元组 + 权重 + **锚点** `{file, symbol, sha256}` |
+| `tools/operators.py` | 四个子命令：`extract` / `draft` / `validate` / `plan` |
+| `oracle/operators.py` | 热循环侧的唯一读取点：构造时读一次，之后只是一次查表 + 一次 bisect |
+
+**为什么锚在符号上，不锚在行号上。** 这是本阶段最贵的一课，而且是实测
+来的。上游把 `parse_gpt` 整体下移了几行，**三个 bug 一个都没修**——按
+`file:line` 记的基线于是把同一条内核同时报成"4 个新问题 + 4 个已消失"，
+红黄两色一起炸，训练所有人忽略这两种颜色。金丝雀的 panic 签名因此改成
+`file + 崩溃类别`（`divide-by-zero` / `unwrap-none` / `index-oob` …），
+行号仍然记进报告里给人看，但不再是身份。
+
+代价是粒度变粗：`entry_size=0` 和 `entry_size=1024` 两个不同的 bug 死在
+同一个除零上。所以报告额外给出 `cases_no_longer_reproducing`——**签名说
+"什么类型的崩溃"，case id 说"哪个输入引起的"**，修好其中一个的情况只有
+在 per-case 视图里才看得见。
+
+同理，知识库条目也不能锚在行号上，改锚在符号 + **该符号函数体的
+sha256**（不是整文件的——同文件里改别处不该让条目失效）。`validate`
+把漂移分成几档：
+
+| 状态 | 含义 | 是否让 CI 变红 |
+|---|---|---|
+| `ok` | 符号还在，函数体没变 | 否 |
+| `edited` | 符号还在，函数体变了 → **待复核**，不是"错" | 否（提示重读该函数） |
+| `moved` | 符号换文件了 → 结论还成立，地址变了 | 是 |
+| `ambiguous` | 符号不在原文件，且这个名字全树都有（如 `try_from`）→ 锚点从来就不够具体 | 是 |
+| `gone` | 全树都没有 → 要么 bug 修了，要么改了名，得有人说 | 是 |
+
+**顺带查出来的一件事**：`ci/domain-map.json` 里有 **29 条 pattern 指向
+内核里根本不存在的文件**——`syscall/openat.rs`、`fs/vfs/inode_ext.rs`、
+`syscall/utimensat.rs`，以及一整棵幻想出来的 `kernel/src/...` 树。这些
+规则**一次都没有生效过**，选择器一直在静默落到 catch-all 域，却报出一份
+看起来很窄、很自信的选择。现在死 pattern 直接让构建变红，
+`select_cases.py` 的输出因此第一次是可验证的（`utimens.rs` 的改动从
+"全量 35 个 case"变成 14 个，命中了 `time` 域——这才是本意）。
+
+**闭环现在是通的**：`extract` 把一个 Rust 函数压成"常量 / 掩码 / 比较 /
+unwrap 点"的摘要（这正是判断"哪个值值得试"需要的全部上下文，而且不占
+token）；`draft` 把锚点和候选值填好，留给模型/人的只有 `value` 和 `why`
+两个字段；`validate` 事后核对每个锚点；`plan` 把一次 diff 变成可直接喂
+给生成器的三元组集合。生成器侧只改了 out-of-range 分支那一行
+（`generator.py:_out_of_range`）——**没有知识库时行为与从前一致**，
+这一点由 `tests/test_operator_pool.py` 钉住。
+
+**还没做的**：A/B 对照战役（§5.4 的验收本身），以及结构层（覆盖矩阵）。
+
 ## 六、验收指标（对齐 PILOT_PROPOSAL 第六节）
 
 | 指标 | 目标 | 由哪阶段交付 |

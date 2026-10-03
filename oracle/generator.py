@@ -29,6 +29,7 @@ Weights are deliberately not uniform. See `W_*` for why each is what it is.
 
 import random
 
+from . import operators as ops_mod
 from . import syscalls as S
 from .program import (Arg, Program, Syscall, LONG, STRING, PUCHAR, PVOID,
                       FD_FILE, FD_DIR, FD_SYMLINK, FD_NONE,
@@ -126,12 +127,19 @@ class Generator:
     directories that exist rather than only at the root.
     """
 
-    def __init__(self, rng: random.Random, base_paths=None, base_kinds=None):
+    def __init__(self, rng: random.Random, base_paths=None, base_kinds=None,
+                 operators=None):
         self.rng = rng
         self.base_paths = list(base_paths or ["", "lost+found"])
         # path -> FO_* for what the image actually holds, when the caller
         # parsed it. See _image_objects for why the fallback is worse.
         self.base_kinds = dict(base_kinds or {})
+        # Read once, here. ci/operators.json is the only channel through which
+        # a reading of the kernel reaches this loop, and a file read inside a
+        # mutation would be the one thing that made the hot loop slow. Passing
+        # None loads the committed file; pass Operators() to run deliberately
+        # blind to it, which is what the A/B comparison wants.
+        self.operators = ops_mod.load() if operators is None else operators
 
     # --- path pool -----------------------------------------------------------
     def _known_paths(self, p: Program):
@@ -819,6 +827,24 @@ class Generator:
         p.syscalls.insert(i, sc)
 
     # --- mutation: ARGUMENT --------------------------------------------------
+    def _out_of_range(self, name, j):
+        """A value with no model behind it, drawn from the widest pool available.
+
+        The generic pool is five literals and two random draws. The knowledge
+        base adds values somebody derived from reading the kernel, weighted
+        against it, and covers only the (syscall, argument) pairs somebody has
+        actually thought about -- for everything else this is the old behaviour,
+        which is the point: the file must be able to grow without changing what
+        a campaign that does not use it does.
+        """
+        rng = self.rng
+        known = self.operators.pick(rng, name, j)
+        if known is not None:
+            return known
+        return rng.choice([
+            0, 1, -1, -100, 0xFFFFFFFFFFFFFFFF, rng.randrange(0, 1 << 32),
+            rng.randrange(0, 1 << 64)])
+
     def mutate_argument(self, p: Program, within_range=None):
         """Havoc one argument, the Hydra MUTATE stage.
 
@@ -828,6 +854,11 @@ class Generator:
         rejected by argument validation before it reaches filesystem code --
         so a havoc that is mostly arbitrary spends most of its draws on
         EINVAL and EFAULT and very few on the kernel paths that matter.
+
+        Note what the argument that the knowledge base improves: it is the
+        `any` branch only. An in-range value comes from the argument's own
+        model, which already knows which values are plausible; the knowledge
+        base is for the draws that model has no opinion on at all.
         """
         rng = self.rng
         if not p.syscalls:
@@ -852,9 +883,7 @@ class Generator:
                 # stays in the table because another syscall may name it.
                 sc.args[j] = fresh
             else:
-                sc.args[j] = Arg.lit(rng.choice([
-                    0, 1, -1, -100, 0xFFFFFFFFFFFFFFFF, rng.randrange(0, 1 << 32),
-                    rng.randrange(0, 1 << 64)]))
+                sc.args[j] = Arg.lit(self._out_of_range(sc.name, j))
             self.track(p, sc)
             return (sc.name, j, "range" if within_range else "any")
         return None

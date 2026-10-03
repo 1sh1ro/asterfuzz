@@ -37,10 +37,54 @@ sys.path.insert(0, HERE)
 #   [SX 7] openat r=3 e=0
 SX_RE = re.compile(r"\[SX\s+(\d+)\]\s+(\w+)\s+r=(-?\d+)\s+e=(-?\d+)")
 
-# Asterinas prints the panic site, which is the only stable identity a crash
-# has: the message text changes with wording, the file:line does not.
+# Asterinas prints the panic site: the file, the line, and the message.
 PANIC_RE = re.compile(r"Uncaught panic:(.*?)\n\s*at\s+(\S+)", re.S)
 LOCATION_RE = re.compile(r"([\w./-]+\.rs):(\d+)")
+
+# ...but the file:line is *not* stable either, and this repository has the
+# receipts. The baseline used to key every GPT panic on a line number
+# (partition.rs:214/223/224/228); upstream then moved parse_gpt down by a few
+# lines without fixing a single one of the three bugs, and the signature string
+# changed for a kernel that was exactly as broken as before. A canary that
+# reports that as one new finding plus one vanished one is worse than useless
+# -- it trains people to ignore both colours.
+#
+# So a panic is identified by *what went wrong*, which is a property of the bug
+# rather than of the file it currently lives on. The line number is still
+# recorded, in the report, because it is what a human needs in order to look --
+# but it is not the identity.
+#
+# Ordered: `unwrap` and `expect` come last because nearly every Rust panic ends
+# in a note mentioning them, and matching those first would file an arithmetic
+# overflow as an unwrapped Option.
+PANIC_KINDS = (
+    ("divide by zero", "divide-by-zero"),
+    ("division by zero", "divide-by-zero"),
+    ("attempt to subtract with overflow", "sub-overflow"),
+    ("attempt to add with overflow", "add-overflow"),
+    ("attempt to multiply with overflow", "mul-overflow"),
+    ("index out of bounds", "index-oob"),
+    ("slice index starts at", "slice-oob"),
+    ("range end index", "slice-oob"),
+    ("no entry found", "unwrap-none"),
+    ("unwrap", "unwrap-none"),
+    ("expected", "expect-none"),
+)
+
+
+def panic_kind(message):
+    """The stable half of a panic: what went wrong, not where.
+
+    Ordering matters -- `unwrap` and `expect` are last because nearly every
+    Rust panic message ends in a note mentioning them, and matching those first
+    would classify an arithmetic overflow as an unwrapped Option.
+    """
+    low = message.lower()
+    for needle, kind in PANIC_KINDS:
+        if needle in low:
+            return kind
+    return "other"
+
 
 EXIT_OK = 33            # (ExitCode::Success 0x10 << 1) | 1
 EXIT_PANIC = 65         # (ExitCode::Failure 0x20 << 1) | 1
@@ -62,12 +106,12 @@ def l1_findings(console, rc, timed_out):
     m = PANIC_RE.search(console)
     if m:
         loc = LOCATION_RE.search(m.group(2) or "")
+        kind = panic_kind(m.group(1))
         if loc:
             out.append("L1:panic:%s:%s" % (os.path.basename(loc.group(1)),
-                                           loc.group(2)))
+                                           kind))
         else:
-            first = (m.group(1).strip().splitlines() or ["?"])[0]
-            out.append("L1:panic:%s" % first[:60])
+            out.append("L1:panic:%s" % kind)
     if rc not in (EXIT_OK, EXIT_PANIC) and not out:
         # Neither a clean exit nor a panic we recognised: a triple fault, a
         # reboot loop cut short, a QEMU that refused to start.  Worth its own
@@ -182,7 +226,13 @@ def run_case(rec, ctx):
         expects, enabled, notes = predict(rec_case, ctx)
     findings = l1_findings(obs["console"], obs["rc"], obs["timed_out"])
     l2 = l2_findings(obs["console"], expects, enabled, notes)
+    # The line number is deliberately not part of the signature, but a human
+    # reading a red build needs it, so it is recorded next to it.
+    pm = PANIC_RE.search(obs["console"])
+    ploc = LOCATION_RE.search(pm.group(2) or "") if pm else None
     obs.update({"findings": findings, "l2": l2,
+                "panic_at": ("%s:%s" % (ploc.group(1), ploc.group(2)))
+                            if ploc else None,
                 "unmodelled": unmodelled(notes), "notes": notes[:3],
                 "expect_error": None})
     return obs
@@ -221,6 +271,29 @@ def classify(findings, baseline):
         "known": sorted(s for s in seen if s in known_sigs),
         "vanished": sorted(s for s in known_sigs if s not in seen),
     }
+
+
+def per_case_coverage(results, baseline):
+    """Which recorded *inputs* still reproduce their recorded divergence.
+
+    The signature answers "what kind of crash", which is the right granularity
+    for surviving an edit to the file.  It is deliberately too coarse to notice
+    that one of two bugs behind it got fixed: zero and huge GPT entry sizes both
+    die on the same divide-by-zero, so a fix to one leaves the signature
+    unchanged and the build reads green.
+
+    The case id is the identity of the input, so this is where the lost half of
+    the signal is recovered -- a recorded case that came back clean.
+    """
+    seen = {o["id"]: set(o.get("findings", []) + o.get("l2", []))
+            for o in results if not o.get("error")}
+    out = {}
+    for sig, entry in baseline.items():
+        gone = [c for c in entry.get("cases", [])
+                if c in seen and sig not in seen[c]]
+        if gone:
+            out[sig] = sorted(gone)
+    return out
 
 
 def main():
@@ -275,6 +348,14 @@ def main():
     os.makedirs(args.scratch, exist_ok=True)
 
     baseline = load_baseline(args.known)
+    # `--only` is how a developer re-runs one domain.  A signature whose cases
+    # were not selected is not evidence of anything, so it must not be able to
+    # come back "vanished" -- otherwise a targeted run of the GPT cases reports
+    # the fallocate bug fixed every single time.
+    if args.only:
+        chosen = {c["id"] for c in cases}
+        baseline = {s: e for s, e in baseline.items()
+                    if chosen & set(e.get("cases", []))}
     print("canary: %d cases, %d baseline entries, %d jobs"
           % (len(cases), len(baseline), args.jobs))
 
@@ -322,16 +403,21 @@ def main():
         print("  VANISHED %-28s (a fix, or the model stopped judging)" % s)
     for s in dropped:
         print("  SKIPPED  %-28s (its case did not run; not evidence)" % s)
+    coverage = per_case_coverage(results, baseline)
+    for s, gone in sorted(coverage.items()):
+        print("  FIXED?   %-28s %s stopped reproducing it" % (s, ",".join(gone)))
     for o in errors:
         print("  HARNESS  %-28s %s" % (o["id"], o["error"]))
 
     report = {"cases": len(results), "signatures": all_sigs,
               "new": verdict["new"], "known": verdict["known"],
               "vanished": verdict["vanished"], "skipped": dropped,
+              "cases_no_longer_reproducing": coverage,
               "harness_errors": [o["id"] for o in errors],
               "results": [{k: o.get(k) for k in
                            ("id", "rc", "secs", "findings", "l2",
-                            "unmodelled", "error")} for o in results]}
+                            "panic_at", "unmodelled", "error")}
+                          for o in results]}
     if args.out:
         with open(args.out, "w") as f:
             json.dump(report, f, indent=2)

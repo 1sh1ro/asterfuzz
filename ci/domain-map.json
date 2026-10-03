@@ -18,48 +18,50 @@
     "before the general. `syscall/fallocate.rs` must be matched by the",
     "fallocate rule, not by the catch-all syscall rule below it."
   ],
-
   "domains": {
     "fallocate": {
       "patterns": [
         "kernel/core/src/syscall/fallocate.rs",
-        "kernel/src/syscall/fallocate.rs",
-        "kernel/core/src/fs/vfs/inode_ext.rs",
-        "kernel/core/src/fs/vfs/fs_apis/inode_ext.rs"
+        "kernel/core/src/fs/file/inode_handle.rs",
+        "kernel/core/src/fs/fs_impls/ext2/inode/file.rs",
+        "kernel/core/src/fs/vfs/fs_apis/inode.rs"
       ],
-      "covers": ["fallocate"],
+      "covers": [
+        "fallocate"
+      ],
       "why": "vfs_fallocate's check order is the whole finding: flag mask, then FMODE_WRITE, then file type, then permission -- and a reorder between any two of those is invisible to a test that does not exercise both orders."
     },
     "xattr": {
       "patterns": [
         "kernel/core/src/syscall/*xattr*",
-        "kernel/src/syscall/*xattr*",
-        "kernel/core/src/fs/vfs/fs_apis/xattr.rs",
-        "kernel/core/src/fs/vfs/xattr*"
+        "kernel/core/src/fs/vfs/fs_apis/xattr.rs"
       ],
-      "covers": ["xattr"],
+      "covers": [
+        "xattr"
+      ],
       "why": "Two confirmed bugs here are argument *ordering* bugs -- the name is validated before the path. Only a sequence that passes a bad name and a good path can see it."
     },
     "block": {
       "patterns": [
-        "kernel/core/comps/block/**",
-        "kernel/src/comps/block/**",
-        "kernel/core/src/drivers/block/**"
+        "kernel/core/comps/block/**"
       ],
-      "covers": ["block"],
+      "covers": [
+        "block"
+      ],
       "why": "Below the filesystem: this is the image dimension. No syscall program reaches it, so these are checked only by the image cases and only by a booted guest."
     },
     "namespace": {
       "patterns": [
         "kernel/core/src/fs/vfs/path/**",
-        "kernel/core/src/fs/vfs/path.rs",
-        "kernel/core/src/syscall/*link*",
-        "kernel/core/src/syscall/mkdirat.rs",
-        "kernel/core/src/syscall/unlinkat.rs",
-        "kernel/core/src/syscall/renameat2.rs",
-        "kernel/core/src/syscall/renameat.rs"
+        "kernel/core/src/syscall/mkdir.rs",
+        "kernel/core/src/syscall/unlink.rs",
+        "kernel/core/src/syscall/rename.rs",
+        "kernel/core/src/syscall/link.rs"
       ],
-      "covers": ["namespace", "link"],
+      "covers": [
+        "namespace",
+        "link"
+      ],
       "why": "Path resolution, dentry cache and mount points. A regression here shows up as a wrong errno on a *valid* path, which is the hardest class for the oracle to attribute."
     },
     "permission": {
@@ -67,107 +69,110 @@
         "kernel/core/src/syscall/*chmod*",
         "kernel/core/src/syscall/*chown*",
         "kernel/core/src/syscall/setresuid.rs",
-        "kernel/core/src/fs/vfs/inode.rs",
         "kernel/core/src/fs/vfs/fs_apis/inode.rs"
       ],
-      "covers": ["permission"],
+      "covers": [
+        "permission"
+      ],
       "why": "The role-switch-then-act family. Every confirmed bug in this campaign sits behind one of these checks."
     },
     "mount": {
       "patterns": [
         "kernel/core/src/syscall/mount.rs",
+        "kernel/core/src/syscall/umount.rs",
         "kernel/core/src/fs/vfs/fs_apis/registry.rs",
-        "kernel/core/src/fs/vfs/fs_apis/file_system.rs"
+        "kernel/core/src/fs/vfs/path/mount.rs",
+        "kernel/core/src/fs/vfs/path/mount_namespace.rs"
       ],
       "covers": [],
       "why": "The VFS-to-filesystem boundary. A change here can make every case pass or every case fail at once, which is why it is weighted `full`: there is no smaller selection that would notice."
     },
     "fsimpl": {
       "patterns": [
-        "kernel/core/src/fs/fs_impls/ext2/**",
-        "kernel/src/fs/fs_impls/ext2/**"
+        "kernel/core/src/fs/fs_impls/ext2/**"
       ],
       "covers": [],
       "why": "The concrete filesystem. Which ext2 code ran depends on the image, not on the program, so selection alone is not enough here: these always run together with the image cases."
     },
     "flags": {
       "patterns": [
-        "kernel/core/src/syscall/openat.rs",
-        "kernel/src/syscall/openat.rs",
-        "kernel/core/src/syscall/*openat*",
-        "kernel/core/src/syscall/flags.rs"
+        "kernel/core/src/syscall/open.rs",
+        "kernel/core/src/syscall/fcntl.rs"
       ],
-      "covers": ["flags"],
+      "covers": [
+        "flags"
+      ],
       "why": "O_* decoding, including the two flags that contradict each other (O_CREAT with O_EXCL is legal, O_RDONLY with O_TRUNC is not). Both combinations are in the set precisely because the engine used to emit them."
     },
     "size": {
       "patterns": [
         "kernel/core/src/syscall/truncate.rs",
-        "kernel/core/src/syscall/ftruncate.rs",
-        "kernel/src/syscall/truncate.rs",
-        "kernel/core/src/fs/vfs/inode_size.rs"
+        "kernel/core/src/fs/file/inode_handle.rs"
       ],
-      "covers": ["size"],
+      "covers": [
+        "size"
+      ],
       "why": "Size changes share the EACCES-vs-EBADF boundary that fallocate got wrong, and they are where a signed/unsigned slip in a length would land."
     },
     "type": {
       "patterns": [
         "kernel/core/src/syscall/getdents64.rs",
-        "kernel/src/syscall/getdents64.rs",
         "kernel/core/src/syscall/lseek.rs",
         "kernel/core/src/syscall/read.rs",
-        "kernel/core/src/syscall/write.rs"
+        "kernel/core/src/syscall/write.rs",
+        "kernel/core/src/syscall/readlink.rs"
       ],
-      "covers": ["type"],
+      "covers": [
+        "type"
+      ],
       "why": "The calls that take a descriptor whose *type* they never checked: write to a directory fd, lseek on one, getdents on a file fd. Four cases, four different wrong answers."
     },
     "symlink": {
       "patterns": [
-        "kernel/core/src/fs/vfs/path/symlink*",
-        "kernel/core/src/syscall/symlinkat.rs",
-        "kernel/src/syscall/symlinkat.rs"
+        "kernel/core/src/syscall/symlink.rs",
+        "kernel/core/src/fs/vfs/path/resolver.rs"
       ],
-      "covers": ["symlink"],
+      "covers": [
+        "symlink"
+      ],
       "why": "Creating one and following one are separate code, and only the following half has a failure mode the campaign can reach."
     },
     "time": {
       "patterns": [
-        "kernel/core/src/syscall/utimensat.rs",
-        "kernel/src/syscall/utimensat.rs",
-        "kernel/core/src/fs/vfs/inode_time*"
+        "kernel/core/src/syscall/utimens.rs"
       ],
-      "covers": ["time"],
+      "covers": [
+        "time"
+      ],
       "why": "Timestamp fields are a second blind spot beside the mode bits: every confirmed bug in this campaign is about permission, and none is about time, which is what absence of coverage looks like."
     },
     "syscall-generic": {
       "patterns": [
-        "kernel/core/src/syscall/**",
-        "kernel/src/syscall/**",
-        "kernel/core/src/syscall/arch/**"
+        "kernel/core/src/syscall/**"
       ],
       "covers": [],
       "why": "Anything else in the syscall layer. The dispatch table itself lives here, so a wrong syscall number would make every case fail identically -- cheap to detect, expensive to miss."
     },
     "vfs-generic": {
       "patterns": [
-        "kernel/core/src/fs/vfs/**",
-        "kernel/src/fs/vfs/**"
+        "kernel/core/src/fs/vfs/**"
       ],
       "covers": [],
       "why": "The rest of the VFS core. Wide blast radius, so this selects broadly rather than narrowly."
     }
   },
-
   "_always_comment": [
     "Case domains replayed no matter what the diff touched. These are the",
     "domains holding the probes for confirmed bugs: a bug with no probe can be",
     "fixed silently and CI will never say so, which is the one thing a",
     "regression set exists for."
   ],
-  "always": ["fallocate", "xattr", "block"],
-
+  "always": [
+    "fallocate",
+    "xattr",
+    "block"
+  ],
   "fallback": "vfs-generic",
-
   "weighting": {
     "_comment": "How much of the canary a domain runs. `full` means the selection is not trusted for that domain and the whole set runs -- the honest answer for the VFS-to-filesystem boundary and for the syscall dispatch table, where one change is felt by every case at once. `targeted` means the `covers` list is believed.",
     "fallocate": "targeted",
@@ -184,5 +189,11 @@
     "time": "targeted",
     "syscall-generic": "full",
     "vfs-generic": "full"
+  },
+  "_path_audit": {
+    "_comment": "Every pattern here was checked against the kernel tree at 54f0ac2f by `tools/operators.py validate`.  An earlier version of this file named 29 files that do not exist -- syscall/openat.rs, fs/vfs/inode_ext.rs, syscall/utimensat.rs and a whole phantom kernel/src tree -- so those rules had never fired once.  A rule that cannot match is worse than no rule: the selector reported a narrow, confident selection while quietly falling through to the catch-all.  `validate` fails the build on a dead pattern, so this cannot happen silently again.",
+    "verified_against": "54f0ac2f7f569093fbb423e752e8e180c4106493",
+    "dead_patterns_found": 29,
+    "astral_note": "The kernel has one source root, kernel/core/src. The kernel/src/... paths that used to appear here were an assumption about the layout, not a reading of it."
   }
 }
