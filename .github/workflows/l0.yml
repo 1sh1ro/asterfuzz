@@ -149,6 +149,52 @@ jobs:
           path: /tmp/kb-drift.json
           if-no-files-found: ignore
 
+      # ci/reach.json is a claim: "these functions are reachable from these
+      # syscalls". It was derived once from the kernel tree and committed, so
+      # it rots silently -- exactly the failure the 29 dead patterns in
+      # domain-map already had. This re-derives it and fails when the syscall
+      # layer moved underneath it.
+      #
+      # The check is one sentence long: every syscall must reach its own
+      # handler file. It needs no hand-written table to state, and it is the
+      # only claim in this repo a reviewer can check by reading one line.
+      # Files below the syscall layer are deliberately NOT checked -- the graph
+      # cannot see the edge from a handler to the filesystem it dispatches
+      # to, so testing them would report its own blindness as failure.
+      #
+      # To refresh it after an intentional kernel bump:
+      #     python tools/reach.py build
+      - name: syscall handlers still reach themselves
+        run: python tools/reach.py build --out /tmp/reach-fresh.json
+
+      - name: the committed graph still describes this kernel
+        run: |
+          set -euo pipefail
+          python tools/reach.py check
+          python - <<'PY'
+          import json, sys
+          fresh = json.load(open("/tmp/reach-fresh.json"))
+          committed = json.load(open("ci/reach.json"))
+          if fresh["counts"] != committed["counts"]:
+              print("::error file=ci/reach.json::was derived from %s, this run "
+                    "over %s gives %s; re-run `python tools/reach.py build` "
+                    "and commit the result"
+                    % (committed["kernel_head"][:12],
+                       fresh["kernel_head"][:12],
+                       json.dumps(fresh["counts"], sort_keys=True)))
+              sys.exit(1)
+          print("::notice::%d syscall handlers, %d definition nodes, %d of %d "
+                "call sites dropped as unresolvable"
+                % (fresh["counts"]["entry_points"],
+                   fresh["counts"]["definition_nodes"],
+                   fresh["counts"]["unresolved_call_sites"],
+                   fresh["counts"]["call_sites"]))
+          PY
+
+      - name: what each hand-written domain rule actually reaches
+        if: always()
+        run: python tools/reach.py check --reach /tmp/reach-fresh.json || true
+
   boot-smoke:
     name: boot smoke (one real guest boot)
     runs-on: [self-hosted, fuzzing]
