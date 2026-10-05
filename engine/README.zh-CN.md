@@ -1,6 +1,6 @@
 # asterafl —— 面向 Asterinas 的覆盖率引导系统调用序列模糊测试引擎
 
-模糊测试器的第二阶段。Python 侧的 campaign（`oracle/`，历史上是 `/home/ubuntu/asterfuzz`）负责**接地**：它拥有符号模型、oracle 和发现项去重。这个 crate 是引擎：它负责**探索**，即根据 guest 报上来的覆盖率决定下一步执行什么。
+模糊测试器的第二阶段。Python 侧的 run（`oracle/`，历史上是 `/home/ubuntu/asterfuzz`）负责**接地**：它拥有符号模型、oracle 和发现项去重。这个 crate 是引擎：它负责**探索**，即根据 guest 报上来的覆盖率决定下一步执行什么。
 
 > 英文版见 [README.md](README.md)
 
@@ -18,7 +18,7 @@ QEMU 循环本身是手写的，没有走 LibAFL 的 `Executor` trait。那个 t
 
 ### 覆盖率位图是 512 KiB，不是 64 KiB
 
-Python campaign 里的 `config.MAP_SIZE` 是 65536，而插件的共享内存是 `MAP_SIZE * 8` **字节**。campaign 把这 524288 字节全读进来。引擎的早期版本只读 65536，于是报出来的覆盖率冻在 294 条边、而 campaign 那边是 2366 条——比例几乎正好是 8，这就是全部的故事。现在 observer 按真实位图宽度定尺寸，进度行报的是到目前为止见过的所有边的并集，而不是最后一次加载的那张 map，这样一次早死的启动不会再让 campaign 看起来像"覆盖率全丢了"。
+Python run 里的 `config.MAP_SIZE` 是 65536，而插件的共享内存是 `MAP_SIZE * 8` **字节**。run 把这 524288 字节全读进来。引擎的早期版本只读 65536，于是报出来的覆盖率冻在 294 条边、而 run 那边是 2366 条——比例几乎正好是 8，这就是全部的故事。现在 observer 按真实位图宽度定尺寸，进度行报的是到目前为止见过的所有边的并集，而不是最后一次加载的那张 map，这样一次早死的启动不会再让 run 看起来像"覆盖率全丢了"。
 
 ## 两个值得写下来的工具链问题
 
@@ -26,7 +26,7 @@ Python campaign 里的 `config.MAP_SIZE` 是 65536，而插件的共享内存是
 
 修法是 vendor 一个只改了一个函数的 `libafl_bolts` 0.13.2——`type_eq` 现在比较 `type_name::<T>() == type_name::<U>()`，这既不需要特化也不需要 `'static` 约束，生命周期省略也正好符合文档契约。通过 `[patch.crates-io]` 接进来。被改的函数自带注释，crate 里别的什么都没动。升级 LibAFL 不是选项：离线只 vendor 了 0.16.1，而那个版本里 `tuples` 已经搬到了一个源码不存在的 crate。
 
-**QEMU 的镜像锁是静默的。** 另一个 QEMU 持有 `disk.img` 写锁时，新的那个 33ms 就退出，错误信息在 stderr 上——而引擎把 stderr 丢给了 `/dev/null`——于是每一次"执行"都像是一次干净跑完、零覆盖。这不是无害的竞态：无人值守的 campaign 会把整个迭代预算耗在根本没发生的启动上，然后把结果报成覆盖率停滞。现在 `executor::run` 把"未被杀死的启动却给出空串口日志"当作启动失败处理，连续三次就中止循环。
+**QEMU 的镜像锁是静默的。** 另一个 QEMU 持有 `disk.img` 写锁时，新的那个 33ms 就退出，错误信息在 stderr 上——而引擎把 stderr 丢给了 `/dev/null`——于是每一次"执行"都像是一次干净跑完、零覆盖。这不是无害的竞态：无人值守的 run 会把整个迭代预算耗在根本没发生的启动上，然后把结果报成覆盖率停滞。现在 `executor::run` 把"未被杀死的启动却给出空串口日志"当作启动失败处理，连续三次就中止循环。
 
 ## 目录
 
@@ -100,13 +100,13 @@ python3 -m oracle.mkseeds /home/ubuntu/asterfuzz/seed_ext2_v2.img /home/ubuntu/a
 
 ## 吞吐上限，明说
 
-每次执行都是一次完整的 Asterinas QEMU 启动，没有快照恢复：**约 25 秒**（v5 实测 22.4 秒/次）。这和 Python campaign 每轮的成本一样，所以这个引擎的产出速率就是 campaign 的速率，不是 LibAFL 惯常的每秒上千次执行。架构是对的——覆盖率驱动选择、结构化变异、新颖性门控的语料——但吞吐是被目标程序而不是被框架卡住的。
+每次执行都是一次完整的 Asterinas QEMU 启动，没有快照恢复：**约 25 秒**（v5 实测 22.4 秒/次）。这和 Python run 每轮的成本一样，所以这个引擎的产出速率就是 run 的速率，不是 LibAFL 惯常的每秒上千次执行。架构是对的——覆盖率驱动选择、结构化变异、新颖性门控的语料——但吞吐是被目标程序而不是被框架卡住的。
 
 要补上这个差距，得让 target 可恢复：要么是 QEMU fork-server（`libafl_qemu` 基于 QMP `snapshot-save`/`snapshot-load` 的快照支持），要么是一个文件系统状态可快照可恢复的 Asterinas 构建。两个都是正经工程，这里一个都没开始。
 
 ## 判定仍然留在 Python
 
-每一个到达新覆盖率的输入都会被写出来交给 `oracle_bridge.py`，它跑 campaign 用的同一套模型和 oracle，以 JSON 返回发现项。同一份规范的两份实现一定会漂移，而漂移会表现为既不是真 bug 也不是真误报的东西——那是最难和信号区分开的噪声。
+每一个到达新覆盖率的输入都会被写出来交给 `oracle_bridge.py`，它跑 run 用的同一套模型和 oracle，以 JSON 返回发现项。同一份规范的两份实现一定会漂移，而漂移会表现为既不是真 bug 也不是真误报的东西——那是最难和信号区分开的噪声。
 
 引擎得告诉桥哪些启动没跑完。挂死的 guest 永远走不到 `umount`/`sync`，它的串口日志停在操作列表中间，它重挂载出来的 dump 描述的是一个从未卸载过的文件系统；把这个喂给完整性层，会让镜像里的每个路径都看起来丢了，于是一次挂起就变成一片幻影 `integrity` 发现项。所以 `Oracle::check` 同时接收挂起标志和这次启动的墙钟时长。
 
@@ -114,7 +114,7 @@ python3 -m oracle.mkseeds /home/ubuntu/asterfuzz/seed_ext2_v2.img /home/ubuntu/a
 
 ## 目前的发现项
 
-最近一次跑完的 campaign（v4，393 轮，旧引擎 + 旧种子 + 旧语料）：留存 23 条、并集 2735 条边、4 个不同的发现项、无挂起。那 4 个里没有新的内核 bug——`unlinkat:14:22`、`setxattr:2:95`、`getxattr:61:14` 全是坏指针上的 EINVAL/EFAULT 噪声。
+最近一次跑完的 run（v4，393 轮，旧引擎 + 旧种子 + 旧语料）：留存 23 条、并集 2735 条边、4 个不同的发现项、无挂起。那 4 个里没有新的内核 bug——`unlinkat:14:22`、`setxattr:2:95`、`getxattr:61:14` 全是坏指针上的 EINVAL/EFAULT 噪声。
 
 正在跑的 v5 换了路径池、v2 种子和匹配语料，到第 228 轮：留存 26 条、并集 **3485** 条边、8 个不同的发现项、无挂起。比 v4 跑满 393 轮多出 750 条边，而且噪声换成了正经信号——8 个里有 5 个是 L3 完整性发现项（`/d1/a_ro` 大小对不上、`/many/n1/a` 之类多出来的路径），这类是路径真的存在、系统调用真的改动了它，而模型跟不上的地方。剩下是 `fallocate:9:22`（期望 EBADF 得 EINVAL）、`removexattr:61:1`（期望 ENODATA 得 EPERM）等 L2 errno 分歧。
 
@@ -128,13 +128,13 @@ python3 -m oracle.mkseeds /home/ubuntu/asterfuzz/seed_ext2_v2.img /home/ubuntu/a
 
 ### 模型自己的错，不是内核的
 
-campaign 最响的信号是一个模型缺陷。模型还不知道：
+run 最响的信号是一个模型缺陷。模型还不知道：
 
 - 变异器往指针位置上塞了**字面量**时，那是个非法地址，所以它期望一个基于路径的 errno，而 Linux 返回 `EFAULT`——`utimensat` 的 `path = 4` 和 `setxattr` 的 `dirfd = -8` 都是这一类；
 - `statx` 配一个坏 `dirfd` 是 `EBADF`，模型答对了，所以 `statx:9:22` 是 **guest 正确、模型错了**；
 - 以及 `*xattr` 的名字检查——模型确实实现了（`xattr_name_errno`），但把它放在路径查找**之后**，而 Linux 也是之后才做——所以这一条是内核的错，如上。
 
-在模型学会第一条规则之前，campaign 里出现频率最高的发现项是噪声，发现项总数把 bug 数放大了大约 4 倍。
+在模型学会第一条规则之前，run 里出现频率最高的发现项是噪声，发现项总数把 bug 数放大了大约 4 倍。
 
 ### 关于复现的一点说明
 

@@ -32,7 +32,7 @@ jobs:
   canary:
     name: differential canary
     runs-on: [self-hosted, fuzzing]
-    # Never concurrent with L0's smoke or with a nightly campaign: they share
+    # Never concurrent with L0's smoke or with a nightly run: they share
     # the ISO, the OVMF and /tmp scratch, and two QEMUs in one scratch
     # directory produce failures indistinguishable from kernel bugs.
     concurrency:

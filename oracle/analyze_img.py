@@ -1,6 +1,6 @@
 """Decode what the image mutator actually changed, field by field.
 
-Run against the queue/ directory after a campaign. For every dumped .img it
+Run against the queue/ directory after a run. For every dumped .img it
 diffs the case against the pristine seed and reports the differences as ext2
 field names, not byte offsets -- a raw offset diff cannot distinguish a real
 semantic poke from a stray havoc byte, and that distinction is the whole

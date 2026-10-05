@@ -1,7 +1,7 @@
 """Oracle bridge for the Rust engine.
 
 Reads one serialized program and one console log, runs them through the same
-model + oracle the Python campaign uses, and prints the findings as a flat JSON
+model + oracle the Python run uses, and prints the findings as a flat JSON
 array on stdout. Nothing else: the Rust side treats a non-zero exit or an
 unparseable line as "no findings", so this must stay quiet on the happy path.
 
@@ -53,7 +53,7 @@ def main(argv):
         replay,
         # The Rust engine re-stages the pristine seed image before every run,
         # so L2 and the model-derived half of L3 are sound here. (The Python
-        # campaign passes False on rounds where the sidecar perturbed the
+        # run passes False on rounds where the sidecar perturbed the
         # image.)
         strict_image=True,
         dur=dur,

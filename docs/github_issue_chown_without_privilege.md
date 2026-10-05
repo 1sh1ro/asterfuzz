@@ -73,4 +73,4 @@ before it ever reached a permission check, and the model was making the same
 mistake and agreeing with it. See `docs/` for the sibling xattr report, which
 had the identical fault.
 
-See `README.md` for the campaign.
+See `README.md` for the run.

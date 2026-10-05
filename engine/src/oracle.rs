@@ -194,7 +194,7 @@ impl Oracle {
             // dirty fixture. The bridge reads the same bytes the guest did --
             // on a dirty image the model's parse is partial, and the oracle
             // must then skip the errno matrix the same way the Python
-            // campaign does (strict_image = not dirty).
+            // run does (strict_image = not dirty).
             .arg(image.map(|p| p.display().to_string()).unwrap_or_default())
             .arg(if dirty { "1" } else { "0" })
             .current_dir("/home/ubuntu")

@@ -74,7 +74,7 @@
       "covers": [
         "permission"
       ],
-      "why": "The role-switch-then-act family. Every confirmed bug in this campaign sits behind one of these checks."
+      "why": "The role-switch-then-act family. Every confirmed bug in this run sits behind one of these checks."
     },
     "mount": {
       "patterns": [
@@ -135,7 +135,7 @@
       "covers": [
         "symlink"
       ],
-      "why": "Creating one and following one are separate code, and only the following half has a failure mode the campaign can reach."
+      "why": "Creating one and following one are separate code, and only the following half has a failure mode the run can reach."
     },
     "time": {
       "patterns": [
@@ -144,7 +144,7 @@
       "covers": [
         "time"
       ],
-      "why": "Timestamp fields are a second blind spot beside the mode bits: every confirmed bug in this campaign is about permission, and none is about time, which is what absence of coverage looks like."
+      "why": "Timestamp fields are a second blind spot beside the mode bits: every confirmed bug in this run is about permission, and none is about time, which is what absence of coverage looks like."
     },
     "syscall-generic": {
       "patterns": [

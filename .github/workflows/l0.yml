@@ -2,7 +2,7 @@ name: L0
 
 # The cheapest layer: does the oracle still agree with itself, and does a guest
 # still boot? Both run on every pull request. Neither one finds new bugs -- that
-# is the nightly campaign's job -- and both are fast enough that nobody has a
+# is the nightly run's job -- and both are fast enough that nobody has a
 # reason to skip them.
 #
 # Two jobs on two runners, because they fail for different reasons and a single
@@ -88,7 +88,7 @@ jobs:
     runs-on: [self-hosted, fuzzing]
     # Read-only: it walks a checkout and prints a report. It shares the boot
     # concurrency group anyway, so a pull request cannot have it reading the
-    # tree while a nightly campaign is rebuilding it.
+    # tree while a nightly run is rebuilding it.
     concurrency:
       group: asterfuzz-boot
       cancel-in-progress: false
@@ -198,7 +198,7 @@ jobs:
   boot-smoke:
     name: boot smoke (one real guest boot)
     runs-on: [self-hosted, fuzzing]
-    # Single concurrency, and never concurrent with the nightly campaign: both
+    # Single concurrency, and never concurrent with the nightly run: both
     # want the same ISO, the same OVMF and the same scratch directory, and a
     # shared scratch directory between two QEMUs produces failures that look
     # exactly like kernel bugs.

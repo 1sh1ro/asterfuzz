@@ -22,7 +22,7 @@ The generator's belief about which descriptors are live lives here, in
 `active_*_fds`, and is maintained by `Program.track()`. The oracle's belief
 lives in the model, which replays the same program independently. They are
 deliberately separate: a generator that "knows" the answer cannot report a
-divergence, and every confirmed bug in this campaign came from the two
+divergence, and every confirmed bug in this run came from the two
 disagreeing.
 """
 
@@ -60,7 +60,7 @@ class Arg:
         register value, so a literal is only meaningful modulo 2**64. Left
         unmasked it can exceed that -- havoc adds, shifts and multiplies
         without bound -- and the serializer then refuses to pack it, which
-        surfaces as `struct.error: argument out of range` from a campaign that
+        surfaces as `struct.error: argument out of range` from a run that
         looks like it is merely misconfigured.
         """
         return Arg(value=int(v) & 0xFFFFFFFFFFFFFFFF, is_variable=0)
@@ -387,7 +387,7 @@ class Program:
     def show(self, header=True):
         """Hydra's `Program::show()`: the reproducer as a C program.
 
-        This is also the campaign's own log format. A test case that cannot
+        This is also the run's own log format. A test case that cannot
         be printed as a list of `syscall(args)` is not inspectable, and an
         un-inspectable fuzzer is how a week gets spent guessing.
         """

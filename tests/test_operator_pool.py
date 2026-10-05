@@ -1,7 +1,7 @@
 """The knowledge base has to earn its place in the hot loop.
 
 It is consulted once per out-of-range havoc, so it must be a lookup and
-nothing more; and it must be *additive* -- a campaign that knows nothing about
+nothing more; and it must be *additive* -- a run that knows nothing about
 the file has to behave exactly as it did before the file existed.
 """
 import os
@@ -38,7 +38,7 @@ def test_the_generic_pool_is_still_reachable():
 
     An entry with weight 6 sixes out the *generic pool*, which still gets one
     draw in seven. A knowledge base that could only ever emit its own values
-    would make the campaign narrower than the one it replaced.
+    would make the run narrower than the one it replaced.
     """
     o = Operators([entry("a", 7, weight=6, arg=1)])
     draws = [o.pick(random.Random(i), "fallocate", 1) for i in range(400)]
@@ -64,7 +64,7 @@ def test_a_retired_entry_is_not_consulted():
 
 
 def test_a_malformed_entry_degrades_instead_of_raising():
-    """The campaign must not die because one row of a JSON file is odd.
+    """The run must not die because one row of a JSON file is odd.
 
     `operators.py validate` is what reports it properly; the loader's job is
     only to not be the thing that takes the run down.

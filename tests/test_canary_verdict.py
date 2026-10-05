@@ -100,7 +100,7 @@ def test_a_recognised_panic_suppresses_the_bare_exit_code():
 # ---- L2 ------------------------------------------------------------------
 
 def test_l2_signature_is_name_actual_expected():
-    """The order the campaign's issue reports already use."""
+    """The order the run's issue reports already use."""
     con = ("[SX 0] openat r=3 e=0\n"
            "[SX 1] fallocate r=0 e=95\n")
     finds = canary.l2_findings(con, expects=[0, 22], enabled=[True, True])

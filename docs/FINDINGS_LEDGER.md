@@ -39,10 +39,10 @@ sides), two checks in the wrong order (`setxattr`), one namespace not
 recognised (`removexattr`), one missing privilege check (`chown`), and one
 parser with no bounds checking (both GPT panics).
 
-How each was reached matters, because it decides what the campaign can find on
+How each was reached matters, because it decides what the run can find on
 its own:
 
-* **`fallocate`** — genuinely discovered. A 400-iteration campaign produced
+* **`fallocate`** — genuinely discovered. A 400-iteration run produced
   both directions as model/guest mismatches.
 * **GPT panics** — found by hand-written image cases, not by the fuzzer. The
   image mutator in `oracle/fuzzer.py` is ext2-only: it parses the superblock

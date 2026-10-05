@@ -155,7 +155,7 @@ class Corpus:
                          "rounds_since_novel_finding": 0,
                          "generation": 0,
                          "hash": self._hash(seed_prog)}]
-        # Unseeded by default so offline callers get variety, but the campaign
+        # Unseeded by default so offline callers get variety, but the run
         # passes its seed: sampling and donor choice are part of the run's
         # decision stream, and leaving them on OS entropy made two runs with
         # the same --seed diverge from round 2 onward.
@@ -189,11 +189,11 @@ class Corpus:
         Two independent ways an entry goes stale, decayed separately:
 
         * no new coverage for N rounds -- the usual AFL ageing.
-        * re-reporting a finding the campaign has already seen. Edge ageing
+        * re-reporting a finding the run has already seen. Edge ageing
           alone does not catch this: an entry can keep a trickle of new edges
           alive forever while the same op inside it yields the same divergence
           every round, and each of those rounds costs a full QEMU boot to
-          learn nothing. That is how one bad op held a third of a campaign's
+          learn nothing. That is how one bad op held a third of a run's
           findings -- 15 repeats of the same chmod divergence in 14 rounds.
         """
         edge_stale = e.get("rounds_since_new", 0)
@@ -206,7 +206,7 @@ class Corpus:
     def mark_findings(self, entry, dedups, already_seen):
         """Record what this round's parent produced, novel or not.
 
-        Returns how many findings the campaign had not seen before. A parent
+        Returns how many findings the run had not seen before. A parent
         that produced something new is refreshed; one that only re-reports
         known findings starts ageing on the second axis above.
         """

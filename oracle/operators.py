@@ -49,7 +49,7 @@ class Operators:
             except (KeyError, TypeError, ValueError):
                 # `validate` reports these properly; skipping here means a
                 # malformed entry degrades to the generic pool instead of
-                # taking the whole campaign down at import time.
+                # taking the whole run down at import time.
                 continue
             if weight <= 0:
                 continue
@@ -101,6 +101,6 @@ def load(path=None):
             return Operators(json.load(f).get("operators", []))
     except (OSError, ValueError):
         # A missing or unreadable knowledge base must not stop a fuzzing run.
-        # The campaign behaves exactly as it did before the file existed, and
+        # The run behaves exactly as it did before the file existed, and
         # `operators.py validate` is what says so out loud.
         return Operators()

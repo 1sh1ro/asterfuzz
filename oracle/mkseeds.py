@@ -5,13 +5,13 @@
 (On the development server the package is still called `asterfuzz`, so the same
 command there is `python3 -m asterfuzz.mkseeds`.)
 
-The engine's `-seeds` directory has to agree with the image the campaign
+The engine's `-seeds` directory has to agree with the image the run
 mounts, and nothing used to enforce that. The corpus that shipped with the
-engine was generated against `seed_ext2.img`; pointing a campaign at
+engine was generated against `seed_ext2.img`; pointing a run at
 `seed_ext2_v2.img` reused it unchanged, and since the two images share only
 `d1` and `lost+found`, 60% of every program's path arguments were names the
 mounted filesystem did not have. The symptom was not a crash -- it was a
-campaign that looked busy and reached very little.
+run that looked busy and reached very little.
 
 Generating the corpus from the image's own tree is what Hydra does: `istat`
 runs once, `create_corpus` walks the resulting pool, and the seed directory is

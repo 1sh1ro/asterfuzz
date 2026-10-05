@@ -1,4 +1,4 @@
-"""Write the campaign's frozen image fixtures to disk.
+"""Write the run's frozen image fixtures to disk.
 
 The Rust engine builds its fixture set by calling this once at startup and
 never mutates an image again during the run: the image dimension is decided
@@ -7,7 +7,7 @@ fixture perturbation, not evolution. Index 0 is always the pristine seed,
 because a round on it is the only kind whose errno matrix means anything.
 
 The perturbations themselves come from the same ext2-aware mutator the Python
-campaign uses (make_image_mutator: structure pokes aimed at real fields,
+run uses (make_image_mutator: structure pokes aimed at real fields,
 havoc, splice, and the mountable() gate that stops a wrecked image from
 becoming a fixture). Deterministic under base_seed, so a fixture id names the
 same bytes across runs.

@@ -47,10 +47,10 @@ use syscalls::SysTable;
 
 /// Coverage map width in bytes.
 ///
-/// The plugin's bitmap is `config.MAP_SIZE * 8` bytes, and the Python campaign
+/// The plugin's bitmap is `config.MAP_SIZE * 8` bytes, and the Python run
 /// reads exactly that (`shm.read_bytes()[:config.MAP_SIZE * 8]`). Reading only
 /// the first 65536 bytes sees one eighth of the map -- which is why an early
-/// run reported a frozen 294 edges against the Python campaign's 2366, the
+/// run reported a frozen 294 edges against the Python run's 2366, the
 /// ratio being almost exactly 8. The whole map has to be observed or the
 /// feedback is blind to seven eighths of what the guest executes.
 const MAP_SIZE: usize = 65536 * 8;
@@ -109,8 +109,8 @@ fn main() {
 
     let cfg = QemuCfg::from_env();
     let mut exec = QemuExec::new(cfg);
-    // Which image this campaign fuzzes. Left as a compiled-in default it is the
-    // one thing most likely to be silently wrong: an earlier campaign pointed
+    // Which image this run fuzzes. Left as a compiled-in default it is the
+    // one thing most likely to be silently wrong: an earlier run pointed
     // at `seed_ext2.img` while a much denser `seed_ext2_v2.img` sat next to it,
     // and the only symptom was fixtures that were built from, and programs that
     // were judged against, the older image. The path pool below reports which
@@ -127,7 +127,7 @@ fn main() {
     //
     // A test case here is (image, syscall program), and the image comes
     // first: a fixed set of fixtures is built once at startup -- index 0 the
-    // pristine seed, the rest perturbed by the Python campaign's ext2-aware
+    // pristine seed, the rest perturbed by the Python run's ext2-aware
     // mutator under its mountable() gate -- and after that no image is ever
     // touched again during the run. Per iteration the engine draws which
     // filesystem the program runs against BEFORE the program's mutation steps
@@ -229,10 +229,10 @@ fn main() {
     }
 
     // Union of every edge seen so far, so the progress line reports the
-    // campaign's coverage rather than whichever map happened to be loaded last.
+    // run's coverage rather than whichever map happened to be loaded last.
     // A boot that dies before the guest touches the filesystem leaves an
     // all-zero map, and counting the observer alone makes that look like the
-    // campaign lost all its coverage.
+    // run lost all its coverage.
     let mut seen_edges: HashSet<u32> = HashSet::new();
     let absorb = |edges: Option<&[u8]>, seen: &mut HashSet<u32>| {
         if let Some(e) = edges {
@@ -306,7 +306,7 @@ fn main() {
             // evaluate_input, which this hand-rolled loop bypasses. Skipping it
             // left the history all-zero forever, so every input with any
             // coverage at all looked novel: 12/12 seeds, 8/8 demo iterations,
-            // and 358 of 400 campaign inputs joined the corpus on a broken
+            // and 358 of 400 run inputs joined the corpus on a broken
             // verdict while the coverage curve barely moved.
             let mut tc = Testcase::new(s.clone());
             let _ = feedback.append_metadata(
@@ -461,7 +461,7 @@ fn main() {
             // Keep the exact input next to the finding.  A Finding carries a
             // signature and a sentence, and neither says which bytes produced
             // it: without this file the only way back is to re-run the whole
-            // campaign and hope.
+            // run and hope.
             let _ = oracle::write_json(&std::path::Path::new(&out_dir).join("findings.json"), &all_findings);
             let _ = inp.to_file(std::path::Path::new(&out_dir).join(format!(
                 "{}_{}.prog",
@@ -522,7 +522,7 @@ fn load_edges(obs: &mut StdMapObserver<'_, u8, false>, edges: Option<&[u8]>) {
             // MaxMapFeedback then calls an input novel because a familiar edge
             // was hit one more time than some earlier boot happened to -- the
             // demo run kept 8 of 8 inputs on that noise, 6 of them with zero
-            // new slots, and the main campaign grew its corpus to 358 on a
+            // new slots, and the main run grew its corpus to 358 on a
             // coverage curve that barely moved. Clamping to "hit or not" turns
             // the feedback into AFL-stable novelty: an input is kept exactly
             // when it reached a transition nothing had reached before. The raw

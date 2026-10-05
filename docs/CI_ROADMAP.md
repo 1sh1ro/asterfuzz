@@ -4,7 +4,7 @@
 
 诚实的现状声明：截至本文写作，仓库里 CI 相关的实现是**零**——没有
 workflow 文件、没有测试目录、没有金丝雀脚本、没有分歧清单。已有的
-是零件（引擎、插件、oracle、模型、两套检查脚本、一场跑完的战役），
+是零件（引擎、插件、oracle、模型、两套检查脚本、一次跑完的测试），
 以及一套设计（`PILOT_PROPOSAL.md` 第四节的四层金字塔）。本文把"零件
 + 设计"变成一张可以逐项打勾的施工图。每一项都给出：要新建的文件、
 关键内容、验收标准、依赖。
@@ -20,7 +20,7 @@ workflow 文件、没有测试目录、没有金丝雀脚本、没有分歧清�
 | oracle 判定链 | `oracle/oracle.py` | 冻结重放已验证确定（同输入同判决） |
 | 模型回归检查 | `oracle/_fallocate_check.py` | 128 格 + held-fd 全绿，秒级 |
 | 已知 bug 的最小复现 | GPT 构造脚本、mode-5 两 op 程序 | 手上现成，可直接变探针 |
-| 战役语料 | 33 条 `.prog`（每条几 KB） | 小到可以直接进 git |
+| 测试语料 | 33 条 `.prog`（每条几 KB） | 小到可以直接进 git |
 | findings 的 dedup key | `fallocate:95:22` 等 | 清单主键已存在 |
 
 **未实现（本文要补的）**
@@ -105,7 +105,7 @@ runner 上内核 ISO + OVMF 是现成的；CI 层面以内核源码树 hash 为�
 **5. 语料库状态化。**
 
 程序条目（几 KB）直接进 git；语料目录 = fuzzer 的 `-out` 输出，每夜
-战役结束后由晋升脚本把新增高价值条目 commit 回来。fuzzer 因此"接着
+运行结束后由晋升脚本把新增高价值条目 commit 回来。fuzzer 因此"接着
 昨晚继续"，而不是每天从零开始。
 
 ## 三、施工图（按阶段，每项可打勾）
@@ -137,7 +137,7 @@ runner 上内核 ISO + OVMF 是现成的；CI 层面以内核源码树 hash 为�
       `oracle-regression` 跑在 `ubuntu-latest`（纯 Python、无三方依赖、
       0.3 s），`boot-smoke` 跑在 self-hosted `fuzzing` runner（需要
       QEMU + 内核 ISO）。单个红 job 说明不了是哪一边坏了。
-      两个 job 共用 `concurrency: asterfuzz-boot`，与夜间战役错峰——
+      两个 job 共用 `concurrency: asterfuzz-boot`，与夜间运行错峰——
       同一个 scratch 目录里跑两个 QEMU，产生的故障和内核 bug 长得
       一模一样。
 - [x] `tools/select_cases.py` + `ci/domain-map.json`：改动路径 → 用例
@@ -174,7 +174,7 @@ runner 上内核 ISO + OVMF 是现成的；CI 层面以内核源码树 hash 为�
       参数顺序错误。
 
 **这一轮暴露出的最重要的一件事**：那 6 个假阳性不是模型的小 bug，而是
-**判定链自己的参照物错了**。`fallocate` 的参数顺序整个战役都是错的
+**判定链自己的参照物错了**。`fallocate` 的参数顺序整个整轮测试都是错的
 （`mode` 从第四个槽位读），所以"mode N 返回 X"其实都是"别的参数里恰好
 是 N"。已 filed 的那份缺陷报告因此重写了——详见
 `docs/github_issue_fallocate_returns_success_on_ext2.md` 的更正段落。
@@ -194,7 +194,7 @@ runner 上内核 ISO + OVMF 是现成的；CI 层面以内核源码树 hash 为�
 新增 `tools/verify_seed.py`：把意图表放在检查器旁边，重读成品镜像，
 比对 **51 个路径**的 mode、类型、属主、7 个符号链接目标和硬链接链数，
 不匹配就退出 1。`mkseed2.sh` 每次构建末尾调用它——失败落在造成它的
-那次构建上，而不是几周后的某场战役。
+那次构建上，而不是几周后的某轮运行。
 
 教训写进 README：**错的 mode 和对的 mode 打印出来长得一模一样**，
 所以"检查构建日志"和"重读产物"不是同一件事。
@@ -213,12 +213,12 @@ runner 上内核 ISO + OVMF 是现成的；CI 层面以内核源码树 hash 为�
 
 - [ ] `.github/workflows/l3-weekly.yml`：换新种子镜像、双模对照、
       长轮数（400）。产出直接喂给阶段 3 的晋升管道。**验收**：一次
-      完整战役的数字进入 README 的战役段。
+      完整运行的数字进入 README 的测试段。
 
 ### 阶段 5：吞吐加速器（与上面并行推进）
 
 - [ ] **oops 开关实验**（独立分支，半天）：`PANIC_ON_OOPS` 翻 false、
-      重编、跑一次现有战役语料，读 console 看 oops 后的实际行为——
+      重编、跑一次现有运行语料，读 console 看 oops 后的实际行为——
       这一步的结果决定"panic 善后"Oracle（`ORACLE_DESIGN.md` 第三节）
       的 harness 形态。改动只在一行 + 重编，合不合主线等实验结论。
 - [ ] **快照恢复**（数天）：QEMU savevm/restore 把 22 s 摊销到 ~2 s，
@@ -264,7 +264,7 @@ FS/VFS/syscall。月度分布显示 2025-11 起持续爆发（月均 40–73 个
 **100 个提交**修改过（占 syscall 层约 19%）；提交消息里 semantics×10、
 invalid×12、errno×8、reject×5、incorrect×4、wrong×3。
 
-与我们战役发现直接同域的样本：
+与我们运行发现直接同域的样本：
 
 | 上游提交 | 日期 | 同域关系 |
 |---|---|---|
@@ -282,12 +282,12 @@ invalid×12、errno×8、reject×5、incorrect×4、wrong×3。
 |---|---|---|
 | 结构层 | 程序 × 源文件覆盖矩阵（哪条语料穿过哪些地址段） | TCG 插件 + addr→file 映射，**确定性数据** |
 | 语义层 | "改动区域 ↔ 有效输入域"映射：`parse_gpt` ↔ GPT 头字段（entry_size/entry_lba/CRC）；`fallocate` ↔ mode 位 × fd 状态；statx ↔ 时间戳字段；xattr ↔ ACL/file-cap 名字域 | **agent 读 diff 产出**（温度 0、JSON、可人工审核）；种子条目直接抄自我们的归约报告 |
-| 经验层 | (改动签名 → 算子调度 → 产出) 三元组，哪类建议历史产出高置信度自动上调 | 每场战役回写 |
+| 经验层 | (改动签名 → 算子调度 → 产出) 三元组，哪类建议历史产出高置信度自动上调 | 每轮运行回写 |
 
 ### 5.3 运行约束（agent 不进热循环）
 
 - agent 在**每个 PR 冷路径上出一次**结构化调度建议（算子族权重、
-  参数域提示、镜像字段域清单），夜间战役按菜单执行；LibAFL 热循环
+  参数域提示、镜像字段域清单），夜间运行按菜单执行；LibAFL 热循环
   零开销。
 - 同一 diff 温度 0 重放得到同一份建议——可评审、可存档、可回滚。
 
@@ -299,8 +299,8 @@ invalid×12、errno×8、reject×5、incorrect×4、wrong×3。
 
 **第一步（种子条目闭环，无需任何新基建）**：手写两条知识库条目
 （`parse_gpt` ↔ GPT 头字段域；`fallocate` ↔ mode×fd 域——素材即
-`docs/github_issue_*.md` 两份报告），据此构造一场定向夜间战役的
-ops 集，与同预算的随机战役对照改动区域产出。
+`docs/github_issue_*.md` 两份报告），据此构造一次定向夜间运行的
+ops 集，与同预算的随机运行对照改动区域产出。
 
 ### 5.5 已落地：算子知识库（2026-10-03）
 
@@ -352,7 +352,7 @@ token）；`draft` 把锚点和候选值填好，留给模型/人的只有 `valu
 （`generator.py:_out_of_range`）——**没有知识库时行为与从前一致**，
 这一点由 `tests/test_operator_pool.py` 钉住。
 
-**还没做的**：A/B 对照战役（§5.4 的验收本身），以及结构层（覆盖矩阵）。
+**还没做的**：A/B 对照运行（§5.4 的验收本身），以及结构层（覆盖矩阵）。
 
 ## 六、验收指标（对齐 PILOT_PROPOSAL 第六节）
 

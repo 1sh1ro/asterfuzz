@@ -14,7 +14,7 @@ Two properties make this worth more than the verb-keyed model it replaces:
   * it tracks the process's real/effective/saved uid triple, so
     `setresuid(1000,...)` then `unlink` in a sticky directory predicts EPERM,
     and the role-switch-then-act pattern -- the family every confirmed bug in
-    this campaign belongs to -- becomes checkable.
+    this run belongs to -- becomes checkable.
 
 Semantics encoded are Linux's, not Asterinas' current behaviour: every
 divergence between replay-expected and actual is a finding by definition.
@@ -761,7 +761,7 @@ class SysReplay:
             # exchange primitive, and comes back as an error. Modeling the
             # Linux swap instead would predict a rename the guest never
             # performed, and the whole program after it would be judged
-            # against a filesystem state that does not exist. The campaign
+            # against a filesystem state that does not exist. The run
             # mounts ext2, so that is the answer here.
             return E_INVAL
         src = self.t.final_path(old)
@@ -873,7 +873,7 @@ class SysReplay:
         #   0o100000 0o010000 0o020000 0o060000 0o140000 0o000644  -> 0
         #   0o120000 0o110000 0o030000                               -> EINVAL
         #
-        # The campaign reaches 0o110000 by mutating the mode word, and before
+        # The run reaches 0o110000 by mutating the mode word, and before
         # this check the model happily created the node -- so the file showed
         # up in the model's final tree, the kernel never made it, and L3
         # reported it as a missing path.
@@ -944,7 +944,7 @@ class SysReplay:
         # Only O_EXCL makes an existing name a failure. O_CREAT on a name that
         # is already there is an ordinary open -- that is its whole point, and
         # the generator puts it on most opens by design. Failing here turns
-        # every successful open in the campaign into an EEXIST finding.
+        # every successful open in the run into an EEXIST finding.
         if flags & O_EXCL:
             return E_EXIST
         if node["type"] == "symlink":
@@ -1112,7 +1112,7 @@ class SysReplay:
         if k != "fd":
             return E_BADF
         # fallocate(fd, mode, offset, len).  The argument order is not a
-        # detail: it was wrong here for the whole campaign, with `mode` read
+        # detail: it was wrong here for the whole run, with `mode` read
         # out of the fourth slot, and the guest probe that found it
         # (`fallocate(fd, 0, -4096, 4096)` -> EINVAL) shows the kernel
         # reading slot 1 as the mode and slot 2 as the offset.  Every "mode N
@@ -1644,7 +1644,7 @@ class SysReplay:
             return E_OK
         # Unprivileged: each of real/effective/saved may only be set to one of
         # the three ids' *current* values. Anything else is EPERM -- and this
-        # is exactly the rule the campaign's chown/chmod bugs violate.
+        # is exactly the rule the run's chown/chmod bugs violate.
         #
         # The requested values must not go into that set. Folding them in made
         # the check almost vacuous -- from (1000,1000,1000) a request for

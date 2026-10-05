@@ -111,5 +111,5 @@ The finding is narrower than first reported and better supported: two modes,
 each confirmed twice on two independent kernels, with a host control run rather
 than a model as the reference.
 
-See `README.md` for the campaign and `docs/` for the sibling xattr ordering
+See `README.md` for the run and `docs/` for the sibling xattr ordering
 report.

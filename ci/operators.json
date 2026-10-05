@@ -24,7 +24,7 @@
     "  value  the literal to try; negative values are passed as signed",
     "  weight relative draw against the generic out-of-range havoc",
     "  linux  what Linux does, where it was checked on a real kernel",
-    "  status 'confirmed' means the campaign observed the divergence"
+    "  status 'confirmed' means the run observed the divergence"
   ],
 
   "operators": [

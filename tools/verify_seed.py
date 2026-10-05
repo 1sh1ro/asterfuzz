@@ -1,6 +1,6 @@
 """Check a built seed image against the table mkseed2.sh intends to create.
 
-The image the campaign mutates is built by a four-pass debugfs script, and the
+The image the run mutates is built by a four-pass debugfs script, and the
 two halves can drift apart silently: the build log records every `sif` as
 issued, `e2fsck` reports the filesystem clean, and the image still ends up with
 the wrong mode on an inode. That happened. A deployed image carried three

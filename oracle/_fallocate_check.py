@@ -82,7 +82,7 @@ def predict(flags, mode, path="d1/a_rw", off=0, length=4096):
     kind = "dir" if path == "d1" else "file"
     r.fds[3] = Fd(kind, path, flags=flags)
     # fallocate(fd, mode, offset, len) -- the kernel's own order.  It was
-    # (fd, offset, len, mode) here for the whole campaign, which made every
+    # (fd, offset, len, mode) here for the whole run, which made every
     # "mode N" label in the findings describe whatever number happened to sit
     # in the offset slot instead.
     sc = _Sc([_Arg(index=3, is_variable=1), Arg_lit(mode),

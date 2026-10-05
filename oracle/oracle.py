@@ -3,7 +3,7 @@
 L1: crash/hang detection from serial console (panic signatures, timeout).
 L2: errno matrix — the model replay (model.py) derives an expected errno for
     every syscall in the program; a syscall the kernel answered differently is
-    a finding. This is the layer that carries the campaign: the confirmed bugs
+    a finding. This is the layer that carries the run: the confirmed bugs
     are all errno divergences (a permission check answered the wrong way, a
     flag word accepted that Linux rejects).
 L3: persistence — after remount, the `ls -laR` dump is compared with the

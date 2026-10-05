@@ -25,7 +25,7 @@ Argument kinds, and what each one means:
               permission bits (Hydra's `get_mode(selector)` trick)
     FLAGS     a bitmask over a named flag list
     TABLE     one of a fixed list of constants
-    UID       one of the campaign's two roles
+    UID       one of the run's two roles
     TIMES     a (sec, nsec) pair from a small interesting-value table
     BUF       a pointer to the executor's scratch buffer
     CONST     a fixed value, not mutated
@@ -135,7 +135,7 @@ AT_FLAGS_NO_RM = [t for t in AT_FLAGS if t[0] != "AT_REMOVEDIR"]
 # tests the flag check instead of the rename.
 #
 # RENAME_EXCHANGE is deliberately absent. Asterinas answers EINVAL for it on
-# ext2 (the filesystem this campaign mounts), so every program carrying it
+# ext2 (the filesystem this run mounts), so every program carrying it
 # would do nothing but re-test a known error. The flags a mutation can still
 # reach are checked by the model, which knows the ext2 answer.
 RENAME_FLAGS = [
@@ -407,7 +407,7 @@ _add(_sc("fchmodat2", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
 _add(_sc("syncfs", [ArgSpec("fd", "FD_ANY")]))
 
 # role switching -------------------------------------------------------------
-# Not a filesystem operation, but it is how the campaign reaches the
+# Not a filesystem operation, but it is how the run reaches the
 # permission checks that every one of the confirmed bugs lives behind, so it
 # is a first-class member of the sequence rather than a wrapper around it.
 _add(_sc("setresuid", [ArgSpec("ruid", "UID"), ArgSpec("euid", "UID"),

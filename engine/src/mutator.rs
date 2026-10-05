@@ -342,7 +342,7 @@ impl SysMutator {
         // was being called with flags = 0x35, which is the character '5', and
         // `statx` with 0x0d00. Those are EINVAL, and EINVAL is a dead end --
         // the call never reaches the syscall body. Measured over a 400-run
-        // campaign, EINVAL was 23% of every operation the guest executed, and
+        // run, EINVAL was 23% of every operation the guest executed, and
         // this branch was the largest single source of it.
         let pinned = matches!(kind, Some(ArgKind::Const) | Some(ArgKind::Flags));
         // A path position is re-pointed at another *real* path rather than at a

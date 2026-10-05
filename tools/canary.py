@@ -123,7 +123,7 @@ def l1_findings(console, rc, timed_out):
 def l2_findings(console, expects, enabled, notes=()):
     """Errno divergences, as `name:actual:expected`.
 
-    The order is the one the campaign's own reports use, so a signature in a
+    The order is the one the run's own reports use, so a signature in a
     GitHub issue and a signature in the baseline are the same string.
     """
     seen = {}

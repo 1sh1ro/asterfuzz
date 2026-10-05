@@ -55,16 +55,16 @@ impl QemuCfg {
     /// `QemuCfg::default()` with `ASTERFUZZ_WORKDIR` and `ASTERFUZZ_COV_SHM`
     /// applied, when they are set.
     ///
-    /// Two things make a second engine unusable alongside a running campaign:
+    /// Two things make a second engine unusable alongside a run in progress:
     /// QEMU takes a write lock on `disk.img`, so only one guest at a time can
     /// use a given image, and the coverage plugin writes to a single
     /// `/dev/shm` path, where a second QEMU truncating the segment corrupts
     /// the first one's edge bitmap. Pointing the workdir and the shm elsewhere
-    /// lets a repro case be booted alongside the campaign -- at the cost of
+    /// lets a repro case be booted alongside the run -- at the cost of
     /// its own copy of every image, since the seed image is inside the
     /// workdir too.
     ///
-    /// Unset means exactly the old paths, so the running campaign is
+    /// Unset means exactly the old paths, so the run in progress is
     /// unaffected by this existing at all.
     pub fn from_env() -> Self {
         let mut cfg = QemuCfg::default();
@@ -119,7 +119,7 @@ impl QemuExec {
     }
 
     /// Stage a specific image as the run's filesystem. `reset_image` is the
-    /// pristine case; the campaign's dirty rounds stage one of the frozen
+    /// pristine case; the run's dirty rounds stage one of the frozen
     /// fixtures instead. The copy is the whole image every time: fixtures are
     /// immutable inputs, never evolved in place.
     pub fn stage_image(&self, src: &std::path::Path) -> std::io::Result<()> {

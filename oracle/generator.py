@@ -62,7 +62,7 @@ ARG_WITHIN_RANGE_P = 0.75
 
 # Role. Weighted up from Hydra's near-zero because role switching is what
 # puts a real process behind a filesystem operation, and the confirmed bugs
-# in this campaign are all permission bugs rather than parsing bugs. Still
+# in this run are all permission bugs rather than parsing bugs. Still
 # bounded: too much and every program spends its budget as uid 1000
 # immediately and never reaches the interesting root-only paths.
 W_ROLE = 12
@@ -301,7 +301,7 @@ class Generator:
             # small because the kernel reads count * sizeof(struct iovec) from
             # the buffer: a "length" drawn from the usual 0..16 KiB range means
             # 128 KiB of iovec read out of a 16 KiB buffer, which is EINVAL on
-            # every single call and teaches the campaign nothing. The oversized
+            # every single call and teaches the run nothing. The oversized
             # values that remain are the interesting ones -- they are past the
             # buffer on purpose, so the kernel's bounds check is what runs.
             return Arg.lit(rng.choice([1, 1, 2, rng.randint(1, 8),
@@ -499,7 +499,7 @@ class Generator:
         Deliberately separate from the model's: this is what the *generator*
         thinks so it can build on its own output, while model.py independently
         replays the program. If they shared state a divergence could never be
-        observed, and every finding in this campaign has come from the two
+        observed, and every finding in this run has come from the two
         disagreeing.
         """
         spec = S.SYSCALLS.get(sc.name)
@@ -575,7 +575,7 @@ class Generator:
                     # RENAME_NOREPLACE against a name that exists fails with
                     # EEXIST. Bookkeeping it as a move builds the rest of the
                     # program on a name the kernel never moved, which is how a
-                    # campaign ends up reporting the resulting ENOENTs as
+                    # run ends up reporting the resulting ENOENTs as
                     # findings.
                     if dst in {fo.rel_path for fo in p.file_objects}:
                         return
@@ -835,7 +835,7 @@ class Generator:
         against it, and covers only the (syscall, argument) pairs somebody has
         actually thought about -- for everything else this is the old behaviour,
         which is the point: the file must be able to grow without changing what
-        a campaign that does not use it does.
+        a run that does not use it does.
         """
         rng = self.rng
         known = self.operators.pick(rng, name, j)
@@ -911,7 +911,7 @@ class Generator:
         """Apply a few edits, each class drawn with its own weight.
 
         Returns the labels, for the coverage log -- knowing which operator
-        produced an interesting round is the difference between a campaign
+        produced an interesting round is the difference between a run
         that can be tuned and one that cannot.
         """
         rng = self.rng
@@ -938,7 +938,7 @@ class Generator:
         Distinct from the other two classes in what it reaches: a sequence
         edit rearranges calls the program already has, and an argument edit
         changes a value. This introduces *shapes* of call sequence that the
-        campaign has never issued, built out of syscalls the campaign has
+        run has never issued, built out of syscalls the run has
         already found reachable -- which is how a libAFL-style corpus gets
         further than one grown purely by local edits.
 
@@ -965,7 +965,7 @@ class Generator:
         # Map every donor variable this run actually mentions onto a receiver
         # variable of the same type. A type mismatch would make the executor
         # read a buffer variable's address where a long belongs, which is a
-        # syscall bug the campaign would then report as a kernel bug.
+        # syscall bug the run would then report as a kernel bug.
         need = {}
         for sc in donor.syscalls[i:i + n]:
             spec = S.SYSCALLS.get(sc.name)

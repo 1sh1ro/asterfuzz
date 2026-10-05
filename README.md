@@ -11,9 +11,9 @@ mutates both dimensions and judges the result on a real QEMU boot.
 ```
 engine/   Rust fuzzing engine (LibAFL 0.13). Mutations, corpus, coverage.
 oracle/   Python model + three-layer differential oracle. Also a standalone
-          two-dimension campaign driver of its own.
+          two-dimension test driver of its own.
 tools/    Seed image construction and a standalone ext2 structural dumper.
-docs/     Design rationale, campaign results, and the evolution roadmap.
+docs/     Design rationale, test results, and the evolution roadmap.
           FINDINGS_LEDGER.md is the one to read for "what has actually been
           found" — it is the accounting the other documents point at.
 ```
@@ -78,7 +78,7 @@ up in the corpus only because the 12 seed programs carried them and mutation
 happened to keep them.
 
 Worse, **the corpus and the image disagreed**. The programs in `-seeds` had been
-generated against `seed_ext2.img` while the campaign mounted a different image.
+generated against `seed_ext2.img` while the run mounted a different image.
 The two share only `d1` and `lost+found`, so 66% of path arguments were stale
 names that exist only in the old image, 20% were invented, and only 12% were
 real.
@@ -180,7 +180,7 @@ Measured over 4000 out-of-range draws for `fallocate`'s mode argument: without
 it, the four modes worth testing account for 13% of draws (and that is `0`
 falling out of the generic pool by luck). With it, 96% — while the generic pool
 still keeps its share, because a knowledge base that could only emit its own
-values would make the campaign narrower than the one it replaced.
+values would make the run narrower than the one it replaced.
 
 ```sh
 # what a Rust function is made of, as a digest
@@ -246,35 +246,35 @@ python3 tools/verify_seed.py /path/to/seed.img   # exits 1 on any mismatch
 ```
 
 It is called at the end of every build by `mkseed2.sh`, so the failure lands on
-the build that caused it rather than on some later campaign run.
+the build that caused it rather than on some later run.
 
 ## Status
 
-### The campaign
+### The 400-iteration run
 
-A full 400-iteration campaign on the path-aware corpus: **394 boots, 33 corpus
+A full 400-iteration run on the path-aware corpus: **394 boots, 33 corpus
 entries, a 3538-edge union, zero hangs, zero launch failures, 21.9 s/exec** —
 the first complete run where both failure columns stayed at zero throughout.
 (An earlier full run on the previous, random-path corpus had reached 3493 edges
 with 27 entries, so the path-aware corpus passes it at equal iteration count.)
 
-Six findings came out of that campaign. Two are the confirmed `fallocate`
+Six findings came out of that run. Two are the confirmed `fallocate`
 divergence. Two were defects of our own model, one fixed and one documented. The
 two L3 growth records could not be reproduced when re-checked and are retracted
 (below). Every finding that survived had to reduce against a control: take the
 call the finding named, recover the arguments it actually received, and run the
 same call on the server's own Linux against the same image and the same uid.
 
-Those six are only what *this* campaign happened to reach. `docs/FINDINGS_LEDGER.md`
+Those six are only what *this* run happened to reach. `docs/FINDINGS_LEDGER.md`
 is the accounting that supersedes them: it lists every signature the canary
 pins today, separates the ones that reproduce from the ones that were merely
 claimed, and records what was withdrawn and why. Read that, not a count in a
 status section, when you want to know what has actually been found.
 
-Getting to a campaign that runs clean at all cost three harness defects,
+Getting to a run that runs clean at all cost three harness defects,
 described next — two of which had been silently corrupting every earlier run.
 
-### Three harness defects between the first attempt and a clean campaign
+### Three harness defects between the first attempt and a clean run
 
 The first full attempt aborted after 25 boots. The cause was not a fuzzer bug,
 and it took three separate experiments to pin down.
@@ -307,7 +307,7 @@ than a result, so the run aborts loudly instead of scoring a boot that never
 executed a syscall.
 
 **3. Every "kernel hang" in the diagnostic run was the fuzzer blocking on a
-FIFO, and it was costing a third of the campaign.** That run recorded 5 hangs
+FIFO, and it was costing a third of the run.** That run recorded 5 hangs
 in 17 iterations at 63 s/exec against the usual 22 s. Every one was the same
 call:
 
@@ -325,7 +325,7 @@ charged to the kernel.
 The fix is one bit in both generators (`mutator.rs` and `generator.py`): force
 `O_NONBLOCK` onto every `open`, the same way `O_CREAT`/`O_EXCL` were already
 reconciled against the path it was handed. It costs nothing on a regular file or
-a directory, and the finished campaign recorded **0 hangs** across all 400
+a directory, and the finished run recorded **0 hangs** across all 400
 iterations.
 
 ### A kernel bug with no syscall in it
@@ -378,7 +378,7 @@ that relies on preallocation to guarantee later writes cannot hit `ENOSPC` is
 silently misled; the file size is unchanged afterwards, so nothing was
 reserved.
 
-**This corrects a misdiagnosis that survived a long way into the campaign.** An
+**This corrects a misdiagnosis that survived a long way into the run.** An
 earlier version of this section reported a wider bug: `EINVAL` for mode 0, and
 success for modes 5 and 64. All three were artefacts of *our own* model, which
 had the arguments of `fallocate` in the wrong order — it read `mode` out of the
@@ -397,7 +397,7 @@ handled as 32 bits, and the offset sweep that ruled that out was itself run
 through the wrong-order model. The small C control compiled and run on the
 server's own Linux is what settled it.
 
-The campaign reached the same bug from two directions, and the findings around
+The run reached the same bug from two directions, and the findings around
 it are worth writing down together because they disagree about *which* thing is
 wrong:
 
@@ -433,7 +433,7 @@ seed image, as uid 1000:
 - **ext2 is not unimplemented.** Of modes 0–63 on a writable descriptor exactly
   one — mode 3, `PUNCH_HOLE|KEEP_SIZE` — succeeds. Punch hole keeps the size, so
   no `fallocate` on ext2 ever moves it.
-- **A descriptor's access rights are fixed at open.** The campaign constantly
+- **A descriptor's access rights are fixed at open.** The run constantly
   opens a file as root, then `setresuid(1000)`, then calls on the descriptor it
   already holds. The model used to re-check the mode bits with the *current*
   uid and answer `EACCES`; the control kernel does no such revalidation — on a
@@ -448,8 +448,8 @@ seed image, as uid 1000:
 
 The fixed model reproduces all 128 measured combinations exactly, plus the
 held-fd cases; `oracle/_fallocate_check.py` runs both families and fails loudly
-if any of them regresses. The fix was held back until the campaign finished —
-the oracle calls `model.py` on every run, and a mid-campaign edit would have
+if any of them regresses. The fix was held back until the run finished —
+the oracle calls `model.py` on every run, and an edit mid-run would have
 made the findings incomparable across rounds — and is now deployed.
 
 The `fsetxattr:9:95` finding reduced to a model defect too, and the kernel is
@@ -536,7 +536,7 @@ expected; only the ACL names miss. The model applied `getxattr` semantics to
 `mknodat` did not validate the `S_IFMT` field and created a node for any mode.
 Linux accepts only `S_IFREG`, `S_IFIFO`, `S_IFSOCK` and the two device types,
 treats an absent type as `S_IFREG`, and answers `EINVAL` for `S_IFLNK` and for
-`0o110000`. The campaign reaches `0o110000` by mutating the mode word, so the
+`0o110000`. The run reaches `0o110000` by mutating the mode word, so the
 model built a file the kernel never created and L3 reported it as a missing
 path. Fixed.
 
@@ -550,7 +550,7 @@ full QEMU boot, ~22 seconds, with no snapshot restore. See the throughput ceilin
 section of `engine/README.md`.
 
 `docs/DESIGN_AND_ROADMAP.md` covers the technical lineage from Hydra and LFUZZ,
-the full campaign data, and the planned diff-aware routing and snapshot work.
+the full run data, and the planned diff-aware routing and snapshot work.
 `docs/ORACLE_DESIGN.md` (Chinese) is the design answer to what an oracle for a
 *Rust* kernel should look like. Its flagship proposal targets the one promise a
 C kernel cannot even make: Asterinas ships a complete per-thread panic-recovery
@@ -565,7 +565,7 @@ Asterinas pilot program: the filesystem-fuzzing background with readings of
 Janus (S&P '19) and Hydra (SOSP '19), the migration engineering inventory with
 an honest comparison against both, the measured bugs and coverage, and a
 tiered CI/CD design (differential canary + known-divergence registry +
-incremental corpus) that never runs a full campaign on the per-commit path.
+incremental corpus) that never runs a full run on the per-commit path.
 `docs/` also carries four written-up kernel bugs with reproducers, plus the patch
 for one of them: the GPT partition parser panics, `fallocate` returning success
 on ext2, `removexattr` mishandling POSIX ACL names, and the xattr name-before-path

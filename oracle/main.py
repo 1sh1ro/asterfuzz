@@ -32,7 +32,7 @@ WORKLOAD_SECTORS = 128          # 64 KiB vdb; a program blob is ~1-2 KiB
 # matrix is judged against the symbolic model. The rest draw a perturbed
 # fixture, which exercises mount robustness and L3 persistence but cannot be
 # judged by L2. 0.35 here starved L2 to ~1 round in 14 and the chmod/chown
-# bug went unseen for a whole campaign.
+# bug went unseen for a whole run.
 IMAGE_PRISTINE_P = 0.75
 # Within a dirty round, the chance of one more perturbation on top of the
 # fixture, so the fixture set does not bound the reachable states.
@@ -161,7 +161,7 @@ def make_seed(seed_path: Path) -> bytes:
     directory without mounting anything, so no loop device and no root. The
     emptiness check matters: an 8 MB image that parses fine and holds one
     directory is a perfectly good ext2 image and a useless seed, and nothing
-    downstream complains about it -- the campaign just runs, finds almost no
+    downstream complains about it -- the run just runs, finds almost no
     new coverage, and reports a quiet week.
     """
     if seed_path.exists() and seed_path.stat().st_size >= 1024:
@@ -209,7 +209,7 @@ def make_seed(seed_path: Path) -> bytes:
 def build_fixtures(seed_image, image_mut, n=6, base_seed=1013, n_from_corpus=2):
     """A small, fixed set of starting filesystems.
 
-    Fixture perturbation, not evolution. The image is an *input* the campaign
+    Fixture perturbation, not evolution. The image is an *input* the run
     samples, not a lineage that accumulates: inheriting the previous round's
     post-boot image made this dimension re-mutate the guest's own output and
     hand a damaged filesystem to the symbolic model. A fixed set keeps runs
@@ -382,7 +382,7 @@ def main():
                                timed_out=timed_out)
         new_edges = feedback.absorb(edges)
 
-        # A parent that only re-reports findings the campaign already has has
+        # A parent that only re-reports findings the run already has has
         # stopped paying for a boot, even if it trickles new edges.
         corpus.mark_findings(entry, [f["dedup"] for f in verdict["findings"]],
                              unique_dedups)

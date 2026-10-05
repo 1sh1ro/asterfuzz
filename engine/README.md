@@ -1,6 +1,6 @@
 # asterafl — coverage-guided syscall-sequence fuzzing for Asterinas
 
-Phase 2 of the fuzzer. The Python campaign (now `../oracle`) does the grounding
+Phase 2 of the fuzzer. The Python run (now `../oracle`) does the grounding
 work — it owns the symbolic model, the oracle and the finding dedup. This crate
 is the engine: it owns *exploration*, deciding what to execute next from the
 coverage the guest reports.
@@ -33,14 +33,14 @@ is the same decision LibAFL's own fuzzer makes, minus the generics.
 
 ### The coverage map is 512 KiB, not 64 KiB
 
-`config.MAP_SIZE` in the Python campaign is 65536, and the plugin's shared
-memory is `MAP_SIZE * 8` *bytes*. The campaign reads all 524288 of them. An
+`config.MAP_SIZE` in the Python run is 65536, and the plugin's shared
+memory is `MAP_SIZE * 8` *bytes*. The run reads all 524288 of them. An
 early version of this engine read 65536 and reported coverage frozen at 294
-edges while the campaign sat at 2366 — a ratio of almost exactly 8, which is
+edges while the run sat at 2366 — a ratio of almost exactly 8, which is
 the whole story. The observer is now sized to the real bitmap width, and the
 progress line reports the union of every edge seen so far rather than whichever
 map happened to be loaded last, so a boot that dies early no longer looks like
-the campaign lost all its coverage.
+the run lost all its coverage.
 
 ## Two toolchain problems worth writing down
 
@@ -67,7 +67,7 @@ present.
 **QEMU's image lock is silent.** When another QEMU holds a write lock on
 `disk.img`, the new one exits in 33ms with a message on stderr — which the
 engine sends to `/dev/null` — and every "execution" looks like a clean run with
-zero coverage. That is not a harmless race: an unattended campaign will grind
+zero coverage. That is not a harmless race: an unattended run will grind
 its entire iteration budget through boots that never happened and report the
 result as a coverage plateau. `executor::run` now treats an empty serial log
 from a non-killed boot as a launch failure, and the loop aborts after three
@@ -206,9 +206,9 @@ python3 -m oracle.mkseeds /home/ubuntu/asterfuzz/seed_ext2_v2.img /home/ubuntu/a
 ## The throughput ceiling, stated plainly
 
 Each execution is a full QEMU boot of Asterinas with no snapshot restore:
-**~25 seconds** (22.4 s/exec measured on the v5 campaign). That is the same cost
-the Python campaign pays per round, so
-this engine finds at the campaign's rate, not at LibAFL's usual thousands of
+**~25 seconds** (22.4 s/exec measured on the v5 run). That is the same cost
+the Python run pays per round, so
+this engine finds at the run's rate, not at LibAFL's usual thousands of
 execs per second. The architecture is right — coverage-driven selection,
 structured mutation, novelty-gated corpus — but throughput is bounded by the
 target, not by the framework.
@@ -221,7 +221,7 @@ are real projects and neither is started here.
 ## Judgement stays in Python
 
 Every input that reaches new coverage is written out and handed to
-`oracle_bridge.py`, which runs the same model and oracle the campaign uses and
+`oracle_bridge.py`, which runs the same model and oracle the run uses and
 returns findings as JSON. Two implementations of the same specification would
 drift, and the drift would show up as findings that are neither real bugs nor
 real false positives — the hardest kind of noise to tell apart from signal.
@@ -242,13 +242,13 @@ crash and a hang alike for L3 and for the kernel-view preservation check.
 
 ## Findings so far
 
-The last campaign to finish (v4, 393 iterations, old engine + old seed + old
+The last run to finish (v4, 393 iterations, old engine + old seed + old
 corpus) kept 23 corpus entries, reached a union of 2735 edges and produced 4
 distinct findings, no hangs. None of those four was a new kernel bug:
 `unlinkat:14:22`, `setxattr:2:95` and `getxattr:61:14` are all EINVAL/EFAULT
 noise on bad pointers.
 
-The v5 campaign now running swapped in the path pool, the v2 seed and a matching
+The v5 run now running swapped in the path pool, the v2 seed and a matching
 corpus. At iteration 228 it keeps 26 entries, has reached a union of **3485**
 edges and 8 distinct findings, still no hangs — 750 more edges than v4 managed
 in its full 393, and the noise has been replaced by signal: 5 of the 8 are L3
@@ -274,7 +274,7 @@ Report and patch: `../docs/github_issue_xattr_name_before_path.md` and
 `../docs/asterafl_xattr_order.patch` (verified to apply with `git apply --check`).
 Not applied here: rebuilding the kernel is out of scope for the fuzzer.
 
-**Findings that are the oracle's fault, not the kernel's.** The campaign's
+**Findings that are the oracle's fault, not the kernel's.** The run's
 loudest signal is a model defect. The model does not know that
 
 - an argument the mutator has put a *literal* in a pointer position is an
@@ -287,7 +287,7 @@ loudest signal is a model defect. The model does not know that
   (`xattr_name_errno`) but applies after the path lookup, where Linux applies
   it after too — so that one is the kernel's fault, as above.
 
-Until the model learns the first rule, the campaign's most frequent finding is
+Until the model learns the first rule, the run's most frequent finding is
 noise, and the finding count overstates the bug count by roughly 4:1.
 
 ### A note on reproducing

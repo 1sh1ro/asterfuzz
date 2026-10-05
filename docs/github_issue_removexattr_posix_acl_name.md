@@ -83,5 +83,5 @@ It surfaced as a model/guest mismatch and is now pinned by the case
 `p04-removexattr-acl`, recorded in `canary/known-divergences.json` under the
 signature `removexattr:22:0`.
 
-See `README.md` for the campaign and `docs/` for the sibling xattr ordering
+See `README.md` for the run and `docs/` for the sibling xattr ordering
 report.

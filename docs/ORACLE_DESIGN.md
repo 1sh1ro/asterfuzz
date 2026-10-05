@@ -10,7 +10,7 @@ Rust 语言原生提供的 **panic 可恢复性（`catch_unwind`）** 是 C 内�
 备的能力，围绕它可以建一个 C 内核根本无法拥有的判据。本文第三节是
 主打提案，其余是配套。
 
-技术脉络与战役数据见 `DESIGN_AND_ROADMAP.md`；本文只管判定层。
+技术脉络与运行数据见 `DESIGN_AND_ROADMAP.md`；本文只管判定层。
 
 ## 一、现状架构
 
@@ -67,7 +67,7 @@ flowchart TB
 
 ## 二、Rust 相对 C，bug 分布怎么偏移
 
-战役至今的全部内核发现：4 个 `parse_gpt` panic、`fallocate` 的 errno
+至今的全部内核发现：4 个 `parse_gpt` panic、`fallocate` 的 errno
 映射错、`fallocate` 假成功并撑大文件（实测 100→4101，Linux 同镜像 `ENOTSUP`）、xattr 顺序 bug、
 `removexattr` ACL——**零内存安全类**。全是 panic / 逻辑 / 错误翻译。
 这个样本量小，但方向与语言机制的预测完全一致。
@@ -180,7 +180,7 @@ C3 与主打提案直接互补：清单负责把变异**瞄准**雷区，oops �
 第 0 步是半天级实验，其结果决定主打 Oracle 的 harness 形态；它不改任何
 现有行为（改回来的代价为零）。
 
-## 六、与战役数据的互相印证
+## 六、与运行数据的互相印证
 
 - 判定层已在产出的：L1 panic（`parse_gpt` ×4）、L2 errno（`fallocate`）、
   L3 完整性（`fallocate` 假成功 + 文件 100→4101，与 L2 互相印证）——三层各有着实产出，无一来自内存安全。

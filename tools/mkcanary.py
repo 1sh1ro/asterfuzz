@@ -1,13 +1,13 @@
 """Build the canary: a frozen, deterministic set of cases CI replays every run.
 
-Two kinds of case, because the campaign found bugs in two different places:
+Two kinds of case, because the run found bugs in two different places:
 
   program cases   a syscall sequence, judged by L2 (errno divergence)
   image cases     a filesystem image, judged by L1 (panic during mount)
 
 Why a hand-written set rather than a sample of the corpus.  A corpus is
 selected for coverage, which makes it a moving target: it grows every
-campaign, so a CI red/green flip means "the corpus changed", not "the kernel
+run, so a CI red/green flip means "the corpus changed", not "the kernel
 changed".  A canary is written once, frozen, and re-read; its whole value is
 that the same input produces the same verdict, so a flip is information.
 

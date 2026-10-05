@@ -1,6 +1,6 @@
 """Model semantic snapshots: fixed programs must keep predicting fixed errnos.
 
-These lock the load-bearing semantics the campaign's findings depend on:
+These lock the load-bearing semantics the run's findings depend on:
 write access fixed at open (no revalidation after setresuid), ext2's
 fallocate capability, EBADF after close, and EFAULT for a literal in a
 path slot (a pointer, not a string).
