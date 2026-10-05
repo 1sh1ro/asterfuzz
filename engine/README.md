@@ -177,13 +177,18 @@ the only way at a subtree no absolute path in the pool names.
 ## Running it
 
 ```sh
-python3 /home/ubuntu/_dumpsys.py table > asterafl/syscalls.txt
-python3 /home/ubuntu/_dumpsys.py seeds asterafl/seeds
+# The syscall table the engine loads is already in the repo, extracted from
+# the kernel's own dispatch table (kernel/core/src/syscall/arch/x86.rs):
+cp ../ci/kernel_syscalls.json asterafl/syscalls.txt
+
+# The corpus has to come from the same image the engine is pointed at.
+python3 ../tools/mkcanary.py ../canary
+
 cargo build --offline
 ./target/debug/asterafl -n 400 -seed 777 \
-    -seedimg /home/ubuntu/asterfuzz/seed_ext2_v2.img \
-    -seeds /home/ubuntu/asterafl/seeds_v2 \
-    -out /home/ubuntu/asterafl/out_v5
+    -seedimg ../seed_ext2_v2.img \
+    -seeds ../canary \
+    -out out
 ```
 
 `-seedimg` has to be given on the command line. It used to be a compile-time

@@ -245,7 +245,7 @@ oops 实验 (独立分支, 不阻塞任何人)
 L1 金丝雀是"从已有资产里**选** case"；这一节是它的主动版：让 agent
 读内核改动、**调度变异算子**，并把学到的对应关系沉淀成知识库。
 
-### 5.1 星绽的靶子密度（2026-10 全量 git 历史分析）
+### 5.1 星绽的高风险区域密度（2026-10 全量 git 历史分析）
 
 对上游仓库全量 4589 个提交（2022-05 .. 2026-09）的统计——注意 2026-07
 有一次目录重组（`kernel/src` → `kernel/core/src`），统计合并了两代路径：
@@ -268,7 +268,7 @@ invalid×12、errno×8、reject×5、incorrect×4、wrong×3。
 
 | 上游提交 | 日期 | 同域关系 |
 |---|---|---|
-| `e8090466` Fix **fallocate errno** for special files | 2026-06-22 | 我们实测发现 fallocate mode 处理仍与 Linux 不一致——**上游修了一类，未必覆盖全部 mode×fd 组合**，缝隙正是靶子 |
+| `e8090466` Fix **fallocate errno** for special files | 2026-06-22 | 我们实测发现 fallocate mode 处理仍与 Linux 不一致——**上游修了一类，未必覆盖全部 mode×fd 组合**，缝隙正是重点 |
 | `2396a21e` Add file **capability xattr** handling | 2026 | 新增的 xattr 语义面（name 域扩大） |
 | `6ca99102` Fix incorrectly setting `stx_btime`/`stx_mtime` in **statx** | — | 时间戳语义修复——statx 的字段域 |
 | `6d115589` Fix OOM in `getdents(64)` | — | 目录读取的缓冲区域 |

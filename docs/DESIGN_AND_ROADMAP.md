@@ -178,13 +178,13 @@ ext2 累计边覆盖数 (cov_total)
 #### 家族二：本地提权与权限绕过家族（原称 6 项）
 在 Demo 运行中，Fuzzer 无需人工编写针对性 PoC，仅靠角色切换算子（`role=1000`）即在 15 轮内自动碰撞出核心越权链：
 - **A1 (`chmod` 任意文件权限篡改 + SUID 注入)**：`uid=1000` 对 `root` 所有的 `/f2` 或 `/st` 执行 `chmod` 返回 `rc=0`（源码 `inode.rs` 完全缺失 `uid == inode.owner` 校验）。
-- **A2 (`chown` 任意文件属主夺取 + 不清除 SUID 位)**：Round 3 自动检出 `[L2] op19 chown role=1000 path=/f2 expect errno=1 got rc=0`。
+- **A2 (`chown` 任意修改文件属主 + 不清除 SUID 位)**：Round 3 自动检出 `[L2] op19 chown role=1000 path=/f2 expect errno=1 got rc=0`。
 - **A3 (`utimensat` 非属主任意篡改 root 文件时间戳)**：Round 10 自动检出 `[L2] op22 utimensat role=1000 path=/f1 expect errno=1 got rc=0`。
 - **A4 (`link` 绕过 `protected_hardlinks` 硬链接 root 敏感文件)**：运行 A 自动检出 `uid=1000` 将 `root` 文件硬链接至受控目录。
 - **A5 (`mount / umount` 缺失 `CAP_SYS_ADMIN` 校验)**：普通用户可任意挂载/卸载文件系统覆盖关键路径。
 
 > **状态**：A2 已在本仓库复现并可重跑——`chown` 的类别是对的，但具体形态要
-> 修正：不是"夺取 root 所有的文件"，而是**uid 1000 改自己拥有的文件**就已经
+> 修正：不是"改 root 拥有的文件"，而是**uid 1000 改自己拥有的文件**就已经
 > 返回成功（Linux 答 `EPERM`）。见 `docs/github_issue_chown_without_privilege.md`
 > 与 canary 签名 `chown:0:1`。A1/A3/A4/A5 未复现，其中 A5 连模型都没有对应
 > 的系统调用条目。
