@@ -3,8 +3,15 @@ target/
 **/target/
 Cargo.lock.orig
 
-# Vendored dependencies (re-vendor with `cargo vendor` if needed)
-vendor/
+# Vendored dependencies (re-vendor with `cargo vendor` if needed).
+# engine/vendor/libafl_bolts is deliberately NOT covered by this rule. Cargo.toml
+# patches crates-io to point at it, and the patch replaces one function that
+# upstream 0.13.2 gets wrong on current rustc (see the comment in Cargo.toml),
+# so a checkout without it does not build -- libAFL fails inside
+# MaxMapFeedback::is_interesting on an unwrap of None. Ignoring it left the
+# engine unbuildable from a fresh clone while looking like a tidy tree.
+/vendor/
+engine/vendor/**/target/
 
 # Fuzzing run outputs: images, console logs, coverage dumps, corpora.
 # These are large, regenerable, and full of guest memory contents.

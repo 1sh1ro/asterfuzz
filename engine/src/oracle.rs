@@ -19,6 +19,28 @@ pub struct Finding {
     pub layer: String,
     pub dedup: String,
     pub detail: String,
+    // What produced it.  The four fields above come from the Python bridge and
+    // describe the divergence; these four say which bytes produced it, which
+    // is the half that was missing.  A finding with no image behind it cannot
+    // be re-checked, and two findings with the same signature on two different
+    // images are not necessarily the same bug.
+    pub fixture: String,   // which image was mounted
+    pub image_id: String,  // short content hash of that image
+    pub input: String,     // the .prog the guest ran
+    pub dirty: bool,       // the image was a mutated fixture, not the seed
+}
+
+/// FNV-1a over the image bytes.  Not a cryptographic hash and does not need to
+/// be: it only has to tell two fixtures apart in a findings file.
+fn image_id(path: &std::path::Path) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    if let Ok(bytes) = std::fs::read(path) {
+        for b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    format!("{h:016x}")
 }
 
 pub struct Oracle {
@@ -181,7 +203,20 @@ impl Oracle {
         self.calls += 1;
         match out {
             Ok(o) if o.status.success() => {
-                parse_findings(&String::from_utf8_lossy(&o.stdout))
+                let mut found = parse_findings(&String::from_utf8_lossy(&o.stdout));
+                // Stamp the identity on every finding. The bridge does not
+                // know which image it was handed -- it was told, but only to
+                // decide whether the image was parseable -- so this is the one
+                // place that actually has it.
+                let fixture = image.map(|p| p.display().to_string()).unwrap_or_default();
+                let id = image.map(image_id).unwrap_or_default();
+                for f in found.iter_mut() {
+                    f.fixture = fixture.clone();
+                    f.image_id = id.clone();
+                    f.input = format!("{stem}.prog");
+                    f.dirty = dirty;
+                }
+                found
             }
             Ok(o) => {
                 eprintln!(
@@ -228,11 +263,16 @@ pub fn write_json(path: &Path, findings: &[Finding]) -> std::io::Result<()> {
             s.push(',');
         }
         s.push_str(&format!(
-            "{{\"kind\":\"{}\",\"layer\":\"{}\",\"dedup\":\"{}\",\"detail\":\"{}\"}}",
+            "{{\"kind\":\"{}\",\"layer\":\"{}\",\"dedup\":\"{}\",\"detail\":\"{}\",\
+              \"fixture\":\"{}\",\"image_id\":\"{}\",\"input\":\"{}\",\"dirty\":{}}}",
             f.kind.replace('"', "'"),
             f.layer.replace('"', "'"),
             f.dedup.replace('"', "'"),
-            f.detail.replace('"', "'")
+            f.detail.replace('"', "'"),
+            f.fixture.replace('"', "'"),
+            f.image_id.replace('"', "'"),
+            f.input.replace('"', "'"),
+            f.dirty
         ));
     }
     s.push(']');

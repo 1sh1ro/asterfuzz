@@ -435,21 +435,33 @@ fn main() {
             );
             let _ = state.corpus_mut().add(tc);
             pool.push(inp.clone());
-            let fs = oracle.check(
-                &inp,
-                &r.console,
-                &format!("int{i}"),
-                r.timed_out,
-                r.dur,
-                Some(&fixtures[fx]),
-                fx != 0,
-            );
-            for f in &fs {
-                if dedup.add(f) {
-                    eprintln!("[afl] FINDING {} :: {}", f.dedup, f.detail);
-                }
-                all_findings.push(f.clone());
+        }
+
+        // The oracle is not gated on coverage.  A bug that the coverage map has
+        // already seen is still a bug, and gating here meant a divergence was
+        // only ever reported if it happened to arrive on an input that also
+        // set a new edge -- which is a property of the fuzzer's luck, not of
+        // the kernel.  The seed pass has always run unconditionally.
+        let fs = oracle.check(
+            &inp,
+            &r.console,
+            &format!("int{i}"),
+            r.timed_out,
+            r.dur,
+            Some(&fixtures[fx]),
+            fx != 0,
+        );
+        for f in &fs {
+            if dedup.add(f) {
+                eprintln!("[afl] FINDING {} :: {}", f.dedup, f.detail);
             }
+            all_findings.push(f.clone());
+        }
+        if !fs.is_empty() {
+            // Keep the exact input next to the finding.  A Finding carries a
+            // signature and a sentence, and neither says which bytes produced
+            // it: without this file the only way back is to re-run the whole
+            // campaign and hope.
             let _ = oracle::write_json(&std::path::Path::new(&out_dir).join("findings.json"), &all_findings);
             let _ = inp.to_file(std::path::Path::new(&out_dir).join(format!(
                 "{}_{}.prog",
