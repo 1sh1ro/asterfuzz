@@ -69,6 +69,49 @@ WANT_HARDLINKS = ['/d1/hl/hard1', '/d1/hl/hard2', '/d1/hl/hard3',
 TYPE = {0o040000: 'directory', 0o100000: 'regular', 0o120000: 'symlink',
         0o010000: 'fifo', 0o140000: 'socket'}
 
+# Directories whose contents are enumerated, and nothing may be in them that is
+# not accounted for above.  Checking only that the expected paths exist let a
+# stray entry through: a probe loop-mounted the seed read-write, created
+# /d1/lnk, and every later run answered EEXIST where it should have created
+# the symlink.  Nothing was wrong with the image, so nothing said so.
+CHECK_DIRS = ['/', '/d1', '/d1/hl', '/d2', '/d2/sub', '/d2/sub/sub2',
+              '/d2/sub/sub2/sub3', '/d3', '/many', '/many/n1', '/many/n2',
+              '/ro']
+
+
+def expected_names(d):
+    known = {p for p in WANT} | {p for p in WANT_LINKS} \
+        | {p for p in WANT_HARDLINKS} | {p for p in generated()}
+    prefix = (d if d.endswith('/') else d + '/')
+    return {p[len(prefix):] for p in known if p.startswith(prefix)
+            and '/' not in p[len(prefix):]} | {'.', '..'}
+
+
+# mkseed2.sh writes sixty filler files, m0..m59, round-robin into four
+# directories, and mke2fs makes /lost+found on its own.  They are enumerated
+# by pattern rather than listed, because sixty lines of table would be a worse
+# place to look than one loop.
+def generated():
+    yield '/lost+found'
+    homes = ['/many', '/many/n1', '/many/n2', '/ro']
+    for i in range(60):
+        yield '%s/m%d' % (homes[i % 4], i)
+
+
+def listdir(img, d):
+    """debugfs prints `<inode> <mode> (<nlink>) <uid> <gid> <size> <date> <name>`
+    and the name is the last field.  "." and ".." are listed too."""
+    r = subprocess.run(['debugfs', '-R', 'ls -l ' + d, img],
+                       capture_output=True, text=True)
+    names = set()
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 8:
+            name = parts[-1].rstrip('/')
+            if name not in ('.', '..'):
+                names.add(name)
+    return names
+
 
 def stat(img, path):
     r = subprocess.run(['debugfs', '-R', 'stat ' + path, img],
@@ -124,9 +167,18 @@ def main(img):
         if m and int(m.group(1)) != n:
             print('MISMATCH /d1/hub nlink=%s, want %d' % (m.group(1), n))
             bad += 1
+    extra = 0
+    for d in CHECK_DIRS:
+        got = listdir(img, d if d.endswith('/') else d + '/')
+        want = expected_names(d if d.endswith('/') else d + '/')
+        unexpected = sorted(got - want)
+        if unexpected:
+            print('EXTRA    %-20s %s' % (d, ', '.join(unexpected)))
+            extra += len(unexpected)
     total = len(WANT) + len(WANT_LINKS) + len(WANT_HARDLINKS)
-    print('%d paths checked, %d wrong' % (total, bad))
-    return 1 if bad else 0
+    print('%d paths checked, %d wrong, %d unexpected'
+          % (total, bad, extra))
+    return 1 if (bad or extra) else 0
 
 
 if __name__ == '__main__':

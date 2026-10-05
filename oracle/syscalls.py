@@ -350,32 +350,61 @@ _add(_sc("faccessat2", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
 _add(_sc("flock", [ArgSpec("fd", "FD_ANY"), ArgSpec("operation", "LEN")]))
 
 # xattr ----------------------------------------------------------------------
+# The size argument is not optional on any of these: Linux reads it from the
+# fourth (fifth for set) register, and a program that omits it hands the
+# kernel whatever happened to be in that register.  Omitting it made every
+# xattr case in the canary store and return zero-length values.
 _add(_sc("setxattr", [ArgSpec("path", "PATH"), ArgSpec("name", "XATTR_NAME"),
                       ArgSpec("value", "XATTR_VAL"),
+                      ArgSpec("size", "LEN"),
                       ArgSpec("flags", "TABLE", table="XATTR_FLAGS")]))
 _add(_sc("lsetxattr", [ArgSpec("path", "PATH"), ArgSpec("name", "XATTR_NAME"),
                        ArgSpec("value", "XATTR_VAL"),
+                       ArgSpec("size", "LEN"),
                        ArgSpec("flags", "TABLE", table="XATTR_FLAGS")]))
 _add(_sc("fsetxattr", [ArgSpec("fd", "FD_ANY"), ArgSpec("name", "XATTR_NAME"),
-                       ArgSpec("value", "XATTR_VAL"), ArgSpec("flags", "LEN")]))
+                       ArgSpec("value", "XATTR_VAL"), ArgSpec("size", "LEN"),
+                       ArgSpec("flags", "LEN")]))
 _add(_sc("getxattr", [ArgSpec("path", "PATH"), ArgSpec("name", "XATTR_NAME"),
-                      ArgSpec("value", "BUF")], ret="count"))
+                      ArgSpec("value", "BUF"), ArgSpec("size", "LEN")],
+         ret="count"))
 _add(_sc("lgetxattr", [ArgSpec("path", "PATH"), ArgSpec("name", "XATTR_NAME"),
-                       ArgSpec("value", "BUF")], ret="count"))
+                       ArgSpec("value", "BUF"), ArgSpec("size", "LEN")],
+         ret="count"))
 _add(_sc("fgetxattr", [ArgSpec("fd", "FD_ANY"), ArgSpec("name", "XATTR_NAME"),
-                       ArgSpec("value", "BUF")], ret="count"))
-_add(_sc("listxattr", [ArgSpec("path", "PATH"), ArgSpec("list", "BUF")],
+                       ArgSpec("value", "BUF"), ArgSpec("size", "LEN")],
          ret="count"))
-_add(_sc("llistxattr", [ArgSpec("path", "PATH"), ArgSpec("list", "BUF")],
-         ret="count"))
-_add(_sc("flistxattr", [ArgSpec("fd", "FD_ANY"), ArgSpec("list", "BUF")],
-         ret="count"))
+_add(_sc("listxattr", [ArgSpec("path", "PATH"), ArgSpec("list", "BUF"),
+                       ArgSpec("size", "LEN")], ret="count"))
+_add(_sc("llistxattr", [ArgSpec("path", "PATH"), ArgSpec("list", "BUF"),
+                        ArgSpec("size", "LEN")], ret="count"))
+_add(_sc("flistxattr", [ArgSpec("fd", "FD_ANY"), ArgSpec("list", "BUF"),
+                        ArgSpec("size", "LEN")], ret="count"))
 _add(_sc("removexattr", [ArgSpec("path", "PATH"),
                          ArgSpec("name", "XATTR_NAME")]))
 _add(_sc("lremovexattr", [ArgSpec("path", "PATH"),
                           ArgSpec("name", "XATTR_NAME")]))
 _add(_sc("fremovexattr", [ArgSpec("fd", "FD_ANY"),
                           ArgSpec("name", "XATTR_NAME")]))
+
+# Ownership and rename -------------------------------------------------------
+# These have handlers in the model but were missing here, and that was not
+# cosmetic.  The wire format stores a syscall number and recovers the name
+# from this table, so a program calling chown came back as "syscall92": the
+# model had no handler under that name, the oracle skipped the op as
+# unmodelled, and the canary case that exists to check chown reported "clean"
+# without ever having checked it.  Numbers and argument counts are the
+# kernel's own, read off syscall/arch/x86.rs in the tree.
+_add(_sc("chown", [ArgSpec("path", "PATH"), ArgSpec("uid", "UID"),
+                   ArgSpec("gid", "GID")]))
+_add(_sc("lchown", [ArgSpec("path", "PATH"), ArgSpec("uid", "UID"),
+                    ArgSpec("gid", "GID")]))
+_add(_sc("renameat", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
+                      ArgSpec("dirfd2", "DIRFD"), ArgSpec("path2", "PATH")]))
+_add(_sc("fchmodat2", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
+                       ArgSpec("mode", "MODE"),
+                       ArgSpec("flags", "TABLE", table="AT_FLAGS")]))
+_add(_sc("syncfs", [ArgSpec("fd", "FD_ANY")]))
 
 # role switching -------------------------------------------------------------
 # Not a filesystem operation, but it is how the campaign reaches the

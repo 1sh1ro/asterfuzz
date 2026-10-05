@@ -218,7 +218,8 @@ def run_case(rec, ctx):
         shutil.rmtree(work, ignore_errors=True)
         return {"id": rec["id"], "error": repr(exc), "findings": [],
                 "l2": [], "unmodelled": [], "notes": [], "secs": 0}
-    shutil.rmtree(work, ignore_errors=True)
+    if not ctx.get("keep"):
+        shutil.rmtree(work, ignore_errors=True)
 
     rec_case = ctx["by_id"][rec["id"]]
     expects, enabled, notes = [], [], []
@@ -316,6 +317,10 @@ def main():
                     help="rewrite the baseline from what this run observed")
     ap.add_argument("--no-new-is-fine", action="store_true",
                     help="exit 0 even with new findings (for the drift check)")
+    ap.add_argument("--keep", action="store_true",
+                    help="leave each case's scratch directory in place. The "
+                         "answer to 'what did the guest actually return' lives "
+                         "in there and nothing else records it.")
     args = ap.parse_args()
 
     manifest_path = os.path.join(args.canary, "manifest.json")
@@ -344,7 +349,7 @@ def main():
     seed_bytes = open(args.seed, "rb").read()
     ctx = {"manifest": manifest, "seed": seed_bytes, "env": args.__dict__,
            "timeout": args.timeout, "by_id": {c["id"]: c for c in cases},
-           "scratch": args.scratch}
+           "scratch": args.scratch, "keep": args.keep}
     os.makedirs(args.scratch, exist_ok=True)
 
     baseline = load_baseline(args.known)

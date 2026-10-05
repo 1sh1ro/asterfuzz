@@ -1,0 +1,139 @@
+# Findings ledger
+
+One place that says what has actually been found, how it was found, and what
+is still only a claim. `docs/DESIGN_AND_ROADMAP.md` §3.2 used to carry a
+headline of 22 defects; this file replaces that number with something that can
+be checked.
+
+Two questions are kept apart on purpose:
+
+* **Reproduced** — a case in `canary/` drives the guest, the guest's answer and
+  Linux's answer differ, and the difference is recorded in
+  `canary/known-divergences.json`. Anyone can re-run it.
+* **Claimed** — the defect is described somewhere but nothing in this
+  repository can produce or refute it.
+
+Everything in the second group was previously presented in the first.
+
+---
+
+## 1. Reproduced: divergences pinned by the canary
+
+Seven signatures, all re-runnable with `tools/canary.py`. Linux answers were
+measured on the fuzzing host against the same seed image as uid 1000; the
+Asterinas answers are what the guest printed.
+
+| signature | what differs | Linux | Asterinas | case |
+|---|---|---|---|---|
+| `fallocate:0:95` | `fallocate(fd, 0, 0, 4096)` reserves nothing and reports success | 95 | 0 | `p01-fallocate-mode0` |
+| `fallocate:95:0` | `fallocate(fd, PUNCH_HOLE\|KEEP_SIZE, ...)` is refused | 0 | 95 | `c24-fallocate-punch` |
+| `setxattr:95:2` | a missing path with an unprefixed name reports the *name's* problem | 2 | 95 | `p03-setxattr-order` |
+| `removexattr:22:0` | removing a POSIX ACL that was never set is an error | 0 | 22 | `p04-removexattr-acl` |
+| `chown:0:1` | an unprivileged user changes a file's owner | 1 | 0 | `c16-chown-other-file-as-user` |
+| `L1:panic:partition.rs:divide-by-zero` | GPT entry size 0 and 1024 | no panic | panic | `p06`, `p07` |
+| `L1:panic:partition.rs:unwrap-none` | entry table past the end; device shorter than two sectors | no panic | panic | `p08`, `p09` |
+
+By root cause that is three causes, not seven: a capability advertised that
+ext2 does not have (the two `fallocate` rows are the same rule read from both
+sides), two checks in the wrong order (`setxattr`), one namespace not
+recognised (`removexattr`), one missing privilege check (`chown`), and one
+parser with no bounds checking (both GPT panics).
+
+How each was reached matters, because it decides what the campaign can find on
+its own:
+
+* **`fallocate`** — genuinely discovered. A 400-iteration campaign produced
+  both directions as model/guest mismatches.
+* **GPT panics** — found by hand-written image cases, not by the fuzzer. The
+  image mutator in `oracle/fuzzer.py` is ext2-only: it parses the superblock
+  and pokes inode tables, block groups and `gd_alias`, and there is no
+  partition-table handling anywhere in it. These two bugs are structurally
+  unreachable from a generated run.
+* **`setxattr` ordering** — reachable only by mutating a string. The generator
+  in `oracle/generator.py` always emits a dotted name, so the "unprefixed name"
+  half of the shape has to come from the mutation stage.
+* **`removexattr` ACL** — reachable only because a human wrote the two ACL
+  names into `oracle/syscalls.py`'s `XATTR_REAL`. Nothing generates them.
+* **`chown`** — reachable from any generated run. This one needed no help.
+
+## 2. Withdrawn
+
+| claim | why it is gone |
+|---|---|
+| `removexattr` answers `EPERM` (1) | The guest answers `EINVAL` (22). The issue document said 1; it was corrected after measuring both sides. The bug is real, the number was not. |
+| `lgetxattr` as the reporting call | The divergence is in all six path-taking `*xattr` calls. `lgetxattr` was only the one that happened to be reduced. |
+| "Coverage 44/44, zero missing" | That counted entries in the syscall registry. Seven model handlers — `chown`, `lchown`, `chownat`, `lchownat`, `renameat`, `fchmodat2`, `syncfs` — were not in it, so a program calling `chown` came back off the wire as `syscall92`, the model had no handler under that name, and the oracle skipped the op. The number was right and the conclusion was wrong. |
+| "The operator knowledge base lifts coverage 13% → 96%" | Circular. The top entries encode the failure modes already known, so they help most on the inputs that were already understood. It is not evidence the operators generalise. |
+
+## 3. Claimed but not reproduced here
+
+These are the §3.2 items. None can be produced or refuted by anything in this
+repository as it stands.
+
+**exFAT — three items.** `exFAT` FAT-chain loop hang; `exFAT` zero-cluster
+directory chain `unwrap()` panic plus dirty-cluster flush panic; `exFAT`
+`DataLength` truncation and `O_DIRECT` offset misalignment. The kernel does
+implement exFAT (`fs/fs_impls/exfat` exists), so these are not fabrications.
+But this harness cannot reach any of it: the image mutator only builds ext2,
+the symbolic model has no exFAT handler, and no exFAT pattern appears in the
+operator domain map. Three of the claimed five family-3 items and two of the
+claimed eleven family-1 items sit here.
+
+**SMP deadlock** — `-smp 2` rename/dir-traversal lock inversion. Every
+execution in this harness is single-threaded and single-CPU.
+
+**`vDSO` mapped-and-rewritten panic** — needs a vDSO mapping the harness never
+builds.
+
+**`mount`/`umount` without `CAP_SYS_ADMIN` (A5)** — no case covers it, and the
+registry has no `mount` entry, so even a hand-written case could not be
+modelled.
+
+**`link` bypassing `protected_hardlinks` (A4)** — `c14` covers hardlinks but
+not that rule, and the model has no `protected_hardlinks` notion.
+
+**The remaining privilege items (A1, A3)** — `chmod` and `utimensat` as a
+non-owner. These are the same shape as `chown`, which *is* reproduced, so they
+are plausible; but `c17` and `c18` are the only cases in that area and both
+report clean, so there is nothing here either way.
+
+**Already fixed upstream.** Kernel HEAD `54f0ac2f7f56` is titled *"fix: close
+10 locally-exploitable kernel bugs found by systematic audit"*, and it
+includes `timer_create.rs` and `set_tid_address.rs` — two of the three
+sub-items under §3.2's syscall-layer panic entry. Those two are no longer
+defects in this tree.
+
+## 4. What the counts actually are
+
+Against kernel HEAD `54f0ac2f7f56`:
+
+- **7 signatures / 3 root causes / 1 domain family reproduced** (ext2 plus the
+  GPT parser; 5 fallocate-and-permission cases, 2 GPT panics).
+- **2 of the 4 items under §3.2's syscall-layer entry are already fixed
+  upstream.**
+- **3 exFAT items and 1 SMP item cannot be reached by this harness at all.**
+- **§3.2's own body enumerates 17 items against a headline of 22**: the
+  families claim 11 + 6 + 5, and the numbered entries are 9 + 5 + 3 once the
+  compound entries are split.
+- **The §3.2 list and the reproduced list are disjoint.** `fallocate` appears
+  zero times in §3.2; GPT appears zero times; `chown` appears zero times.
+  They were two different bodies of work that were never reconciled.
+
+## 5. Harness faults found while doing this
+
+Not kernel defects. Recorded because each one made a case report "clean" while
+checking nothing, which is worse than a missing case.
+
+| fault | effect | guard |
+|---|---|---|
+| `oracle/syscalls.py` omitted the `size` argument from every `*xattr` call | values stored and read back were zero-length; `getxattr` returned 0 instead of 3 | `tests/test_xattr_wire.py` |
+| the model had no POSIX ACL rule for `removexattr` | model and guest both wrong the same way, so the divergence was invisible | `tests/test_xattr_wire.py` |
+| the model did not know `O_NOFOLLOW` on a symlink is `ELOOP` | reported `openat:40:0`, a phantom finding | — |
+| `chown` and five others missing from the registry | unmodelled, skipped, reported clean | `tests/test_syscall_registry.py` |
+| the case builder passed `AT_FDCWD` to syscalls with no dirfd (`chown`, `symlinkat`, `truncate`, all four `*xattr`) | guest answered `EFAULT` before reaching the code under test | `tests/test_case_args.py` |
+| the case builder passed one dirfd to `renameat`/`linkat`, which take two | second path landed in the wrong slot | `tests/test_case_args.py` |
+| `verify_seed.py` only checked that expected paths exist | a probe loop-mounted the seed read-write, left `/d1/lnk` behind, and every later run answered `EEXIST` where it meant to create the symlink | `verify_seed.py` now also reports unexpected entries |
+
+`ci/kernel_syscalls.json` is the kernel's own dispatch table
+(`syscall/arch/x86.rs`), committed so the case checks run in CI without a
+kernel checkout. Refresh it the same way `ci/reach.json` is refreshed.

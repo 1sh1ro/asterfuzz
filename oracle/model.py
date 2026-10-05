@@ -39,6 +39,7 @@ E_NAMETOOLONG, E_LOOP, E_NODATA = 36, 40, 61
 # ERANGE is 34, not ENAMETOOLONG: the xattr name-length rule reports it, and
 # confusing the two had the model answer a 300-byte name with the wrong errno.
 E_RANGE = 34
+E_ERANGE = E_RANGE
 E_NOTEMPTY, E_DQUOT, E_NOSYS = 39, 122, 38
 E_OPNOTSUPP, E_SPARSE = 95, 93
 
@@ -132,6 +133,9 @@ XATTR_EXT2_PREFIX = {
     "system.posix_acl_access.": "system.posix_acl_access.",
     "system.posix_acl_default.": "system.posix_acl_default.",
 }
+
+
+POSIX_ACL_NAMES = ("system.posix_acl_access", "system.posix_acl_default")
 
 
 def xattr_name_errno(name: str) -> int:
@@ -260,6 +264,10 @@ class Tree:
 
     def exists(self, p):
         return p in self.nodes
+
+    def is_symlink(self, p) -> bool:
+        n = self.nodes.get(canon(p))
+        return n is not None and n["type"] == "symlink"
 
     def resolve(self, p, follow_final=True) -> tuple[dict | None, int]:
         """Follow a symlink chain to (node, errno).
@@ -909,6 +917,11 @@ class SysReplay:
         if want_dir and (flags & O_CREAT):
             return E_INVAL
         p = self.t.final_path(path, follow)
+        # O_NOFOLLOW on a symlink is ELOOP, not the answer to whatever the
+        # link points at.  Resolving without the flag read the target and
+        # answered for it, which reported 0 here and 40 there.
+        if not follow and self.t.is_symlink(path):
+            return E_LOOP
         e = self._check_name(p) if not self.t.exists(p) else E_OK
         if e:
             return e
@@ -1444,7 +1457,7 @@ class SysReplay:
         e, node, _ = self._lookup(path)
         if e:
             return e
-        return self._set_xattr(node, sc, 1, 2)
+        return self._set_xattr(node, sc, 1, 2, flag_i=4, size_i=3)
 
     sc_lsetxattr = sc_setxattr
 
@@ -1455,14 +1468,21 @@ class SysReplay:
         node = self.t.nodes.get(fd.path)
         if node is None:
             return E_BADF
-        return self._set_xattr(node, sc, 1, 2)
+        return self._set_xattr(node, sc, 1, 2, flag_i=4, size_i=3)
 
-    def _set_xattr(self, node, sc, name_i, val_i, flag_i=None):
+    def _set_xattr(self, node, sc, name_i, val_i, flag_i=None, size_i=None):
         name = self._str(self._a(sc, name_i))
         val = self._bytes_of(self._a(sc, val_i))
         e = xattr_name_errno(name)
         if e:
             return e
+        if size_i is not None:
+            size = self._int(self._a(sc, size_i))
+            if size < 0:
+                return E_ERANGE
+            # Linux stores exactly `size` bytes.  Bytes past that were never
+            # handed to the kernel and must not reappear in a later read.
+            val = val[:size]
         if len(val) > xattr_max_value(name.split(".", 1)[0]):
             return E_XATTR_E2BIG
         flags = self._int(self._a(sc, flag_i)) if flag_i is not None else 0
@@ -1561,6 +1581,14 @@ class SysReplay:
         if e:
             return e
         name = self._str(self._a(sc, 1))
+        if name in POSIX_ACL_NAMES:
+            # Linux intercepts the two ACL names before namespace dispatch.
+            # "Make sure no ACL is set here" is already true, so removing one
+            # that was never set succeeds.  Without this the model agreed with
+            # the guest's EINVAL and the divergence stayed invisible: both
+            # sides were wrong in the same direction.
+            node.get("xattrs", {}).pop(name, None)
+            return E_OK
         e = xattr_name_errno(name)
         if e:
             return e

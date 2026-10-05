@@ -63,9 +63,9 @@
       "note": "truncate up on an owned file must succeed",
       "ops": 1,
       "file": "cases/c05-truncate-grow.prog",
-      "sha256": "c2bad5db417f58e9",
+      "sha256": "3785dbf51a00a38d",
       "summary": [
-        "truncate(path=-100, length=v2)"
+        "truncate(path=v2, length=8192)"
       ]
     },
     {
@@ -89,9 +89,9 @@
       "note": "truncate on a directory is EISDIR",
       "ops": 1,
       "file": "cases/c07-truncate-dir.prog",
-      "sha256": "1eb2a640fb72ae71",
+      "sha256": "7079a8c589060dad",
       "summary": [
-        "truncate(path=-100, length=v2)"
+        "truncate(path=v2, length=0)"
       ]
     },
     {
@@ -101,10 +101,10 @@
       "note": "held-fd rule: access is fixed at open, chmod afterwards is inert",
       "ops": 3,
       "file": "cases/c08-truncate-held-fd-after-chmod.prog",
-      "sha256": "56b1d09bcd48b92b",
+      "sha256": "1200f4f92c5f2ed7",
       "summary": [
         "openat(dirfd=-100, path=v3, flags=0, mode=0)",
-        "fchmodat(dirfd=-100, path=v4, mode=0, flags=0)",
+        "fchmodat(dirfd=-100, path=v4, mode=0)",
         "close(fd=v2)"
       ]
     },
@@ -166,9 +166,9 @@
       "note": "ENOENT when the rename target's parent does not exist",
       "ops": 1,
       "file": "cases/c13-rename-into-missing-dir.prog",
-      "sha256": "66fd44670a476bee",
+      "sha256": "45a2d771baf7de3e",
       "summary": [
-        "renameat(a0=-100, a1=v2, a2=v3, a3=0)"
+        "renameat(dirfd=-100, path=v2, dirfd2=-100, path2=v3)"
       ]
     },
     {
@@ -178,9 +178,9 @@
       "note": "hardlink raises nlink; unlink leaves the original",
       "ops": 2,
       "file": "cases/c14-link-then-unlink.prog",
-      "sha256": "a1df7409f3237dd8",
+      "sha256": "f20024ac344c66f8",
       "summary": [
-        "linkat(olddirfd=-100, oldpath=v2, newdirfd=v3, newpath=0)",
+        "linkat(olddirfd=-100, oldpath=v2, newdirfd=-100, newpath=v3, flags=0)",
         "unlinkat(dirfd=-100, path=v4, flags=0)"
       ]
     },
@@ -191,9 +191,9 @@
       "note": "RENAME_NOREPLACE onto an existing name is EEXIST",
       "ops": 1,
       "file": "cases/c15-renameat2-noreplace.prog",
-      "sha256": "3b0edadb2ff59c16",
+      "sha256": "2952e2b17e9840db",
       "summary": [
-        "renameat2(olddirfd=-100, oldpath=v2, newdirfd=v3, newpath=1)"
+        "renameat2(olddirfd=-100, oldpath=v2, newdirfd=-100, newpath=v3, flags=1)"
       ]
     },
     {
@@ -203,10 +203,10 @@
       "note": "chown to another uid needs privilege",
       "ops": 3,
       "file": "cases/c16-chown-other-file-as-user.prog",
-      "sha256": "d53eb8934f7648bd",
+      "sha256": "54f4c7706c6c928f",
       "summary": [
         "setresuid(ruid=1000, euid=1000, suid=1000)",
-        "chown(a0=-100, a1=v2, a2=1001, a3=1001)",
+        "chown(path=v2, uid=1001, gid=1001)",
         "setresuid(ruid=0, euid=0, suid=0)"
       ]
     },
@@ -219,7 +219,7 @@
       "file": "cases/c17-fchmodat2-flags.prog",
       "sha256": "8315cb604c4e1922",
       "summary": [
-        "fchmodat2(a0=-100, a1=v2, a2=416, a3=256)"
+        "fchmodat2(dirfd=-100, path=v2, mode=416, flags=256)"
       ]
     },
     {
@@ -283,9 +283,9 @@
       "note": "O_NOFOLLOW on a symlink is ELOOP, not ENOENT",
       "ops": 2,
       "file": "cases/c22-symlink-then-open-nofollow.prog",
-      "sha256": "5d27394b43bd78cb",
+      "sha256": "334cc896cc8cc0ff",
       "summary": [
-        "symlinkat(target=-100, newdirfd=v2, newpath=v3)",
+        "symlinkat(target=v2, newdirfd=-100, newpath=v3)",
         "openat(dirfd=-100, path=v4, flags=131072, mode=0)"
       ]
     },
@@ -296,12 +296,12 @@
       "note": "set/get/list/remove xattr on an owned file",
       "ops": 4,
       "file": "cases/c23-xattr-roundtrip.prog",
-      "sha256": "64f9cbce4a6055d6",
+      "sha256": "7c13b7f5767cdcb6",
       "summary": [
-        "setxattr(path=-100, name=v5, value=v3, flags=v4)",
-        "getxattr(path=-100, name=v6, value=v3)",
-        "listxattr(path=-100, list=v7)",
-        "removexattr(path=-100, name=v8)"
+        "setxattr(path=v5, name=v3, value=v4, size=3, flags=0)",
+        "getxattr(path=v6, name=v3, value=v2, size=64)",
+        "listxattr(path=v7, list=v2, size=256)",
+        "removexattr(path=v8, name=v3)"
       ]
     },
     {
@@ -314,7 +314,7 @@
       "sha256": "80beedbb68cd5099",
       "summary": [
         "openat(dirfd=-100, path=v3, flags=2, mode=0)",
-        "fallocate(fd=v2, offset=3, len=0, mode=4096)",
+        "fallocate(fd=v2, mode=3, offset=0, len=4096)",
         "close(fd=v2)"
       ]
     },
@@ -328,7 +328,7 @@
       "sha256": "7160362e6e001ccd",
       "summary": [
         "openat(dirfd=-100, path=v3, flags=2, mode=0)",
-        "fallocate(fd=v2, offset=4, len=0, mode=4096)",
+        "fallocate(fd=v2, mode=4, offset=0, len=4096)",
         "close(fd=v2)"
       ]
     },
@@ -342,7 +342,7 @@
       "sha256": "20b146b51e3372df",
       "summary": [
         "openat(dirfd=-100, path=v3, flags=2, mode=0)",
-        "fallocate(fd=v2, offset=0, len=0, mode=4096)",
+        "fallocate(fd=v2, mode=0, offset=0, len=4096)",
         "close(fd=v2)"
       ]
     },
@@ -356,7 +356,7 @@
       "sha256": "9853e068d80af50e",
       "summary": [
         "openat(dirfd=-100, path=v3, flags=2, mode=0)",
-        "fallocate(fd=v2, offset=18, len=0, mode=4096)",
+        "fallocate(fd=v2, mode=18, offset=0, len=4096)",
         "close(fd=v2)"
       ]
     },
@@ -365,11 +365,14 @@
       "kind": "program",
       "domain": "xattr",
       "note": "CONFIRMED: setxattr validates the name before the path",
-      "ops": 1,
+      "ops": 4,
       "file": "cases/p03-setxattr-order.prog",
-      "sha256": "44c1e78242f723b0",
+      "sha256": "2a19549cf4e09983",
       "summary": [
-        "setxattr(path=-100, name=v2, value=v3, flags=0)"
+        "setxattr(path=v6, name=v3, value=v4, size=3, flags=0)",
+        "setxattr(path=v6, name=v2, value=v4, size=3, flags=0)",
+        "setxattr(path=v5, name=v3, value=v4, size=3, flags=0)",
+        "setxattr(path=v5, name=v2, value=v4, size=3, flags=0)"
       ]
     },
     {
@@ -377,11 +380,12 @@
       "kind": "program",
       "domain": "xattr",
       "note": "CONFIRMED: removexattr accepts system.posix_acl_*",
-      "ops": 1,
+      "ops": 2,
       "file": "cases/p04-removexattr-acl.prog",
-      "sha256": "067972636deeb216",
+      "sha256": "517d7947eda2b633",
       "summary": [
-        "removexattr(path=-100, name=v3)"
+        "removexattr(path=v4, name=v2)",
+        "removexattr(path=v5, name=v3)"
       ]
     },
     {

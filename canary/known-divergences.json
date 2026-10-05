@@ -31,6 +31,27 @@
       "cases": ["c24-fallocate-punch"],
       "note": "The mirror image: fallocate(fd, PUNCH_HOLE|KEEP_SIZE, 0, 4096) answers EOPNOTSUPP where Linux succeeds. Mode 3 is the one mode the generic path can carry out on ext2.",
       "issue": "docs/github_issue_fallocate_returns_success_on_ext2.md"
+    },
+    {
+      "sig": "setxattr:95:2",
+      "status": "open",
+      "cases": ["p03-setxattr-order"],
+      "note": "The *xattr calls judge the attribute name before resolving the path. Linux resolves the dentry first, so a missing path is ENOENT whatever the name is. Asterinas parses the name first, so a name with no namespace answers EOPNOTSUPP (95) for a file that is not there, where Linux answers ENOENT (2). The case carries both directions plus a control, because only the mixed shape diverges: missing path with a legal name is 2 on both sides, and an existing path with a namespace-less name is 95 on both sides.",
+      "issue": "docs/github_issue_xattr_name_before_path.md"
+    },
+    {
+      "sig": "removexattr:22:0",
+      "status": "open",
+      "cases": ["p04-removexattr-acl"],
+      "note": "Removing a POSIX ACL name that was never set answers EINVAL (22) where Linux succeeds. Linux intercepts system.posix_acl_access and system.posix_acl_default before namespace dispatch, so 'make sure no ACL is set here' is already true and removing one succeeds even when none was set. Asterinas routes both through the generic system.* path and the ext2 prefix strip fails. Measured on both sides: Linux 0, Asterinas 22, for both ACL names.",
+      "issue": "docs/github_issue_removexattr_posix_acl_name.md"
+    },
+    {
+      "sig": "chown:0:1",
+      "status": "open",
+      "cases": ["c16-chown-other-file-as-user"],
+      "note": "After setresuid(1000,1000,1000), chown(d1/a_rw, 1001, 1001) reports success where Linux reports EPERM. The file is owned by uid 1000, so this is not even the 'change someone else's file' case -- an unprivileged user handing their own file to another uid succeeds. Measured on both sides: Linux 1, Asterinas 0.",
+      "issue": "docs/github_issue_chown_without_privilege.md"
     }
   ]
 }

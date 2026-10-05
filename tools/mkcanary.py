@@ -126,23 +126,55 @@ class Case:
     def call(self, name, args, ret=-1):
         self.prog.syscalls.append(Syscall(NR[name], name, args, ret_index=ret))
 
-    def at(self, name, path, *rest, ret=-1):
-        """A syscall whose second argument is the path (openat, unlinkat...)."""
-        idx = self.p(path)
-        self.call(name, [Arg.lit(AT_FDCWD), Arg.var(idx)] + _args(rest),
-                  ret=ret)
+    def at(self, name, path, *rest, ret=-1, dirfd=True):
+        """A syscall taking a dirfd and a path (openat, unlinkat, fchmodat).
 
-    def at2(self, name, path1, path2, *rest, ret=-1):
+        `dirfd=False` is for the calls whose first argument is the path
+        itself -- truncate, chown and their relatives have no dirfd at all.
+        Passing AT_FDCWD there hands the guest the pointer -100, it answers
+        EFAULT before reading anything else, and the case reports "clean"
+        because the model makes the same mistake.  tests/test_case_args.py
+        checks every case against the kernel's own argument count.
+        """
+        idx = self.p(path)
+        head = [Arg.lit(AT_FDCWD)] if dirfd else []
+        self.call(name, head + [Arg.var(idx)] + _args(rest), ret=ret)
+
+    def at2(self, name, path1, path2, *rest, ret=-1, dirfd=True):
         """A syscall taking two paths (renameat, linkat, symlinkat).
 
         symlinkat's first string is the link *target*, not a path the kernel
         resolves, so it goes through the same helper -- it just is not
-        registered in var_paths, which is why it uses new_str directly.
+        registered in var_paths, which is why it uses new_str directly.  It
+        also takes no dirfd: the kernel reads (target, linkpath, flags).
+
+        The *at pair that do take dirfds take two of them, one per path, so
+        they need both here or the second path lands in the wrong slot.
         """
         i1 = self.prog.new_str(path1)
         i2 = self.p(path2)
-        self.call(name, [Arg.lit(AT_FDCWD), Arg.var(i1), Arg.var(i2)] +
-                  _args(rest), ret=ret)
+        head = [Arg.lit(AT_FDCWD)] if dirfd else []
+        self.call(name, head + [Arg.var(i1), Arg.var(i2)] + _args(rest),
+                  ret=ret)
+
+    def at2_dir(self, name, path1, path2, *rest, ret=-1):
+        """renameat/linkat: (olddirfd, oldpath, newdirfd, newpath, ...)."""
+        i1 = self.prog.new_str(path1)
+        i2 = self.p(path2)
+        self.call(name, [Arg.lit(AT_FDCWD), Arg.var(i1),
+                         Arg.lit(AT_FDCWD), Arg.var(i2)] + _args(rest),
+                  ret=ret)
+
+    def symlinkat(self, target, linkpath, ret=-1):
+        """symlinkat is (target, dirfd, linkpath): the dirfd sits in the
+        middle, between the two strings, which is not where any of the other
+        *at calls put it.  The target is the link's destination string and not
+        a path the kernel resolves, so it is not registered in var_paths.
+        """
+        i1 = self.prog.new_str(target)
+        i2 = self.p(linkpath)
+        self.call("symlinkat", [Arg.var(i1), Arg.lit(AT_FDCWD),
+                                Arg.var(i2)], ret=ret)
 
     def blob(self):
         b = serialize(self.prog)
@@ -203,7 +235,7 @@ def program_cases():
     # -- 5-8: truncation -----------------------------------------------------
     c = Case("c05-truncate-grow", "program", "size",
              "truncate up on an owned file must succeed")
-    c.at("truncate", "d1/a_rw", 8192)
+    c.at("truncate", "d1/a_rw", 8192, dirfd=False)
     out.append(c)
 
     c = Case("c06-ftruncate-negative", "program", "size",
@@ -216,14 +248,14 @@ def program_cases():
 
     c = Case("c07-truncate-dir", "program", "type",
              "truncate on a directory is EISDIR")
-    c.at("truncate", "d1", 0)
+    c.at("truncate", "d1", 0, dirfd=False)
     out.append(c)
 
     c = Case("c08-truncate-held-fd-after-chmod", "program", "permission",
              "held-fd rule: access is fixed at open, chmod afterwards is inert")
     fd = c.v("fd", 1)
     c.at("openat", "d1/a_ro", O_RDONLY, 0, ret=fd)
-    c.at("fchmodat", "d1/a_ro", 0, 0)
+    c.at("fchmodat", "d1/a_ro", 0)
     c.call("close", [V(fd)])
     out.append(c)
 
@@ -254,25 +286,25 @@ def program_cases():
     # -- 13-15: rename / link ------------------------------------------------
     c = Case("c13-rename-into-missing-dir", "program", "namespace",
              "ENOENT when the rename target's parent does not exist")
-    c.at2("renameat", "d1/a_rw", "d1/nodir/x", 0)
+    c.at2_dir("renameat", "d1/a_rw", "d1/nodir/x")
     out.append(c)
 
     c = Case("c14-link-then-unlink", "program", "link",
              "hardlink raises nlink; unlink leaves the original")
-    c.at2("linkat", "d1/hub", "d1/hub2", 0)
+    c.at2_dir("linkat", "d1/hub", "d1/hub2", 0)
     c.at("unlinkat", "d1/hub2", 0)
     out.append(c)
 
     c = Case("c15-renameat2-noreplace", "program", "flags",
              "RENAME_NOREPLACE onto an existing name is EEXIST")
-    c.at2("renameat2", "d1/a_rw", "d1/a_ro", 1)
+    c.at2_dir("renameat2", "d1/a_rw", "d1/a_ro", 1)
     out.append(c)
 
     # -- 16-18: ownership / mode --------------------------------------------
     c = Case("c16-chown-other-file-as-user", "program", "permission",
              "chown to another uid needs privilege")
     c.call("setresuid", [L(UID_USER), L(UID_USER), L(UID_USER)])
-    c.at("chown", "d1/a_rw", 1001, 1001)
+    c.at("chown", "d1/a_rw", 1001, 1001, dirfd=False)
     c.call("setresuid", [L(UID_ROOT), L(UID_ROOT), L(UID_ROOT)])
     out.append(c)
 
@@ -317,7 +349,7 @@ def program_cases():
     # -- 22-23: symlink / xattr ---------------------------------------------
     c = Case("c22-symlink-then-open-nofollow", "program", "symlink",
              "O_NOFOLLOW on a symlink is ELOOP, not ENOENT")
-    c.at2("symlinkat", "d1/a_rw", "d1/lnk", 0)
+    c.symlinkat("d1/a_rw", "d1/lnk")
     c.at("openat", "d1/lnk", O_RDONLY | O_NOFOLLOW, 0)
     out.append(c)
 
@@ -326,13 +358,13 @@ def program_cases():
     v = c.buf()
     ni = c.prog.new_str("user.foo")
     vi = c.prog.new_str("bar")
-    c.call("setxattr", [Arg.lit(AT_FDCWD), V(c.p("d1/xattr_f")), V(ni),
-                        V(vi), L(0)])
-    c.call("getxattr", [Arg.lit(AT_FDCWD), V(c.p("d1/xattr_f")), V(ni),
-                        V(v), L(64)])
-    c.call("listxattr", [Arg.lit(AT_FDCWD), V(c.p("d1/xattr_f")), V(v),
-                         L(256)])
-    c.call("removexattr", [Arg.lit(AT_FDCWD), V(c.p("d1/xattr_f")), V(ni)])
+    # The xattr calls have no dirfd.  Their first argument is the path itself,
+    # so passing AT_FDCWD here hands the guest the pointer -100 and every one
+    # of these comes back EFAULT before the kernel looks at anything.
+    c.call("setxattr", [V(c.p("d1/xattr_f")), V(ni), V(vi), L(3), L(0)])
+    c.call("getxattr", [V(c.p("d1/xattr_f")), V(ni), V(v), L(64)])
+    c.call("listxattr", [V(c.p("d1/xattr_f")), V(v), L(256)])
+    c.call("removexattr", [V(c.p("d1/xattr_f")), V(ni)])
     out.append(c)
 
     # -- 24-25: fallocate, the domain with three confirmed bugs -------------
@@ -384,18 +416,33 @@ def probe_cases():
     out.append(c)
 
     # P3/P4: xattr name-before-path argument order.
+    #
+    # The order only shows itself when one input is good and the other is
+    # bad, so the case needs both directions plus a control.  A missing path
+    # with a namespace-less name is the discriminator: Linux answers ENOENT
+    # (2) because it resolves the path first, Asterinas answers EOPNOTSUPP
+    # (95) because it judges the name first.  A missing path with a legal
+    # name is the control that proves the path is really the broken half --
+    # without it, "95 everywhere" would look identical.
     c = Case("p03-setxattr-order", "program", "xattr",
              "CONFIRMED: setxattr validates the name before the path")
-    ni = c.prog.new_str("user.foo")
+    good = c.prog.new_str("user.foo")
+    bad = c.prog.new_str("noDotName")
     vi = c.prog.new_str("bar")
-    pi = c.p("d1/a_rw")
-    c.call("setxattr", [Arg.lit(AT_FDCWD), V(ni), V(vi), L(0)])
+    here = c.p("d1/a_rw")
+    gone = c.p("d1/does_not_exist")
+    c.call("setxattr", [V(gone), V(bad), V(vi), L(3), L(0)])   # want ENOENT
+    c.call("setxattr", [V(gone), V(good), V(vi), L(3), L(0)])  # want ENOENT
+    c.call("setxattr", [V(here), V(bad), V(vi), L(3), L(0)])   # want EOPNOTSUPP
+    c.call("setxattr", [V(here), V(good), V(vi), L(3), L(0)])  # want 0
     out.append(c)
 
     c = Case("p04-removexattr-acl", "program", "xattr",
              "CONFIRMED: removexattr accepts system.posix_acl_*")
     ni = c.prog.new_str("system.posix_acl_access")
-    c.call("removexattr", [Arg.lit(AT_FDCWD), V(c.p("d1/a_rw")), V(ni)])
+    nj = c.prog.new_str("system.posix_acl_default")
+    c.call("removexattr", [V(c.p("d1/a_rw")), V(ni)])
+    c.call("removexattr", [V(c.p("d1/a_rw")), V(nj)])
     out.append(c)
 
     # P5: the control for the four image cases.  A GPT header with sane

@@ -1,4 +1,4 @@
-# `removexattr` applies the `system.*` privilege check to POSIX ACL names, so removing an unset ACL reports `EPERM` where Linux reports success
+# `removexattr` does not recognise POSIX ACL names, so removing an unset ACL reports `EINVAL` where Linux reports success
 
 ## Summary
 
@@ -7,18 +7,28 @@ and `system.posix_acl_default` — *before* namespace dispatch. Removing either
 one is therefore defined to succeed even when no ACL is set, because ACLs are not
 xattrs and "there was nothing to remove" is not an error.
 
-Asterinas applies the generic `system.*` handling instead and returns `EPERM`.
+Asterinas does not recognise them as ACLs at all. They go down the generic
+`system.*` path, the ext2 prefix strip rejects them, and the call comes back
+`EINVAL`.
 
 | | result |
 |---|---|
 | Linux | `0` (success) |
-| Asterinas | `1` (`EPERM`) |
+| Asterinas | `22` (`EINVAL`) |
+
+Measured on both sides on the same seed image, as uid 1000, against a file with
+no xattrs set:
+
+```
+removexattr("d1/a_rw", "system.posix_acl_access")   Linux 0    Asterinas 22
+removexattr("d1/a_rw", "system.posix_acl_default")  Linux 0    Asterinas 22
+```
 
 ## Reproduction
 
 Loop-mount the seed image on the host, call as uid 1000 (the owner of every
-file in it, and the uid the guest's `setresuid` sequence ends at), and issue the
-same calls in the guest.
+file in it, and the uid the guest's `setresuid` sequence ends at), and issue
+the same calls in the guest.
 
 ```c
 removexattr("/mnt/d1/a_rw", "system.posix_acl_access");
@@ -29,7 +39,7 @@ same uid, file and directory alike:
 
 | name | `getxattr` | `removexattr` |
 |---|---|---|
-| `user.foo` | `ENODATA` | `ENODATA` (61) |
+| `user.foo` | `ENODATA` | `0` |
 | `system.foo` | `ENODATA` | `ENOTSUP` (95) |
 | `trusted.foo` | `ENODATA` | `EPERM` (1) |
 | `security.foo` | `ENODATA` | `EPERM` (1) |
@@ -46,10 +56,6 @@ and the shape of the answer is diagnostic:
 * The ACL names return success even though their prefix is `system.`, which is
   only possible if the ACL special case runs first.
 
-So Asterinas' `EPERM` matches the answer Linux gives for the *privileged*
-namespaces, which is consistent with the ACL names being routed through the
-generic `system.*` privilege check instead of being recognised as ACLs.
-
 ## What Linux does, and why
 
 `system.posix_acl_access` and `system.posix_acl_default` are synthesised by the
@@ -58,10 +64,6 @@ POSIX ACL layer, not stored as ordinary attributes. `getxattr` still reports
 success value. Removing one does: `remove_xattr` on an ACL name is defined to
 succeed whether or not an ACL was present, because the operation's contract is
 "make sure no ACL is set here", and it already is.
-
-This is also why the two operations legitimately disagree, and why a model that
-reuses `getxattr` semantics for `removexattr` will predict `ENODATA` here and be
-wrong. That is what the fuzzer's model did before this was measured.
 
 ## Suggested fix
 
@@ -74,10 +76,12 @@ silently accepted.
 ## How this was found
 
 Coverage-guided syscall-sequence fuzzing (LibAFL + a QEMU TCG plugin) against a
-mounted ext2 image, with a Python model predicting each return value. The
-finding arrived as `removexattr:61:1` — the model expected `ENODATA`, the guest
-returned `EPERM` — and was reduced by replaying the exact calls on the server's
-own Linux with the seed image loop-mounted.
+mounted ext2 image, with a Python model predicting each return value, kept
+honest by a canary of hand-written regression cases.
+
+It surfaced as a model/guest mismatch and is now pinned by the case
+`p04-removexattr-acl`, recorded in `canary/known-divergences.json` under the
+signature `removexattr:22:0`.
 
 See `README.md` for the campaign and `docs/` for the sibling xattr ordering
 report.
