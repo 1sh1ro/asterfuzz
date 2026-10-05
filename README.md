@@ -14,6 +14,8 @@ oracle/   Python model + three-layer differential oracle. Also a standalone
           two-dimension campaign driver of its own.
 tools/    Seed image construction and a standalone ext2 structural dumper.
 docs/     Design rationale, campaign results, and the evolution roadmap.
+          FINDINGS_LEDGER.md is the one to read for "what has actually been
+          found" — it is the accounting the other documents point at.
 ```
 
 ## The two dimensions
@@ -256,13 +258,18 @@ the first complete run where both failure columns stayed at zero throughout.
 (An earlier full run on the previous, random-path corpus had reached 3493 edges
 with 27 entries, so the path-aware corpus passes it at equal iteration count.)
 
-Five distinct findings came out, and all five are now reduced — including one
-that reduced against us. Two are the confirmed `fallocate` divergence; one is a
-model defect of ours, fixed; one is a model limitation of ours, documented; and
-the two L3 growth records, on re-verification, could not be reproduced and are
-retracted (below). The reduction method was to take every call the findings
-named, recover the arguments it actually received, and then run the same call
-on the server's own Linux against the same image and the same uid as a control.
+Six findings came out of that campaign. Two are the confirmed `fallocate`
+divergence. Two were defects of our own model, one fixed and one documented. The
+two L3 growth records could not be reproduced when re-checked and are retracted
+(below). Every finding that survived had to reduce against a control: take the
+call the finding named, recover the arguments it actually received, and run the
+same call on the server's own Linux against the same image and the same uid.
+
+Those six are only what *this* campaign happened to reach. `docs/FINDINGS_LEDGER.md`
+is the accounting that supersedes them: it lists every signature the canary
+pins today, separates the ones that reproduce from the ones that were merely
+claimed, and records what was withdrawn and why. Read that, not a count in a
+status section, when you want to know what has actually been found.
 
 Getting to a campaign that runs clean at all cost three harness defects,
 described next — two of which had been silently corrupting every earlier run.

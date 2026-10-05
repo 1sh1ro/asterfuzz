@@ -2,6 +2,21 @@
 
 Run from the package parent so `from . import` resolves:
     python3 -m oracle._selftest      (or adapt the sys.path shim below)
+
+RETIRED.  This file was written against a model API that no longer exists: it
+calls ``M.replay([Op(...), ...])`` with a list of operations, and ``replay``
+now takes a serialised ``Program``.  The ``Op`` -> ``Program`` conversion went
+with the refactor, and the bridge reads ``.prog`` files directly, so there is
+no replacement to point it at.
+
+It used to exit 0 while raising ``AttributeError: 'list' object has no
+attribute 'syscalls'`` partway through, which is the worst of both: a green
+exit code over a check that never ran.  It now refuses to start instead.
+
+What it covered is in ``tests/``, which CI runs on every push
+(``python -m pytest tests/ -q``).  If you want this file back, port the calls
+to build a ``Program`` and move the checks into ``tests/`` where they will be
+kept honest.
 """
 import sys, types, pathlib
 
@@ -15,6 +30,19 @@ from oracle import ops as O
 from oracle import model as M
 from oracle import oracle as OR
 from oracle import config
+
+import inspect
+
+_sig = inspect.signature(M.replay)
+if "base" not in _sig.parameters or _sig.parameters["base"].default is None:
+    sys.stderr.write(
+        "oracle._selftest is written against a retired model API and cannot "
+        "run.\n\n"
+        "  it calls  M.replay([Op(...), ...])\n"
+        "  replay takes  %s\n\n"
+        "Its checks live on in tests/, which CI runs.  Port the calls or drop "
+        "this file.\n" % _sig)
+    sys.exit(2)
 
 fails = []
 
