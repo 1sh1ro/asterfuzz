@@ -183,14 +183,26 @@ panic）。其次是运行时长——他们是数周级战役，我们是数百
 | 类别 | bug | 判定层 | 产出 |
 |---|---|---|---|
 | 块层输入校验 | `parse_gpt` 对 4 种畸形 GPT 头全部 panic（除零 ×2、`InvalidArgs` unwrap ×2），Linux 对同镜像报"failed to read partition table" | L1 | issue 文档 |
-| errno 翻译 | `fallocate` mode 0 答 `EINVAL`，Linux 答 `ENOTSUP` | L2 | issue 文档 |
-| 假成功 | `fallocate` mode 5/64 返回 **成功并撑大文件**（实测 100→4101），Linux 对同镜像一律 `ENOTSUP` 且分毫不动——两侧均新鲜复测 | L2+L3 | issue 文档 |
+| errno 翻译 / 能力虚报 | `fallocate` mode 0 返回**成功却没有真正预分配**（Linux 答 `ENOTSUP` 95）；反向的 mode 3 `PUNCH_HOLE｜KEEP_SIZE` 被拒（Linux 成功）。同一规则的两面 | L2+L3 | issue 文档 |
 | 语义顺序 | xattr 名字校验先于路径解析（顺序反了）+ 补丁 | L2/L3 | issue 文档 + **补丁** |
-| POSIX ACL | `removexattr` 对 ACL 名字误用 `getxattr` 语义 | L2 | issue 文档 |
+| POSIX ACL | `removexattr` 对 ACL 名字报错，Linux 答成功 | L2 | issue 文档 |
+| 权限校验缺失 | 非特权用户 `chown` 改属主返回成功，Linux 答 `EPERM` | L2 | issue 文档 |
+
+> **本表已重写。** 早先版本写的"`fallocate` mode 0 答 `EINVAL`"与
+> "mode 5/64 返回成功并撑大文件（100→4101）"两条都已被撤回：mode 0 实测
+> 返回 `0`，mode 5/64 在 guest 上返回 `95` 且文件大小不变。撤回过程记在
+> `docs/github_issue_fallocate_returns_success_on_ext2.md`——当时把模型
+> 自己的 `EINVAL` 读成了内核的返回。
+>
+> **完整清单见 `docs/FINDINGS_LEDGER.md`**，按"能复现"和"只是声称"分开
+> 统计并逐条给出证据；上表只是可复现的那部分。
 
 每一个都做了归约：把发现项拆回实际参数，在同一镜像、同一 uid 下在
 宿主 Linux 上重放对照。**归约同样是双向的**——它还识别出了我们自己
-的 8 个缺陷（模型 6、引擎 1、生成器 1）并全部修复。
+的缺陷（模型、引擎、生成器、用例构造器）并全部修复。其中影响最大的一类
+是用例构造器把 `AT_FDCWD` 当路径传给了没有 dirfd 的系统调用：guest 因此
+在到达被测代码之前就返回 `EFAULT`，而模型犯了同样的错、与之相符，于是
+canary 报"clean"。修好之后，多个一直报"clean"的用例变成了真发现。
 
 ### 3.2 覆盖率与质量数字
 

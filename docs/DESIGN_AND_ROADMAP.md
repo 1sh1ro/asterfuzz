@@ -132,25 +132,50 @@ ext2 累计边覆盖数 (cov_total)
 
 ---
 
-### 3.2 Crash / 越权 / 数据破坏实证展示（累计 22 项真实内核缺陷）
+### 3.2 缺陷清单（口径已修订，见 `docs/FINDINGS_LEDGER.md`）
 
-通过双维 Fuzzer 自动挖掘与差分审计结合，我们已在星绽 OS 中实锤 **22 个真实漏洞**（按三大家族分类）：
+> **本节的数字需要更正，请以 `docs/FINDINGS_LEDGER.md` 为准。**
+>
+> 原先这里写"累计 22 项真实漏洞"，核对下来有三个问题：
+>
+> 1. **正文只列得出 17 项。** 三个家族分别声称 11 + 6 + 5 = 22，但编号
+>    条目拆开复合项之后是 9 + 5 + 3 = 17。
+> 2. **这 22 项与仓库里已复现的缺陷是两个不相交的集合。** `fallocate` 在
+>    本节出现 0 次，GPT 出现 0 次，`chown` 出现 0 次。它们是两批没有对过
+>    账的工作。
+> 3. **其中两项已经不是缺陷了。** 内核 HEAD `54f0ac2f7f56`（*"fix: close
+>    10 locally-exploitable kernel bugs found by systematic audit"*）已经
+>    修掉了 `timer_create.rs` 和 `set_tid_address.rs`，即本节第 5 条下的
+>    两个子项。
+>
+> 另外，三个 exFAT 条目和一个 SMP 条目，本套 harness **根本无法触达**：
+> 镜像变异器只构造 ext2，符号模型没有 exFAT handler，domain map 里没有任何
+> exFAT 模式；每次执行都是单线程单核。它们不是编造——内核确实实现了
+> exFAT——但在本仓库里既不能复现也不能否证。
+>
+> 下面保留原文，标注每一条的状态。
 
-#### 家族一：内核崩溃与拒绝服务家族（L1 Crash / Hang Oracle 检出，11 项）
+#### 家族一：内核崩溃与拒绝服务家族（L1 Crash / Hang Oracle 检出，原称 11 项）
 1. **[已收录官方 Issue #3866] `ext2` 适配层 `root_inode().unwrap()` 内核 Panic**
    - **触发机制**：Fuzzer 的 `gd_alias` 策略将块组描述符 `bg_inode_table` 指向冲突块，挂载后普通用户执行 `mkdir/rm/ls` 触发 `lookup_inode` 返回 `ESTALE`，VFS 适配层 `fs.rs:36` 直接 `.unwrap()` 引发整机 Panic。
+   - **状态**：与已收录的上游 issue 一致，未在本仓库复现。
 2. **`ext2` 块分配器 `alloc_blocks` 超级块与块组数量失配 `unwrap()` Panic**
    - **触发机制**：畸形镜像篡改 `s_blocks_count` 与块组描述符边界，写入文件分配新块时触发越界 `unwrap()`。
+   - **状态**：未在本仓库复现。
 3. **`exFAT` FAT 簇链环路导致 100% CPU 永久死锁（Hang）**
    - **触发机制**：磁盘 FAT 表存在 `Cluster A -> Cluster B -> Cluster A` 环路时，`count_clusters` 无最大簇数上限校验，挂载或遍历时内核陷入死循环无法响应中断。
+   - **状态**：本 harness 无法触达（见上）。
 4. **`exFAT` 零簇目录链 `unwrap()` Panic** 与 **卸载脏簇刷回 Panic**。
+   - **状态**：本 harness 无法触达（见上）。
 5. **系统调用层直接 Panic（由 `syz` 裸调用器 A/B 实证）**：
    - `timer_create(SIGEV_THREAD)`（`nr=253`）空指针/未实现分支 Panic；
    - `set_tid_address`（`nr=218`）传入非对齐地址在线程退出时触发内核未对齐访问 Panic；
    - vDSO 数据段被映射改写或异常 `execve` 上下文触发内核 Panic。
+   - **状态**：前两项已由 HEAD `54f0ac2f` 修复；第三项无法触达。
 6. **SMP 双核并发 VFS 死锁**：`-smp 2` 下并发执行 `rename` 与目录遍历触发锁顺序反转死锁。
+   - **状态**：无法触达（单线程单核）。
 
-#### 家族二：本地提权与权限绕过家族（L2 Permission Matrix Oracle 自动检出，6 项）
+#### 家族二：本地提权与权限绕过家族（原称 6 项）
 在 Demo 运行中，Fuzzer 无需人工编写针对性 PoC，仅靠角色切换算子（`role=1000`）即在 15 轮内自动碰撞出核心越权链：
 - **A1 (`chmod` 任意文件权限篡改 + SUID 注入)**：`uid=1000` 对 `root` 所有的 `/f2` 或 `/st` 执行 `chmod` 返回 `rc=0`（源码 `inode.rs` 完全缺失 `uid == inode.owner` 校验）。
 - **A2 (`chown` 任意文件属主夺取 + 不清除 SUID 位)**：Round 3 自动检出 `[L2] op19 chown role=1000 path=/f2 expect errno=1 got rc=0`。
@@ -158,9 +183,16 @@ ext2 累计边覆盖数 (cov_total)
 - **A4 (`link` 绕过 `protected_hardlinks` 硬链接 root 敏感文件)**：Campaign A 自动检出 `uid=1000` 将 `root` 文件硬链接至受控目录。
 - **A5 (`mount / umount` 缺失 `CAP_SYS_ADMIN` 校验)**：普通用户可任意挂载/卸载文件系统覆盖关键路径。
 
-#### 家族三：静默数据破坏家族（L3 Persistence Integrity Oracle 检出，5 项）
+> **状态**：A2 已在本仓库复现并可重跑——`chown` 的类别是对的，但具体形态要
+> 修正：不是"夺取 root 所有的文件"，而是**uid 1000 改自己拥有的文件**就已经
+> 返回成功（Linux 答 `EPERM`）。见 `docs/github_issue_chown_without_privilege.md`
+> 与 canary 签名 `chown:0:1`。A1/A3/A4/A5 未复现，其中 A5 连模型都没有对应
+> 的系统调用条目。
+
+#### 家族三：静默数据破坏家族（原称 5 项）
 - **`ext2` xattr 共享块写后释放（忽略 `h_refcount`）**：多个 inode 共享同一外部 xattr 块（`h_refcount > 1`）时，修改或删除其中一个会直接原地覆写或释放该块，导致另一文件 xattr 静默损坏。
 - **`exFAT` `DataLength` 越界截断与 `O_DIRECT` 偏移错位覆写**：导致重挂载后文件大小归零或跨扇区数据错乱。
+- **状态**：均未在本仓库复现；exFAT 那条无法触达。
 
 ---
 
