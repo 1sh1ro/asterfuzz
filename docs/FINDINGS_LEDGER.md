@@ -33,7 +33,7 @@ Asterinas answers are what the guest printed.
 | `L1:panic:partition.rs:divide-by-zero` | GPT entry size 0 and 1024 | no panic | panic | `p06`, `p07` |
 | `L1:panic:partition.rs:unwrap-none` | entry table past the end; device shorter than two sectors | no panic | panic | `p08`, `p09` |
 
-By root cause that is three causes, not seven: a capability advertised that
+By root cause that is five causes, not seven: a capability advertised that
 ext2 does not have (the two `fallocate` rows are the same rule read from both
 sides), two checks in the wrong order (`setxattr`), one namespace not
 recognised (`removexattr`), one missing privilege check (`chown`), and one
