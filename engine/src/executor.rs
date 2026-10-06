@@ -79,6 +79,13 @@ impl QemuCfg {
         if let Ok(s) = std::env::var("ASTERFUZZ_COV_SHM") {
             cfg.cov_shm = PathBuf::from(s);
         }
+        // The ranges file must match the kernel build it filters: symbol
+        // addresses move on every rebuild, and a stale file silently filters
+        // whatever code now lives at the old addresses (the Sep 22 file was
+        // doing exactly that against the Sep 27 kernel).
+        if let Ok(s) = std::env::var("ASTERFUZZ_COV_RANGES") {
+            cfg.cov_ranges = PathBuf::from(s);
+        }
         cfg
     }
 }
