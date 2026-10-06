@@ -89,7 +89,31 @@ fn main() {
             .cloned()
             .unwrap_or_else(|| d.to_string())
     };
-    let iters: u64 = arg("-n", "60").parse().unwrap_or(60);
+    // Two budget units. `-n` is rounds -- the deterministic budget every
+    // published comparison in this repo depends on (equal-round coverage
+    // curves, frozen-corpus A/B replay). `-t` is seconds of wall clock, for
+    // the nightly layer: a scheduled window has a deadline, not a round
+    // count. Only `-t` given lifts the round cap; both given means whichever
+    // runs out first stops the run. The check happens between boots, so the
+    // overshoot is bounded by one exec (a hang is bounded by its timeout).
+    let time_budget: u64 = arg("-t", "0").parse().unwrap_or(0);
+    let iters: u64 = if a.iter().any(|x| x == "-n") {
+        arg("-n", "60").parse().unwrap_or(60)
+    } else if time_budget > 0 {
+        u64::MAX
+    } else {
+        60
+    };
+    let deadline = if time_budget > 0 {
+        Some(Instant::now() + std::time::Duration::from_secs(time_budget))
+    } else {
+        None
+    };
+    let total_disp = if time_budget > 0 {
+        format!("t{}s", time_budget)
+    } else {
+        iters.to_string()
+    };
     let seed: u64 = arg("-seed", "0").parse().unwrap_or(0);
     let table_path = arg("-table", "/home/ubuntu/asterafl/syscalls.txt");
     let seed_dir = arg("-seeds", "/home/ubuntu/asterafl/seeds");
@@ -335,6 +359,15 @@ fn main() {
     keys.insert(pool[0].key());
 
     for i in 0..iters {
+        if let Some(d) = deadline {
+            if Instant::now() >= d {
+                eprintln!(
+                    "[afl] time budget {}s reached after {} boots, stopping",
+                    time_budget, i
+                );
+                break;
+            }
+        }
         // Image first: which filesystem this input runs against is drawn
         // before the program is mutated, and it stays fixed while the
         // program's mutation steps run. Zero means the pristine seed; anything
@@ -473,9 +506,9 @@ fn main() {
         if (i + 1) % 5 == 0 || i + 1 == iters {
             let secs = t0.elapsed().as_secs_f64();
             eprintln!(
-                "[afl] [{:>4}/{}] corpus={} findings={} edges={} hangs={} {:.1}s/exec",
+                "[afl] [{:>4}/{}] t={:.0}s corpus={} findings={} edges={} hangs={} {:.1}s/exec",
                 i + 1,
-                iters,
+                total_disp,
                 state.corpus().count(),
                 dedup.distinct(),
                 seen_edges.len(),
