@@ -333,6 +333,62 @@
       ]
     },
     {
+      "id": "c26-fchmodat-other-owner",
+      "kind": "program",
+      "domain": "permission",
+      "note": "chmod on someone else's file needs owner or CAP_FOWNER",
+      "ops": 2,
+      "file": "cases/c26-fchmodat-other-owner.prog",
+      "sha256": "3a5249e32e4289d7",
+      "summary": [
+        "setresuid(ruid=1000, euid=1000, suid=1000)",
+        "fchmodat(dirfd=-100, path=v2, mode=511)"
+      ]
+    },
+    {
+      "id": "c27-utimensat-other-owner",
+      "kind": "program",
+      "domain": "permission",
+      "note": "utimensat with NULL times on a file you cannot write is EPERM",
+      "ops": 2,
+      "file": "cases/c27-utimensat-other-owner.prog",
+      "sha256": "14351e02ed1879bd",
+      "summary": [
+        "setresuid(ruid=1000, euid=1000, suid=1000)",
+        "utimensat(dirfd=-100, path=v2, times=0, flags=0)"
+      ]
+    },
+    {
+      "id": "c28-sticky-rootdir-denial",
+      "kind": "program",
+      "domain": "permission",
+      "note": "sticky + root-owned dir: uid1000 may not unlink or rmdir inside",
+      "ops": 6,
+      "file": "cases/c28-sticky-rootdir-denial.prog",
+      "sha256": "499fa68f46098812",
+      "summary": [
+        "mkdirat(dirfd=-100, path=v2, mode=1023)",
+        "openat(dirfd=-100, path=v4, flags=66, mode=420)",
+        "mkdirat(dirfd=-100, path=v5, mode=493)",
+        "setresuid(ruid=1000, euid=1000, suid=1000)",
+        "unlinkat(dirfd=-100, path=v6, flags=0)",
+        "unlinkat(dirfd=-100, path=v7, flags=512)"
+      ]
+    },
+    {
+      "id": "c29-sticky-dir-owner-allowed",
+      "kind": "program",
+      "domain": "permission",
+      "note": "control: /d3's owner (uid1000) may unlink another's file in it",
+      "ops": 2,
+      "file": "cases/c29-sticky-dir-owner-allowed.prog",
+      "sha256": "878b9cf82c1176b5",
+      "summary": [
+        "setresuid(ruid=1000, euid=1000, suid=1000)",
+        "unlinkat(dirfd=-100, path=v2, flags=0)"
+      ]
+    },
+    {
       "id": "p01-fallocate-mode0",
       "kind": "program",
       "domain": "fallocate",

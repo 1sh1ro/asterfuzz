@@ -384,6 +384,40 @@ def program_cases():
     c.call("close", [V(fd)])
     out.append(c)
 
+    # -- 26-29: permission-gate probes --------------------------------------
+    # The model already predicts the Linux answer for all four; a guest that
+    # skips the gate answers 0 and the divergence is the finding.  c29 is the
+    # control that keeps c28 honest: the same sticky filesystem where denial
+    # is expected must also allow the directory owner through.
+    c = Case("c26-fchmodat-other-owner", "program", "permission",
+             "chmod on someone else's file needs owner or CAP_FOWNER")
+    c.call("setresuid", [L(UID_USER), L(UID_USER), L(UID_USER)])
+    c.at("fchmodat", "d1/a_other", 0o777)             # want EPERM
+    out.append(c)
+
+    c = Case("c27-utimensat-other-owner", "program", "permission",
+             "utimensat with NULL times on a file you cannot write is EPERM")
+    c.call("setresuid", [L(UID_USER), L(UID_USER), L(UID_USER)])
+    c.at("utimensat", "d1/a_other", L(0), L(0))       # ts=NULL, want EPERM
+    out.append(c)
+
+    c = Case("c28-sticky-rootdir-denial", "program", "permission",
+             "sticky + root-owned dir: uid1000 may not unlink or rmdir inside")
+    c.call("mkdirat", [L(AT_FDCWD), V(c.p("d3/rd")), L(0o1777)], ret=0)
+    fd = c.v("fd", 1)
+    c.at("openat", "d3/rd/f", O_CREAT | O_RDWR, 0o644, ret=fd)
+    c.call("mkdirat", [L(AT_FDCWD), V(c.p("d3/rd/e")), L(0o755)], ret=0)
+    c.call("setresuid", [L(UID_USER), L(UID_USER), L(UID_USER)])
+    c.at("unlinkat", "d3/rd/f", 0)                    # want EPERM
+    c.at("unlinkat", "d3/rd/e", AT_REMOVEDIR)         # want EPERM
+    out.append(c)
+
+    c = Case("c29-sticky-dir-owner-allowed", "program", "permission",
+             "control: /d3's owner (uid1000) may unlink another's file in it")
+    c.call("setresuid", [L(UID_USER), L(UID_USER), L(UID_USER)])
+    c.at("unlinkat", "d3/s2", 0)                      # want 0
+    out.append(c)
+
     return out
 
 
