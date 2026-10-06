@@ -122,7 +122,7 @@ UAF/越界/野指针——syzkaller 赖以为生的 **KASAN 类判据在星绽�
 
 ## 三、能测出什么 bug
 
-### 3.1 已确认的内核 bug
+### 3.1 已确认的内核 bug（7 个问题域、11 条签名，全部带复现与 Linux 对照）
 
 | 类别 | bug | 判定层 | 产出 |
 |---|---|---|---|
@@ -130,7 +130,18 @@ UAF/越界/野指针——syzkaller 赖以为生的 **KASAN 类判据在星绽�
 | errno 翻译 / 能力虚报 | `fallocate` mode 0 返回**成功却没有真正预分配**（Linux 答 `ENOTSUP` 95）；反向的 mode 3 `PUNCH_HOLE｜KEEP_SIZE` 被拒（Linux 成功）。同一规则的两面 | L2+L3 | issue 文档 |
 | 语义顺序 | xattr 名字校验先于路径解析（顺序反了）+ 补丁 | L2/L3 | issue 文档 + **补丁** |
 | POSIX ACL | `removexattr` 对 ACL 名字报错，Linux 答成功 | L2 | issue 文档 |
-| 权限校验缺失 | 非特权用户 `chown` 改属主返回成功，Linux 答 `EPERM` | L2 | issue 文档 |
+| 权限校验缺失 | setattr 家族缺属主门：非特权用户 `chown` 改属主、`fchmodat` 改他人文件模式、`utimensat` 伪造他人文件时间戳，全部返回成功（Linux 各答 `EPERM`/`EPERM`/`EACCES`） | L2 | chown 有 issue 文档，其余 canary 钉住 |
+| 权限 errno 错误 | root 属主 sticky 目录里的 `unlink`/`rmdir`，guest 拒绝但答 `EACCES`，Linux 答 `EPERM` | L2 | canary 钉住 |
+| 挂载健壮性 | ext2 根 inode 被删（`links_count=0`）时挂载路径 panic（VFS 适配层 `unwrap()`，上游 #3866），Linux 报可恢复错误 | L1 | canary 钉住（一维镜像变异一步可达） |
+
+后四条签名不是战役自己撞到的，而是把人工审计点名的"面内可达"缺口编码
+成 canary 用例、由模型按 Linux 语义做预测、再由 guest 实测裁决的验证
+轮产物：四条复现，一条证伪——审计认为 sticky 位完全没查、任意用户可删
+root 的文件，实测 guest 拒绝了这两个操作，只是 errno 错了。`utimensat`
+的对照还纠了我们自己一次：`times=NULL` 时 Linux 走写权限路径答
+`EACCES` 而非 `EPERM`，模型的属主检查对这个形态也是错的，已记入修正。
+完整口径见 `docs/FINDINGS_LEDGER.md`（可复现 / 只是声称 / 已撤回，三者
+分开）。
 
 
 ### 3.2 覆盖率与质量数字
@@ -144,7 +155,7 @@ UAF/越界/野指针——syzkaller 赖以为生的 **KASAN 类判据在星绽�
 - **信噪比**：一次模型修正消除 99 个假发现；fallocate 的 128 格
   Linux 实测矩阵全绿作为回归（已随修正后的模型部署到运行环境）。
   **判定层的输出是可解释、可复现的**（冻结语料重放，同输入同判决）。
-- **组件穿透力**：仅 `block` 组件 26 个 panic 位点已命中 4 个。
+- **组件穿透力**：仅 `block` 组件 26 个 panic 位点已命中 4 个，ext2 挂载路径另有 1 个（上游 #3866）。
 
 
 ---
@@ -260,7 +271,7 @@ commit 绑定——**运行是"继续"而不是"重来"**，每晚的探索在�
 
 | 指标 | 基线 | 目标 |
 |---|---|---|
-| 确认内核 bug | 7 实例 / 5 问题域（5 issue + 1 补丁） | 持续产出，每 issue 带复现、重验与 Linux 对照 |
+| 确认内核 bug | 11 条签名 / 7 问题域（5 issue + 1 补丁，其余 canary 钉住） | 持续产出，每条带复现、重验与 Linux 对照 |
 | 边并集（400 轮） | 3538 | 随 syscall 扩展单调上升 |
 | 错误路径占比（非成功调用） | 67.2% | 维持 ≥60% |
 | panic 位点命中 | block 组件 4/26 | 全仓清单建立后按组件跟踪 |

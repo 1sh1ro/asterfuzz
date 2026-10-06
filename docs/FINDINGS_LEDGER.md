@@ -19,7 +19,7 @@ Everything in the second group was previously presented in the first.
 
 ## 1. Reproduced: divergences pinned by the canary
 
-Seven signatures, all re-runnable with `tools/canary.py`. Linux answers were
+Eleven signatures, all re-runnable with `tools/canary.py`. Linux answers were
 measured on the fuzzing host against the same seed image as uid 1000; the
 Asterinas answers are what the guest printed.
 
@@ -30,14 +30,33 @@ Asterinas answers are what the guest printed.
 | `setxattr:95:2` | a missing path with an unprefixed name reports the *name's* problem | 2 | 95 | `p03-setxattr-order` |
 | `removexattr:22:0` | removing a POSIX ACL that was never set is an error | 0 | 22 | `p04-removexattr-acl` |
 | `chown:0:1` | an unprivileged user changes a file's owner | 1 | 0 | `c16-chown-other-file-as-user` |
+| `fchmodat:0:1` | an unprivileged user changes another user's file's mode | 1 | 0 | `c26-fchmodat-other-owner` |
+| `utimensat:0:1` | timestamps on a file the caller cannot write are forged | 13 | 0 | `c27-utimensat-other-owner` |
+| `unlinkat:13:1` | sticky-directory denial answers EACCES instead of EPERM | 1 | 13 | `c28-sticky-rootdir-denial` |
 | `L1:panic:partition.rs:divide-by-zero` | GPT entry size 0 and 1024 | no panic | panic | `p06`, `p07` |
 | `L1:panic:partition.rs:unwrap-none` | entry table past the end; device shorter than two sectors | no panic | panic | `p08`, `p09` |
+| `L1:panic:fs.rs:unwrap-none` | a deleted root inode panics the mount (VFS adapter `unwrap()`) | no panic | panic | `p11-ext2-root-inode-deleted` |
 
-By root cause that is five causes, not seven: a capability advertised that
+By root cause that is seven causes, not eleven: a capability advertised that
 ext2 does not have (the two `fallocate` rows are the same rule read from both
 sides), two checks in the wrong order (`setxattr`), one namespace not
-recognised (`removexattr`), one missing privilege check (`chown`), and one
-parser with no bounds checking (both GPT panics).
+recognised (`removexattr`), missing ownership gates across the setattr
+family (`chown`, `fchmodat`, `utimensat`), one parser with no bounds
+checking (both GPT panics), one denial that exists but answers the wrong
+errno (sticky `unlink`/`rmdir`), and one `unwrap()` at the VFS boundary that
+turns a recoverable mount error into a panic (upstream carries this as
+#3866).
+
+Provenance splits the table in two. The first five rows were found by the
+run itself; the last four were not found by the fuzzer — they were encoded
+from a manual audit's list of surface-reachable gaps, written as canary
+cases whose model half predicts the Linux answer, and the three-way check
+then settled each claim on its own: four reproduced, and one was refuted —
+the audit claimed sticky was not checked at all and any user could delete
+root's files; the guest denies both operations and merely answers the wrong
+errno. The `utimensat` control also corrected *us*: with `times=NULL` Linux
+answers EACCES (the write-permission path), not EPERM, so the model's owner
+check was wrong for that shape and is being fixed under the same entry.
 
 How each was reached matters, because it decides what the run can find on
 its own:
