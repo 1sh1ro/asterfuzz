@@ -45,15 +45,24 @@ use mutator::SysMutator;
 use oracle::{Dedup, Finding, Oracle};
 use syscalls::SysTable;
 
-/// Coverage map width in bytes.
+/// Coverage map width, in edges.
 ///
-/// The plugin's bitmap is `config.MAP_SIZE * 8` bytes, and the Python run
-/// reads exactly that (`shm.read_bytes()[:config.MAP_SIZE * 8]`). Reading only
-/// the first 65536 bytes sees one eighth of the map -- which is why an early
-/// run reported a frozen 294 edges against the Python run's 2366, the
-/// ratio being almost exactly 8. The whole map has to be observed or the
-/// feedback is blind to seven eighths of what the guest executes.
-const MAP_SIZE: usize = 65536 * 8;
+/// The plugin's shared map is `config.MAP_SIZE` u64 counters, one per edge,
+/// `config.MAP_SIZE * 8` bytes in total; the Python run reads exactly that
+/// (`shm.read_bytes()[:config.MAP_SIZE * 8]`). Reading only the first 65536
+/// bytes sees one eighth of the map -- which is why an early run reported a
+/// frozen 294 edges against the Python run's 2366, the ratio being almost
+/// exactly 8. The whole map has to be observed or the feedback is blind to
+/// seven eighths of what the guest executes.
+///
+/// The unit is the u64 slot, not the byte. Counting nonzero *bytes* -- as
+/// `absorb` and the observer both used to -- treats one counter as up to
+/// eight "edges": an edge hit 300 times in one boot contributes its low byte
+/// and its next byte, and the 400-run's 3538 was really 3131 edges plus 407
+/// hot-counter high bytes. Slot-granularity also gives the feedback one
+/// entry per edge, so a counter crossing 256 stops looking like a brand-new
+/// transition.
+const EDGE_SLOTS: usize = 65536;
 
 /// Load the seed corpus: programs the Python side already found interesting,
 /// one serialized program per file.
@@ -200,7 +209,7 @@ fn main() {
     // so its handle resolves against this tuple.
     let mut obs_tuple = tuple_list!(StdMapObserver::from_ownedref(
         "edges",
-        OwnedMutSlice::from(vec![0u8; MAP_SIZE]),
+        OwnedMutSlice::from(vec![0u8; EDGE_SLOTS]),
     ));
     let mut feedback = MaxMapFeedback::new(&obs_tuple.0);
 
@@ -260,8 +269,8 @@ fn main() {
     let mut seen_edges: HashSet<u32> = HashSet::new();
     let absorb = |edges: Option<&[u8]>, seen: &mut HashSet<u32>| {
         if let Some(e) = edges {
-            for (i, v) in e.iter().enumerate().take(MAP_SIZE) {
-                if *v != 0 {
+            for (i, w) in e.chunks_exact(8).enumerate().take(EDGE_SLOTS) {
+                if w.iter().any(|&b| b != 0) {
                     seen.insert(i as u32);
                 }
             }
@@ -526,16 +535,22 @@ fn main() {
     }
 }
 
-/// Pick a parent. Later entries are the ones that found coverage recently, so
-/// bias toward the tail -- a cheap stand-in for an energy schedule that does not
-/// need the full scheduler machinery for a corpus this size.
+/// Pick a parent.
+///
+/// Half the draws are uniform over the whole pool, half favor the tail --
+/// later entries are the ones that found coverage recently. Tail-only froze
+/// everything outside the last four slots: the window slides as the pool
+/// grows, so early entries were revisited only while they were still in it,
+/// and once the pool passed ~20 the twelve seeds -- the most diverse inputs
+/// in the pool, twenty-odd syscalls each across different syscall families
+/// -- were never a parent again. The second half of a run then re-rolled a
+/// dozen near-clones while coverage sat still.
 fn pick(pool: &[SysInput], rng: &mut StdRng) -> (usize, SysInput) {
-    if pool.len() <= 4 {
-        let i = rng.random_range(0..pool.len());
-        return (i, pool[i].clone());
-    }
-    let tail = pool.len() - 4;
-    let i = tail + rng.random_range(0..4);
+    let i = if pool.len() <= 4 || rng.random_bool(0.5) {
+        rng.random_range(0..pool.len())
+    } else {
+        pool.len() - 4 + rng.random_range(0..4)
+    };
     (i, pool[i].clone())
 }
 
@@ -550,19 +565,21 @@ fn load_edges(obs: &mut StdMapObserver<'_, u8, false>, edges: Option<&[u8]>) {
     match edges {
         None => for d in it.by_ref() { *d = 0; },
         Some(e) => {
-            let n = e.len().min(MAP_SIZE);
-            // Binarize on the way in. The plugin's counters reset every boot,
-            // so a raw count is a sample of "how many times this boot", and
-            // MaxMapFeedback then calls an input novel because a familiar edge
-            // was hit one more time than some earlier boot happened to -- the
-            // demo run kept 8 of 8 inputs on that noise, 6 of them with zero
-            // new slots, and the main run grew its corpus to 358 on a
-            // coverage curve that barely moved. Clamping to "hit or not" turns
-            // the feedback into AFL-stable novelty: an input is kept exactly
-            // when it reached a transition nothing had reached before. The raw
-            // counts still go to disk with the per-input .edges dump for anyone
-            // who wants the intensities back.
-            for (d, s) in it.by_ref().zip(e[..n].iter()) { *d = (*s != 0) as u8; }
+            // One observer entry per u64 counter slot, binarized. The plugin's
+            // counters reset every boot, so a raw count is a sample of "how
+            // many times this boot", and MaxMapFeedback then calls an input
+            // novel because a familiar edge was hit one more time than some
+            // earlier boot happened to -- the demo run kept 8 of 8 inputs on
+            // that noise, 6 of them with zero new slots, and the main run
+            // grew its corpus to 358 on a coverage curve that barely moved.
+            // Clamping to "hit or not" turns the feedback into AFL-stable
+            // novelty: an input is kept exactly when it reached a transition
+            // nothing had reached before. The raw counts still go to disk
+            // with the per-input .edges dump for anyone who wants the
+            // intensities back.
+            for (d, w) in it.by_ref().zip(e.chunks_exact(8)).take(EDGE_SLOTS) {
+                *d = w.iter().any(|&b| b != 0) as u8;
+            }
             for d in it { *d = 0; }
         }
     }
