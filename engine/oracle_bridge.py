@@ -5,7 +5,7 @@ model + oracle the Python run uses, and prints the findings as a flat JSON
 array on stdout. Nothing else: the Rust side treats a non-zero exit or an
 unparseable line as "no findings", so this must stay quiet on the happy path.
 
-    python3 _oracle_bridge.py <prog> <console> [timed_out] [dur]
+    python3 _oracle_bridge.py <prog> <console> [timed_out] [dur] [image] [dirty]
 
 `timed_out` is the word "1" when `timeout` had to kill QEMU, and `dur` is the
 boot's wall-clock duration in seconds (optional). Both matter: a killed boot's
@@ -13,6 +13,13 @@ serial log stops mid-op-list, so every op after the kill is skipped rather than
 judged, and its filesystem dump describes a filesystem that was never unmounted.
 Getting that wrong turns every hang into a flood of phantom integrity findings.
 `dur` is what lets `check` catch a hang even when the exit code was lost.
+
+`image` is the file the guest actually mounted this boot and `dirty` is "1"
+when it was a perturbed fixture (both optional; the engine always sends them
+since the 5-argument form could not tell a dirty round from a clean one). On
+a dirty image the model parses the same damaged bytes only partially, so the
+call runs with strict_image=False -- L1 and the kernel-view preservation
+check still fire, the per-op errno matrix does not.
 """
 import json
 import sys
@@ -23,13 +30,21 @@ from asterfuzz import config, model as M, oracle as OR, program as P
 
 
 def main(argv):
-    if len(argv) not in (3, 4, 5):
+    if len(argv) not in (3, 4, 5, 6, 7):
         sys.stderr.write(
-            "usage: _oracle_bridge.py <prog> <console> [timed_out] [dur]\n")
+            "usage: _oracle_bridge.py <prog> <console> [timed_out] [dur]"
+            " [image] [dirty]\n")
         return 2
 
     timed_out = len(argv) >= 4 and argv[3] == "1"
-    dur = float(argv[4]) if len(argv) == 5 and argv[4] not in ("", "-") else None
+    dur = float(argv[4]) if len(argv) >= 5 and argv[4] not in ("", "-") else None
+    image = None
+    if len(argv) >= 6 and argv[5] not in ("", "-"):
+        try:
+            image = open(argv[5], "rb").read()
+        except OSError as e:
+            sys.stderr.write("unreadable image %s: %s\n" % (argv[5], e))
+    dirty = len(argv) >= 7 and argv[6] == "1"
     blob = open(argv[1], "rb").read()
     console = open(argv[2], "r", errors="replace").read()
 
@@ -40,7 +55,11 @@ def main(argv):
         sys.stderr.write("unparseable program: %s\n" % e)
         return 0
 
-    seed = M.tree_from_image(config.SEED_IMAGE.read_bytes())
+    # Judge against the bytes the guest actually mounted. A dirty image still
+    # gets a model tree -- parser declines are a model limitation, not a
+    # crash -- but the errno matrix is skipped for that round.
+    seed = M.tree_from_image(image if image is not None
+                             else config.SEED_IMAGE.read_bytes())
     replay = M.SysReplay(prog, seed).replay()
 
     out = OR.check(
@@ -51,11 +70,11 @@ def main(argv):
         # 'syscalls'`.
         prog,
         replay,
-        # The Rust engine re-stages the pristine seed image before every run,
-        # so L2 and the model-derived half of L3 are sound here. (The Python
-        # run passes False on rounds where the sidecar perturbed the
-        # image.)
-        strict_image=True,
+        # The engine re-stages the pristine seed image before every clean
+        # round, so L2 and the model-derived half of L3 are sound there; on
+        # a dirty fixture they are not, and the Python run makes the same
+        # call (strict_image = not dirty).
+        strict_image=image is None or not dirty,
         dur=dur,
         timeout_s=config.BOOT_TIMEOUT_S,
         timed_out=timed_out,
