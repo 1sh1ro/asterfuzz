@@ -389,6 +389,19 @@
       ]
     },
     {
+      "id": "p11-ext2-root-inode-deleted",
+      "kind": "image",
+      "domain": "block",
+      "note": "CONFIRMED: root inode with links_count=0 panics mount (fs.rs unwrap, upstream #3866)",
+      "ops": 0,
+      "file": null,
+      "sha256": null,
+      "image_recipe": {
+        "kind": "seed_poke"
+      },
+      "summary": "seed with inode 2 i_links_count zeroed"
+    },
+    {
       "id": "p01-fallocate-mode0",
       "kind": "program",
       "domain": "fallocate",

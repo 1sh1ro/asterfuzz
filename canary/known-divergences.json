@@ -7,51 +7,103 @@
     {
       "sig": "L1:panic:partition.rs:divide-by-zero",
       "status": "open",
-      "cases": ["p06-gpt-zero-entry-size", "p07-gpt-huge-entry-size"],
+      "cases": [
+        "p06-gpt-zero-entry-size",
+        "p07-gpt-huge-entry-size"
+      ],
       "note": "The GPT entry walk divides by size_of_partition_entry without checking it: p06 sets it to 0, p07 sets it to 1024 which collapses the computed stride. Linux reports a failed partition table for both.",
       "issue": "docs/github_issue_gpt_partition_parse_panics.md"
     },
     {
       "sig": "L1:panic:partition.rs:unwrap-none",
       "status": "open",
-      "cases": ["p08-gpt-entry-lba-out-of-range", "p09-tiny-device"],
+      "cases": [
+        "p08-gpt-entry-lba-out-of-range",
+        "p09-tiny-device"
+      ],
       "note": "Two reads whose failure is unwrapped: p09 points the parser at a device shorter than two sectors, so even the header read fails; p08 sets partition_entry_lba to 0x00FFFFF0, putting the entry table past the end of the device. Linux attaches the device and reports a failed partition table for both.",
       "issue": "docs/github_issue_gpt_partition_parse_panics.md"
     },
     {
       "sig": "fallocate:0:95",
       "status": "open",
-      "cases": ["p01-fallocate-mode0"],
+      "cases": [
+        "p01-fallocate-mode0"
+      ],
       "note": "fallocate(fd, 0, 0, 4096) reports success on ext2 without reserving anything, where Linux answers EOPNOTSUPP. Both sides confirmed on the loop-mounted seed image.",
       "issue": "docs/github_issue_fallocate_returns_success_on_ext2.md"
     },
     {
       "sig": "fallocate:95:0",
       "status": "open",
-      "cases": ["c24-fallocate-punch"],
+      "cases": [
+        "c24-fallocate-punch"
+      ],
       "note": "The mirror image: fallocate(fd, PUNCH_HOLE|KEEP_SIZE, 0, 4096) answers EOPNOTSUPP where Linux succeeds. Mode 3 is the one mode the generic path can carry out on ext2.",
       "issue": "docs/github_issue_fallocate_returns_success_on_ext2.md"
     },
     {
       "sig": "setxattr:95:2",
       "status": "open",
-      "cases": ["p03-setxattr-order"],
+      "cases": [
+        "p03-setxattr-order"
+      ],
       "note": "The *xattr calls judge the attribute name before resolving the path. Linux resolves the dentry first, so a missing path is ENOENT whatever the name is. Asterinas parses the name first, so a name with no namespace answers EOPNOTSUPP (95) for a file that is not there, where Linux answers ENOENT (2). The case carries both directions plus a control, because only the mixed shape diverges: missing path with a legal name is 2 on both sides, and an existing path with a namespace-less name is 95 on both sides.",
       "issue": "docs/github_issue_xattr_name_before_path.md"
     },
     {
       "sig": "removexattr:22:0",
       "status": "open",
-      "cases": ["p04-removexattr-acl"],
+      "cases": [
+        "p04-removexattr-acl"
+      ],
       "note": "Removing a POSIX ACL name that was never set answers EINVAL (22) where Linux succeeds. Linux intercepts system.posix_acl_access and system.posix_acl_default before namespace dispatch, so 'make sure no ACL is set here' is already true and removing one succeeds even when none was set. Asterinas routes both through the generic system.* path and the ext2 prefix strip fails. Measured on both sides: Linux 0, Asterinas 22, for both ACL names.",
       "issue": "docs/github_issue_removexattr_posix_acl_name.md"
     },
     {
       "sig": "chown:0:1",
       "status": "open",
-      "cases": ["c16-chown-other-file-as-user"],
+      "cases": [
+        "c16-chown-other-file-as-user"
+      ],
       "note": "After setresuid(1000,1000,1000), chown(d1/a_rw, 1001, 1001) reports success where Linux reports EPERM. The file is owned by uid 1000, so this is not even the 'change someone else's file' case -- an unprivileged user handing their own file to another uid succeeds. Measured on both sides: Linux 1, Asterinas 0.",
       "issue": "docs/github_issue_chown_without_privilege.md"
+    },
+    {
+      "sig": "fchmodat:0:1",
+      "status": "open",
+      "cases": [
+        "c26-fchmodat-other-owner"
+      ],
+      "note": "After setresuid(1000,1000,1000), fchmodat(d1/a_other, 0777) reports success where Linux reports EPERM: mode changes require the owner or CAP_FOWNER, and d1/a_other is owned by uid 1001. Measured on both sides: Linux 1, Asterinas 0. Found by encoding the audit's permission-gap list as canary cases; same root cause as chown:0:1 (missing ownership gate on the setattr family).",
+      "issue": ""
+    },
+    {
+      "sig": "utimensat:0:1",
+      "status": "open",
+      "cases": [
+        "c27-utimensat-other-owner"
+      ],
+      "note": "After setresuid(1000,1000,1000), utimensat(d1/a_other, times=NULL, 0) reports success where Linux reports EACCES (13): NULL times means 'set to now', gated on write access, and a 0644 file owned by uid 1001 gives uid 1000 none. Timestamps on someone else's file can be forged. Two reductions pending: the model predicted EPERM where Linux answers EACCES for this call shape (NULL times go through the write-permission path, not the owner path), and the guest's issue document is not yet written. Measured on both sides: Linux 13, Asterinas 0.",
+      "issue": ""
+    },
+    {
+      "sig": "unlinkat:13:1",
+      "status": "open",
+      "cases": [
+        "c28-sticky-rootdir-denial"
+      ],
+      "note": "unlink and rmdir inside a root-owned sticky directory answer EACCES (13) where Linux answers EPERM (1). The manual audit claimed the sticky check is missing entirely and any user can delete root's files; that does not reproduce on this build -- the guest denies both operations -- but the errno is wrong. The control case c29 confirms the same guest lets /d3's owner unlink someone else's file in it, as Linux does. An open follow-up distinguishes 'sticky denial with the wrong errno' from 'unlink checking write permission on the file instead of the directory': as root, create a non-sticky world-writable directory holding a root-owned file, then unlink it as uid 1000 -- Linux allows that, and the guest's answer decides.",
+      "issue": ""
+    },
+    {
+      "sig": "L1:panic:fs.rs:unwrap-none",
+      "status": "open",
+      "cases": [
+        "p11-ext2-root-inode-deleted"
+      ],
+      "note": "An ext2 image whose root inode has link_count == 0 panics the guest at mount: InodeDesc::try_from answers ESTALE ('inode has been deleted') and the VFS adapter's root_inode() unwrap() has no way to propagate it. Reproduced with one debugfs command (sif <2> links_count 0) against the seed image, exit code 65. This is the manually audited bug that upstream already carries as #3866; the image mutator pokes inode fields directly, so a structurally-aimed poke at inode 2's link count is inside its aim. One engine caveat: frozen fixtures are screened for mountability before a run, so the engine's fixture path can quietly discard such an image instead of reporting the panic -- the Python image mutator, which boots mutated images in-run, is the path that reports it. The write-up lives upstream; the local note is the record.",
+      "issue": ""
     }
   ]
 }

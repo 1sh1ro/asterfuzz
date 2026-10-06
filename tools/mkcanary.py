@@ -418,6 +418,17 @@ def program_cases():
     c.at("unlinkat", "d3/s2", 0)                      # want 0
     out.append(c)
 
+    # P10: the audited upstream #3866, one struct field away from the seed.
+    # The ext2 core answers ESTALE for a deleted root inode; the VFS
+    # adapter's infallible root_inode() unwrap() turns that into a panic
+    # before the first syscall runs.
+    c = Case("p11-ext2-root-inode-deleted", "image", "block",
+             "CONFIRMED: root inode with links_count=0 panics mount "
+             "(fs.rs unwrap, upstream #3866)")
+    c.image_note = "seed with inode 2 i_links_count zeroed"
+    c.recipe = {"kind": "seed_poke"}
+    out.append(c)
+
     return out
 
 
@@ -567,6 +578,32 @@ def gpt_header(size_of_entry, nr_entries, entry_lba, disk_bytes=8 << 20):
     return bytes(img)
 
 
+def seed_poke_root_inode_deleted(seed_bytes):
+    """The seed image with inode 2's link count zeroed.
+
+    ext2 inode numbers are 1-based and inode 2 is the root. Zeroing
+    i_links_count is exactly what a delete does, so the next mount resolves
+    the root inode to ESTALE -- upstream #3866's trigger, reached by one
+    struct field instead of a hand-built image. The layout walk is the
+    on-disk contract (superblock at 1024, group descriptors in the block
+    after the first data block, i_links_count at offset 26 of the raw
+    inode), so it stays correct for any block size or inode size the seed
+    is built with.
+    """
+    if seed_bytes is None:
+        raise ValueError("seed_poke needs a seed image")
+    buf = bytearray(seed_bytes)
+    sb = 1024
+    block_size = 1024 << int.from_bytes(buf[sb + 24:sb + 28], "little")
+    inode_size = int.from_bytes(buf[sb + 88:sb + 90], "little") or 128
+    first_data_block = int.from_bytes(buf[sb + 20:sb + 24], "little")
+    gd = (first_data_block + 1) * block_size       # group 0's descriptor
+    inode_table = int.from_bytes(buf[gd + 8:gd + 12], "little") * block_size
+    off = inode_table + inode_size * (2 - 1)
+    buf[off + 26:off + 28] = b"\x00\x00"           # i_links_count = 0
+    return bytes(buf)
+
+
 def build_image(rec, seed_bytes):
     """Materialise an image case from its recorded recipe.
 
@@ -587,6 +624,8 @@ def build_image(rec, seed_bytes):
         if seed_bytes is None:
             raise ValueError("case %s needs a seed image" % rec["id"])
         return seed_bytes
+    if kind == "seed_poke":
+        return seed_poke_root_inode_deleted(seed_bytes)
     raise ValueError("unknown image recipe %r" % kind)
 
 
