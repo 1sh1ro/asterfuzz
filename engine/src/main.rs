@@ -509,6 +509,7 @@ fn main() {
                 "[afl] [{:>4}/{}] t={:.0}s corpus={} findings={} edges={} hangs={} {:.1}s/exec",
                 i + 1,
                 total_disp,
+                secs,
                 state.corpus().count(),
                 dedup.distinct(),
                 seen_edges.len(),
