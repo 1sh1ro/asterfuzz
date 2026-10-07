@@ -277,6 +277,29 @@ fn main() {
         }
     };
 
+    // Function-level coverage: one bit per range of the ranges file, i.e. per
+    // symbol-sized chunk of FS code, accumulated across every boot.
+    //
+    // This is the number with a denominator. The edge bitmap counts hashed
+    // slots, so its nonzero count is not a coverage fraction and cannot be
+    // divided by anything; ranges are not hashed, so hit/total is a rate over
+    // code the kernel actually contains. Ranges counted as executed means the
+    // plugin saw a TB start inside them, so this is code coverage, not edge
+    // coverage -- the same thing hydra's cov_functions.py reports.
+    let mut seen_ranges: HashSet<u32> = HashSet::new();
+    let mut ranges_total: usize = 0;
+    let absorb_ranges = |ranges: Option<&[u8]>, seen: &mut HashSet<u32>, total: &mut usize| {
+        if let Some(b) = ranges {
+            let n = b.len() / 8;
+            *total = (*total).max(n);
+            for (i, w) in b.chunks_exact(8).enumerate() {
+                if w.iter().any(|&c| c != 0) {
+                    seen.insert(i as u32);
+                }
+            }
+        }
+    };
+
     // Evaluate the seeds first: they are the inputs most likely to produce
     // coverage the fuzzer has never seen, and running them through the loop
     // means the feedback starts with a real novelty history instead of zeros.
@@ -307,6 +330,7 @@ fn main() {
         load_edges(&mut obs_tuple.0, r.edges.as_deref());
         let before = seen_edges.len();
         absorb(r.edges.as_deref(), &mut seen_edges);
+        absorb_ranges(r.ranges.as_deref(), &mut seen_ranges, &mut ranges_total);
         let interesting = feedback
             .is_interesting(
                 &mut state,
@@ -429,6 +453,7 @@ fn main() {
         load_edges(&mut obs_tuple.0, r.edges.as_deref());
         let before = seen_edges.len();
         absorb(r.edges.as_deref(), &mut seen_edges);
+        absorb_ranges(r.ranges.as_deref(), &mut seen_ranges, &mut ranges_total);
         let gained = seen_edges.len() - before;
 
         let interesting = feedback
@@ -525,11 +550,42 @@ fn main() {
                 hangs,
                 secs / (i + 1) as f64
             );
+            if ranges_total > 0 {
+                eprintln!(
+                    "[afl]           fncov {}/{} = {:.1}%",
+                    seen_ranges.len(),
+                    ranges_total,
+                    100.0 * seen_ranges.len() as f64 / ranges_total as f64
+                );
+            }
         }
     }
 
     eprintln!("\n[afl] done: boots={} corpus={} distinct_findings={}",
         exec.boots, state.corpus().count(), dedup.distinct());
+    if ranges_total > 0 {
+        eprintln!(
+            "[afl] function coverage: {}/{} ranges executed = {:.2}%",
+            seen_ranges.len(),
+            ranges_total,
+            100.0 * seen_ranges.len() as f64 / ranges_total as f64
+        );
+        // Per-range hits, so the misses can be attributed to symbols the way
+        // hydra's cov_functions.py does: sort ascending and hand the file to
+        // whatever reads it.
+        let mut bytes = Vec::with_capacity(8 * seen_ranges.len());
+        for i in 0..ranges_total as u32 {
+            if seen_ranges.contains(&i) {
+                bytes.extend_from_slice(&1u64.to_le_bytes());
+            } else {
+                bytes.extend_from_slice(&0u64.to_le_bytes());
+            }
+        }
+        let _ = std::fs::write(
+            std::path::Path::new(&out_dir).join("fncov.rng"),
+            bytes,
+        );
+    }
     for (k, v) in dedup.counts() {
         eprintln!("      {k}  x{v}");
     }

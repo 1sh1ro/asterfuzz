@@ -93,6 +93,10 @@ impl QemuCfg {
 /// What one guest run produced.
 pub struct RunResult {
     pub edges: Option<Vec<u8>>,
+    /// One u64 counter per entry of the plugin's ranges file, in file order.
+    /// Not hashed, so a nonzero entry means "this range executed" with no
+    /// aliasing -- the only coverage signal in the run that has a denominator.
+    pub ranges: Option<Vec<u8>>,
     pub console: String,
     /// `timeout` exited 124, i.e. the guest had to be killed. This is the only
     /// trustworthy hang signal: wall-clock alone cannot separate a killed boot
@@ -161,6 +165,9 @@ impl QemuExec {
         let _ = std::fs::remove_file(&self.cfg.console);
         if self.use_cov {
             let _ = std::fs::remove_file(&self.cfg.cov_shm);
+            let mut r = self.cfg.cov_shm.clone();
+            r.set_extension("rng");
+            let _ = std::fs::remove_file(&r);
         }
 
         let args = self.qemu_args();
@@ -242,7 +249,25 @@ impl QemuExec {
         } else {
             None
         };
-        Ok(RunResult { edges, console, timed_out, dur })
+        // The same plugin writes a second file next to the bitmap: one u64
+        // counter per entry of the ranges file, i.e. per symbol-sized chunk
+        // of FS code. That is what makes a coverage percentage possible --
+        // the edge bitmap is a hash, so its nonzero count has no denominator
+        // to divide by (see the EDGE_SLOTS note in main.rs). Ranges are not
+        // hashed, so `hit / ranges_total` is a real fraction, and hydra's
+        // cov_functions.py attributes the misses back to symbols the same way.
+        let rng_path = {
+            let p = self.cfg.cov_shm.as_os_str().to_os_string();
+            let mut q = std::path::PathBuf::from(&p);
+            q.set_extension("rng");
+            q
+        };
+        let ranges = if self.use_cov && rng_path.exists() {
+            std::fs::read(&rng_path).ok()
+        } else {
+            None
+        };
+        Ok(RunResult { edges, ranges, console, timed_out, dur })
     }
 
     fn qemu_args(&self) -> Vec<String> {
