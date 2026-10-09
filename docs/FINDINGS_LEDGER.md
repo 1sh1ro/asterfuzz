@@ -77,22 +77,62 @@ its own:
 
 ## 1a. Measured under the corrected harness
 
-After the environment defect recorded in §2 was found and fixed, a fresh run
-produced the following **without any canary input**, each as a model-vs-guest
-errno divergence:
+After the environment defect recorded in §2 was found and fixed, the fuzzer
+independently rediscovered **five** audited bugs. Independently means no canary
+input: the shape was assembled by mutation and the divergence was found by the
+model-vs-guest errno comparison alone.
 
-| dedup | model | guest | what it means |
-|---|---|---|---|
-| `removexattr:0:22` | 0 | 22 | removing a never-set POSIX ACL name — the audited bug |
-| `fallocate:0:95` | 0 | 95 | mode 0 reports success where Linux answers `ENOTSUP` |
-| `fallocate:95:0` | 95 | 0 | the mirror: mode 3 `PUNCH_HOLE\|KEEP_SIZE` refused |
-| `chown:1:0` | 1 | 0 | unprivileged owner change returns success |
+| dedup | model | guest | matching canary | run_real (blind) | ctl_blind (blind) | run_cov (coverage) |
+|---|---|---|---|---|---|---|
+| `setxattr:2:95` | 2 (`ENOENT`) | 95 (`EOPNOTSUPP`) | `p03-setxattr-order` | 23 | 6 | 69 |
+| `removexattr:0:22` | 0 | 22 (`EINVAL`) | `p04-removexattr-acl` | 14 | 4 | 6 |
+| `fallocate:0:95` | 0 | 95 (`EOPNOTSUPP`) | `p01-fallocate-mode0` | 7 | 4 | 0 |
+| `fallocate:95:0` | 95 | 0 | `c24-fallocate-punch` | 13 | 3 | 4 |
+| `chown:1:0` | 1 (`EPERM`) | 0 | `c16-chown-as-user` | 9 | 1 | 4 |
+
+Counts are how many times each signature was reported, not distinct testcases.
+
+Shapes were checked against the cases rather than assumed, because a signature
+that matches while the shape does not would be a coincidence:
+
+* **`setxattr:2:95`** — the xattr name is `noDotName` in 64 of 69 occurrences
+  (no dot, so no namespace prefix) and the path is `d1/does_not_exist` in 42,
+  at `op0` with no preceding state. That is `p03-setxattr-order` exactly:
+  Linux resolves the path and answers `ENOENT`, Asterinas judges the name first
+  and answers `EOPNOTSUPP`.
+* **`chown:1:0`** — the program is `setresuid(1000,1000,1000)`,
+  `chown(d1/a_rw, 1001, 1001)`, `chown(...)`, `setresuid(0,0,0)`. Identical to
+  `c16-chown-other-file-as-user`, including the drop and the restore.
 
 Both directions of the `fallocate` rule and the `chown` ownership gap were
-reached by mutation alone. That retires an earlier reading of this file: the
+reached by mutation alone, which retires an earlier reading of this file: the
 setattr family was described as structurally unreachable for want of a
 drop-privilege operator, but `setresuid` sits in the engine's syscall table, so
 the mutator does assemble "drop to uid 1000, then act".
+
+**One methodological limit on all of the above.** The engine is deterministic
+under the default `-seed 0`, and `run_real` and `ctl_blind` share a trajectory:
+all four of their first-appearance points are identical (boots 13, 21, 25, 26).
+They are one data point, not two, and `run_cov` is a single second trajectory.
+So the counts above describe one deterministic path each, not a distribution.
+
+### The rest of the finding set is not classified
+
+A run reports ~48 distinct signatures. Five are the audited ones above. The
+remainder is a mix, and saying which is which needs Linux ground truth per
+signature — the model cannot be its own judge, because the model is what is
+being doubted. Four families are already attributable to the model rather than
+to the kernel:
+
+| signature family | why it is the model's fault |
+|---|---|
+| `close:9:0`, `fsync:9:22`, `flock:9:22` | the model does not truncate an fd to 32 bits, and does not know fd 0 is the serial tty. `close` of a value whose low 32 bits are 0 is `close(0)`, which succeeds; `fsync(0)` on a tty answers `EINVAL`. Both guests are right and the model is wrong. |
+| `statx:0:14`, `listxattr:0:14`, `openat:0:14` | the argument is a literal pointer such as `-7`; `EFAULT` is correct and the model predicted success. |
+| `openat:9:2`, `openat:9:20`, `faccessat2:9:20` | a bad *dirfd* is being reported as `EBADF` by the guest while the model predicts a path error, i.e. the model does not validate `dirfd`. |
+| `utimensat:0:1`, `setresuid:1:0` | the two known model defects, recorded in §2 and above. |
+
+`hang:timeout` is a false positive with its own entry in §2 (a blocking read on
+stdin).
 
 **When coverage is available, corrected.** This file and the executor's own
 comment both said a boot that does not reach system exit has no coverage blob.
