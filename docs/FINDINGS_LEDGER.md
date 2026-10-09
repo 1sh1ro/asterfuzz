@@ -75,6 +75,41 @@ its own:
   names into `oracle/syscalls.py`'s `XATTR_REAL`. Nothing generates them.
 * **`chown`** — reachable from any generated run. This one needed no help.
 
+## 1a. Measured under the corrected harness
+
+After the environment defect recorded in §2 was found and fixed, a fresh run
+produced the following **without any canary input**, each as a model-vs-guest
+errno divergence:
+
+| dedup | model | guest | what it means |
+|---|---|---|---|
+| `removexattr:0:22` | 0 | 22 | removing a never-set POSIX ACL name — the audited bug |
+| `fallocate:0:95` | 0 | 95 | mode 0 reports success where Linux answers `ENOTSUP` |
+| `fallocate:95:0` | 95 | 0 | the mirror: mode 3 `PUNCH_HOLE\|KEEP_SIZE` refused |
+| `chown:1:0` | 1 | 0 | unprivileged owner change returns success |
+
+Both directions of the `fallocate` rule and the `chown` ownership gap were
+reached by mutation alone. That retires an earlier reading of this file: the
+setattr family was described as structurally unreachable for want of a
+drop-privilege operator, but `setresuid` sits in the engine's syscall table, so
+the mutator does assemble "drop to uid 1000, then act".
+
+**Two entries in the same run are not yet clean**, and the caveat is not
+optional:
+
+- `setresuid:1:0` — model and guest disagree about `setresuid` itself (model
+  `EPERM`, guest 0). A guest that lets an unprivileged process set arbitrary
+  uids is itself worth an issue. Until it is settled, every finding *after* a
+  role switch in the same program rests on a diverged model, which is why those
+  rows carry `[model state differs from here on]`.
+- `utimensat:0:1` — §2 already recorded that the model answers `EPERM` where
+  Linux answers `EACCES` for the `times=NULL` shape. `sc_utimensat` still
+  returns `E_PERM` from the owner path where it needs the write-permission
+  path.
+
+So the harness reaches these three on its own, but the run's finding set is
+not a clean result: the judgment layer has two known-wrong answers in it.
+
 ## 2. Withdrawn
 
 | claim | why it is gone |
@@ -83,6 +118,7 @@ its own:
 | `lgetxattr` as the reporting call | The divergence is in all six path-taking `*xattr` calls. `lgetxattr` was only the one that happened to be reduced. |
 | "Coverage 44/44, zero missing" | That counted entries in the syscall registry. Seven model handlers — `chown`, `lchown`, `chownat`, `lchownat`, `renameat`, `fchmodat2`, `syncfs` — were not in it, so a program calling `chown` came back off the wire as `syscall92`, the model had no handler under that name, and the oracle skipped the op. The number was right and the conclusion was wrong. |
 | "The operator knowledge base lifts coverage 13% → 96%" | Circular. The top entries encode the failure modes already known, so they help most on the inputs that were already understood. It is not evidence the operators generalise. |
+| "A 1-hour KVM run found 25 distinct L3 integrity divergences" | One bug, counted 25 times. The run used a stale boot ISO whose init fed the binary workload to `sh` as a shell script; `sh` failed immediately and the workload never ran. The oracle read "guest did nothing" as "the whole tree vanished" and hashed the mismatch *count* into the dedup key, so one failure became 25 signatures. Evidence: `[SXEND]`/`[LS_START]` absent from every console, `ops.img` left all zeroes, and `dd` reporting `No space left on device` three times. The environment is fixed and §1a replaces the number. What this withdraws is the claim, not the throughput — the boot timing and function-coverage figures were measured independently of the workload and still hold. |
 
 ## 3. Claimed but not reproduced here
 

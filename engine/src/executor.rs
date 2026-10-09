@@ -10,11 +10,42 @@
 //!     that produced no bitmap inherits the previous run's coverage and looks
 //!     like it found something new.
 
+use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use crate::input::SysInput;
+
+/// `#### Coverage: 0xffff800026000000 14207272` -- the one line the coverage
+/// build prints on its way out. The guest pointer and the byte count are the
+/// only two things the dump needs, and the last occurrence wins: a line that
+/// appears twice is a boot that exited twice, and the second announcement is
+/// the blob that is still in memory.
+///
+/// Hand-rolled rather than a regex because the engine does not depend on the
+/// regex crate, and the line's shape is fixed by the kernel's own print.
+fn parse_minicov_marker(console: &str) -> Option<(String, usize)> {
+    let mut found = None;
+    for line in console.lines() {
+        let rest = match line.split_once("#### Coverage: ") {
+            Some((_, r)) => r.trim(),
+            None => continue,
+        };
+        let mut toks = rest.split_whitespace();
+        let vaddr = match toks.next() {
+            Some(v) if v.starts_with("0x") => v.to_string(),
+            _ => continue,
+        };
+        let len: usize = match toks.next().and_then(|t| t.parse().ok()) {
+            Some(n) => n,
+            None => continue,
+        };
+        found = Some((vaddr, len));
+    }
+    found
+}
 
 pub struct QemuCfg {
     pub asterinas: PathBuf,
@@ -26,6 +57,17 @@ pub struct QemuCfg {
     pub cov_plugin: PathBuf,
     pub cov_ranges: PathBuf,
     pub cov_shm: PathBuf,
+    /// Accelerator to hand QEMU. KVM boots ~4x faster than TCG, but the
+    /// coverage plugin's TB callbacks never fire under it (measured on
+    /// QEMU 8.2: tb_trans=0, tb_exec=0, insn_exec=0), so a KVM run takes
+    /// coverage from the guest's own minicov instrumentation instead.
+    pub accel: String,
+    /// HMP monitor socket, needed only for minicov runs: the coverage blob
+    /// is announced as a guest pointer, and the monitor is the only way to
+    /// read it back out of a QEMU that is on its way out.
+    pub mon_sock: PathBuf,
+    /// Directory minicov blobs are dumped into. Unset disables minicov.
+    pub minicov: Option<PathBuf>,
     pub ovmf: PathBuf,
     pub boot_timeout_s: u64,
     pub map_size: usize,
@@ -36,6 +78,9 @@ impl Default for QemuCfg {
         let w = PathBuf::from("/home/ubuntu/asterfuzz");
         QemuCfg {
             asterinas: PathBuf::from("/home/ubuntu/asterinas"),
+            accel: "tcg".to_string(),
+            mon_sock: w.join("mon.sock"),
+            minicov: None,
             iso: w.join("asterfuzz.iso"),
             seed_image: w.join("seed_ext2.img"),
             target_image: w.join("disk.img"),
@@ -86,6 +131,18 @@ impl QemuCfg {
         if let Ok(s) = std::env::var("ASTERFUZZ_COV_RANGES") {
             cfg.cov_ranges = PathBuf::from(s);
         }
+        if let Ok(s) = std::env::var("ASTERFUZZ_ASTERINAS") {
+            cfg.asterinas = PathBuf::from(s);
+        }
+        if let Ok(s) = std::env::var("ASTERFUZZ_ACCEL") {
+            cfg.accel = s;
+        }
+        if let Ok(s) = std::env::var("ASTERFUZZ_MON_SOCK") {
+            cfg.mon_sock = PathBuf::from(s);
+        }
+        if let Ok(s) = std::env::var("ASTERFUZZ_MINICOV") {
+            cfg.minicov = Some(PathBuf::from(s));
+        }
         cfg
     }
 }
@@ -97,6 +154,10 @@ pub struct RunResult {
     /// Not hashed, so a nonzero entry means "this range executed" with no
     /// aliasing -- the only coverage signal in the run that has a denominator.
     pub ranges: Option<Vec<u8>>,
+    /// Path to this run's minicov blob, when ASTERFUZZ_MINICOV is set and
+    /// the guest reached system exit (a crash before it has no blob, and
+    /// that is the correct answer rather than a failure).
+    pub minicov_blob: Option<PathBuf>,
     pub console: String,
     /// `timeout` exited 124, i.e. the guest had to be killed. This is the only
     /// trustworthy hang signal: wall-clock alone cannot separate a killed boot
@@ -169,6 +230,9 @@ impl QemuExec {
             r.set_extension("rng");
             let _ = std::fs::remove_file(&r);
         }
+        if self.cfg.minicov.is_some() {
+            let _ = std::fs::remove_file(&self.cfg.mon_sock);
+        }
 
         let args = self.qemu_args();
         // QEMU's stderr goes to a file rather than /dev/null. A boot that never
@@ -191,9 +255,21 @@ impl QemuExec {
             .map_err(|e| format!("spawn qemu: {e}"))?;
 
         let t0 = Instant::now();
-        let (timed_out, status) = wait_with_timeout(&mut child, self.cfg.boot_timeout_s);
+        let console_probe = if self.cfg.minicov.is_some() {
+            Some(self.cfg.console.as_path())
+        } else {
+            None
+        };
+        let (timed_out, status) = wait_with_timeout(&mut child, self.cfg.boot_timeout_s, console_probe);
         let dur = t0.elapsed().as_secs_f64();
         self.boots += 1;
+
+        // Minicov announces its blob as a guest pointer at system exit, and
+        // without isa-debug-exit the QEMU is still alive (halted) here, so
+        // this is the one moment the monitor can read it. It costs ~2.2s for
+        // the 14 MB blob -- a third of a KVM boot -- which is the price of
+        // having coverage feedback at all under KVM.
+        let minicov_blob = self.dump_minicov(&mut child);
 
         let console = std::fs::read_to_string(&self.cfg.console).unwrap_or_default();
         // An empty serial log means the guest never started, not that it
@@ -267,26 +343,90 @@ impl QemuExec {
         } else {
             None
         };
-        Ok(RunResult { edges, ranges, console, timed_out, dur })
+        Ok(RunResult { edges, ranges, minicov_blob, console, timed_out, dur })
+    }
+
+    /// Read the minicov blob out of a guest that has announced it and halted.
+    ///
+    /// The kernel prints `#### Coverage: <ptr> <len>` on the way out and
+    /// the monitor is the only handle on guest memory that outlives the
+    /// guest, so: find the line, ask the monitor to stop the machine and
+    /// write those bytes to a file, then ask it to quit. A boot with no
+    /// marker (a crash before exit, a kill) has no blob and no dump --
+    /// that is a correct answer, not a failure.
+    fn dump_minicov(&self, child: &mut std::process::Child) -> Option<std::path::PathBuf> {
+        let dir = self.cfg.minicov.as_ref()?;
+        let console = std::fs::read_to_string(&self.cfg.console).unwrap_or_default();
+        let (vaddr, len) = match parse_minicov_marker(&console) {
+            Some((v, l)) if l > 0 => (v, l),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        };
+        let _ = std::fs::create_dir_all(dir);
+        let out = dir.join(format!("{}.raw", self.boots));
+
+        let _ = std::fs::remove_file(&out);
+        if monitor_memsave(&self.cfg.mon_sock, &vaddr, len, &out).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        // Give QEMU up to 500ms to exit cleanly after 'quit', then force kill.
+        let deadline = Instant::now() + std::time::Duration::from_millis(500);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = child.try_wait() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        if out.exists() && std::fs::metadata(&out).map(|m| m.len() as usize).ok() == Some(len) {
+            Some(out)
+        } else {
+            None
+        }
     }
 
     fn qemu_args(&self) -> Vec<String> {
-        let plugin = if self.use_cov {
-            format!(
-                "-plugin {},out={},ranges={},gate=0",
-                self.cfg.cov_plugin.display(),
-                self.cfg.cov_shm.display(),
-                self.cfg.cov_ranges.display()
+        // Exactly one coverage source, and minicov changes two more things:
+        // it needs a monitor socket to read the blob back, and it must NOT
+        // carry isa-debug-exit, whose whole job is to end the QEMU before a
+        // monitor could be used.
+        const EXIT_DEV: &str = "-device isa-debug-exit,iobase=0xf4,iosize=0x04";
+        let (plugin, monitor, debug_exit) = if self.cfg.minicov.is_some() {
+            (
+                String::new(),
+                format!("-monitor unix:{},server,nowait", self.cfg.mon_sock.display()),
+                String::new(),
+            )
+        } else if self.use_cov {
+            (
+                format!(
+                    "-plugin {},out={},ranges={},gate=0",
+                    self.cfg.cov_plugin.display(),
+                    self.cfg.cov_shm.display(),
+                    self.cfg.cov_ranges.display()
+                ),
+                String::new(),
+                EXIT_DEV.to_string(),
             )
         } else {
-            String::new()
+            (String::new(), String::new(), EXIT_DEV.to_string())
         };
         let raw = format!(
             "-drive file={},format=raw,index=2,media=cdrom \
              -cpu Icelake-Server,+x2apic,+vmx -smp 1 -m 1G --no-reboot \
-             -machine q35,kernel-irqchip=split -accel tcg \
-             -serial file:{} -display none \
-             -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+             -machine q35,kernel-irqchip=split -accel {} \
+             -serial file:{} -display none {} {} \
              -device virtio-blk-pci,bus=pcie.0,addr=0x6,drive=x0,serial=vfz,\
 disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1,\
 request-merging=off,backend_defaults=off,discard=off,\
@@ -297,7 +437,10 @@ disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1 \
              -drive if=none,format=raw,id=x3,file={} \
              -bios {} {}",
             self.cfg.iso.display(),
+            self.cfg.accel,
             self.cfg.console.display(),
+            monitor,
+            debug_exit,
             self.cfg.target_image.display(),
             self.cfg.workload_image.display(),
             self.cfg.ovmf.display(),
@@ -307,14 +450,56 @@ disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1 \
     }
 }
 
+/// Speak three HMP commands to a QEMU monitor socket and wait for the dump.
+///
+/// The monitor echoes each character back and then a prompt, so reading a
+/// line per command is enough to know it was accepted; the dump itself is
+/// synchronous, so by the time `memsave` answers the file is complete. A
+/// socket that never appears means the QEMU died before the monitor came up,
+/// and that is reported as an error rather than retried.
+fn monitor_memsave(
+    sock: &std::path::Path,
+    vaddr: &str,
+    len: usize,
+    out: &std::path::Path,
+) -> std::io::Result<()> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let mut stream = UnixStream::connect(sock)?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    stream.write_all(b"stop\n")?;
+    stream.flush()?;
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
+    let cmd = format!("memsave {vaddr} {len} \"{}\"\n", out.display());
+    stream.write_all(cmd.as_bytes())?;
+    stream.flush()?;
+    std::thread::sleep(std::time::Duration::from_millis(800));
+
+    stream.write_all(b"quit\n")?;
+    stream.flush()?;
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    Ok(())
+}
+
 /// Poll for exit, then kill. `try_wait` in a loop rather than a bare `wait`
 /// because `Child::wait` has no timeout and a hung guest would hang the fuzzer
 /// with it.
 ///
-/// Returns the hang flag plus the exit status, because a boot that failed to
-/// *start* and a boot that ran cleanly both look like "QEMU exited" from the
-/// fuzzer's side, and only the status separates them.
-fn wait_with_timeout(child: &mut std::process::Child, secs: u64) -> (bool, Option<i32>) {
+/// In minicov mode, QEMU has no isa-debug-exit and halts at exit without dying,
+/// so a probe of the console log detects the exit marker or panic early and
+/// returns before the full boot timeout elapses.
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+    secs: u64,
+    console_path: Option<&std::path::Path>,
+) -> (bool, Option<i32>) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     loop {
         match child.try_wait() {
@@ -322,11 +507,18 @@ fn wait_with_timeout(child: &mut std::process::Child, secs: u64) -> (bool, Optio
             Ok(None) => {}
             Err(_) => return (false, None),
         }
+        if let Some(cp) = console_path {
+            if let Ok(c) = std::fs::read_to_string(cp) {
+                if c.contains("#### Coverage:") || c.contains("Uncaught panic") {
+                    return (false, None);
+                }
+            }
+        }
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             return (true, None);
         }
-        std::thread::sleep(std::time::Duration::from_millis(120));
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }

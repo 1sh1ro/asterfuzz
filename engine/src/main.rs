@@ -266,6 +266,23 @@ fn main() {
     // A boot that dies before the guest touches the filesystem leaves an
     // all-zero map, and counting the observer alone makes that look like the
     // run lost all its coverage.
+    let is_minicov = exec.cfg.minicov.is_some();
+    let profdata_bin = std::env::var("ASTERFUZZ_LLVM_PROFDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("/home/ubuntu/af14/llvm-profdata"));
+    let profdata_ld = std::env::var("ASTERFUZZ_LD_LIBRARY_PATH")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("/home/ubuntu/af14"));
+    let mut seen_functions: HashSet<u64> = HashSet::new();
+
+    if is_minicov {
+        eprintln!(
+            "[afl] coverage mode: minicov (llvm-profdata={}, ld_path={})",
+            profdata_bin.display(),
+            profdata_ld.display()
+        );
+    }
+
     let mut seen_edges: HashSet<u32> = HashSet::new();
     let absorb = |edges: Option<&[u8]>, seen: &mut HashSet<u32>| {
         if let Some(e) = edges {
@@ -327,19 +344,36 @@ fn main() {
             }
         };
         launch_failures = 0;
-        load_edges(&mut obs_tuple.0, r.edges.as_deref());
-        let before = seen_edges.len();
-        absorb(r.edges.as_deref(), &mut seen_edges);
-        absorb_ranges(r.ranges.as_deref(), &mut seen_ranges, &mut ranges_total);
-        let interesting = feedback
-            .is_interesting(
-                &mut state,
-                &mut NopEventManager::new(),
-                &s,
-                &obs_tuple,
-                &ExitKind::Ok,
-            )
-            .unwrap_or(false);
+        let (interesting, feedback_disp) = if is_minicov {
+            let hits = if let Some(blob) = &r.minicov_blob {
+                parse_profraw_hits(&profdata_bin, &profdata_ld, blob).unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
+            let mut gained = 0;
+            for h in hits {
+                if seen_functions.insert(h) {
+                    gained += 1;
+                }
+            }
+            let is_int = gained > 0;
+            (is_int, format!("+funcs={gained} (total={})", seen_functions.len()))
+        } else {
+            load_edges(&mut obs_tuple.0, r.edges.as_deref());
+            let before = seen_edges.len();
+            absorb(r.edges.as_deref(), &mut seen_edges);
+            absorb_ranges(r.ranges.as_deref(), &mut seen_ranges, &mut ranges_total);
+            let is_int = feedback
+                .is_interesting(
+                    &mut state,
+                    &mut NopEventManager::new(),
+                    &s,
+                    &obs_tuple,
+                    &ExitKind::Ok,
+                )
+                .unwrap_or(false);
+            (is_int, format!("+edges={}", seen_edges.len() - before))
+        };
         // Per-seed tags rather than one shared "seed": a shared tag makes each
         // seed's console overwrite the previous one's, after which no claim
         // about an individual seed can be checked against what it printed.
@@ -352,26 +386,21 @@ fn main() {
             );
         }
         eprintln!(
-            "[afl] seed{si} ops={} +edges={} kept={}",
+            "[afl] seed{si} ops={} {} kept={}",
             s.prog.syscalls.len(),
-            seen_edges.len() - before,
+            feedback_disp,
             interesting
         );
         if interesting {
-            // append_metadata is the only place LibAFL folds the observer into
-            // the feedback's history map; the normal loop calls it inside
-            // evaluate_input, which this hand-rolled loop bypasses. Skipping it
-            // left the history all-zero forever, so every input with any
-            // coverage at all looked novel: 12/12 seeds, 8/8 demo iterations,
-            // and 358 of 400 run inputs joined the corpus on a broken
-            // verdict while the coverage curve barely moved.
             let mut tc = Testcase::new(s.clone());
-            let _ = feedback.append_metadata(
-                &mut state,
-                &mut NopEventManager::new(),
-                &obs_tuple,
-                &mut tc,
-            );
+            if !is_minicov {
+                let _ = feedback.append_metadata(
+                    &mut state,
+                    &mut NopEventManager::new(),
+                    &obs_tuple,
+                    &mut tc,
+                );
+            }
             let _ = state.corpus_mut().add(tc);
         }
         pool.push(s);
@@ -381,9 +410,13 @@ fn main() {
         std::process::exit(2);
     }
     eprintln!(
-        "[afl] seed pass done: corpus={} edges={}",
+        "[afl] seed pass done: corpus={} {}",
         state.corpus().count(),
-        seen_edges.len()
+        if is_minicov {
+            format!("funcs={}", seen_functions.len())
+        } else {
+            format!("edges={}", seen_edges.len())
+        }
     );
 
     let t0 = Instant::now();
@@ -450,21 +483,37 @@ fn main() {
         if r.timed_out {
             hangs += 1;
         }
-        load_edges(&mut obs_tuple.0, r.edges.as_deref());
-        let before = seen_edges.len();
-        absorb(r.edges.as_deref(), &mut seen_edges);
-        absorb_ranges(r.ranges.as_deref(), &mut seen_ranges, &mut ranges_total);
-        let gained = seen_edges.len() - before;
-
-        let interesting = feedback
-            .is_interesting(
-                &mut state,
-                &mut NopEventManager::new(),
-                &inp,
-                &obs_tuple,
-                &ExitKind::Ok,
-            )
-            .unwrap_or(false);
+        let (interesting, feedback_disp) = if is_minicov {
+            let hits = if let Some(blob) = &r.minicov_blob {
+                parse_profraw_hits(&profdata_bin, &profdata_ld, blob).unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
+            let mut gained = 0;
+            for h in hits {
+                if seen_functions.insert(h) {
+                    gained += 1;
+                }
+            }
+            let is_int = gained > 0;
+            (is_int, format!("+funcs={gained} (total={})", seen_functions.len()))
+        } else {
+            load_edges(&mut obs_tuple.0, r.edges.as_deref());
+            let before = seen_edges.len();
+            absorb(r.edges.as_deref(), &mut seen_edges);
+            absorb_ranges(r.ranges.as_deref(), &mut seen_ranges, &mut ranges_total);
+            let gained = seen_edges.len() - before;
+            let is_int = feedback
+                .is_interesting(
+                    &mut state,
+                    &mut NopEventManager::new(),
+                    &inp,
+                    &obs_tuple,
+                    &ExitKind::Ok,
+                )
+                .unwrap_or(false);
+            (is_int, format!("+edges={gained}"))
+        };
 
         // Forensics for every executed input, kept or not: the program and the
         // console so a behaviour claim can be checked against what the guest
@@ -485,8 +534,8 @@ fn main() {
             }
         }
         eprintln!(
-            "[afl] it{} parent=pool[{}] steps={} img={} +edges={} kept={}",
-            i, parent_idx, nsteps, fx, gained, interesting
+            "[afl] it{} parent=pool[{}] steps={} img={} {} kept={}",
+            i, parent_idx, nsteps, fx, feedback_disp, interesting
         );
 
         if interesting {
@@ -494,12 +543,14 @@ fn main() {
             // never learns what this input covered, and the next comparison is
             // against zeros again.
             let mut tc = Testcase::new(inp.clone());
-            let _ = feedback.append_metadata(
-                &mut state,
-                &mut NopEventManager::new(),
-                &obs_tuple,
-                &mut tc,
-            );
+            if !is_minicov {
+                let _ = feedback.append_metadata(
+                    &mut state,
+                    &mut NopEventManager::new(),
+                    &obs_tuple,
+                    &mut tc,
+                );
+            }
             let _ = state.corpus_mut().add(tc);
             pool.push(inp.clone());
         }
@@ -539,52 +590,76 @@ fn main() {
 
         if (i + 1) % 5 == 0 || i + 1 == iters {
             let secs = t0.elapsed().as_secs_f64();
-            eprintln!(
-                "[afl] [{:>4}/{}] t={:.0}s corpus={} findings={} edges={} hangs={} {:.1}s/exec",
-                i + 1,
-                total_disp,
-                secs,
-                state.corpus().count(),
-                dedup.distinct(),
-                seen_edges.len(),
-                hangs,
-                secs / (i + 1) as f64
-            );
-            if ranges_total > 0 {
+            if is_minicov {
                 eprintln!(
-                    "[afl]           fncov {}/{} = {:.1}%",
-                    seen_ranges.len(),
-                    ranges_total,
-                    100.0 * seen_ranges.len() as f64 / ranges_total as f64
+                    "[afl] [{:>4}/{}] t={:.0}s corpus={} findings={} funcs={} hangs={} {:.1}s/exec",
+                    i + 1,
+                    total_disp,
+                    secs,
+                    state.corpus().count(),
+                    dedup.distinct(),
+                    seen_functions.len(),
+                    hangs,
+                    secs / (i + 1) as f64
                 );
+            } else {
+                eprintln!(
+                    "[afl] [{:>4}/{}] t={:.0}s corpus={} findings={} edges={} hangs={} {:.1}s/exec",
+                    i + 1,
+                    total_disp,
+                    secs,
+                    state.corpus().count(),
+                    dedup.distinct(),
+                    seen_edges.len(),
+                    hangs,
+                    secs / (i + 1) as f64
+                );
+                if ranges_total > 0 {
+                    eprintln!(
+                        "[afl]           fncov {}/{} = {:.1}%",
+                        seen_ranges.len(),
+                        ranges_total,
+                        100.0 * seen_ranges.len() as f64 / ranges_total as f64
+                    );
+                }
             }
         }
     }
 
-    eprintln!("\n[afl] done: boots={} corpus={} distinct_findings={}",
-        exec.boots, state.corpus().count(), dedup.distinct());
-    if ranges_total > 0 {
+    if is_minicov {
         eprintln!(
-            "[afl] function coverage: {}/{} ranges executed = {:.2}%",
-            seen_ranges.len(),
-            ranges_total,
-            100.0 * seen_ranges.len() as f64 / ranges_total as f64
+            "\n[afl] done: boots={} corpus={} distinct_findings={} functions_covered={}",
+            exec.boots,
+            state.corpus().count(),
+            dedup.distinct(),
+            seen_functions.len()
         );
-        // Per-range hits, so the misses can be attributed to symbols the way
-        // hydra's cov_functions.py does: sort ascending and hand the file to
-        // whatever reads it.
-        let mut bytes = Vec::with_capacity(8 * seen_ranges.len());
-        for i in 0..ranges_total as u32 {
-            if seen_ranges.contains(&i) {
-                bytes.extend_from_slice(&1u64.to_le_bytes());
-            } else {
-                bytes.extend_from_slice(&0u64.to_le_bytes());
+    } else {
+        eprintln!("\n[afl] done: boots={} corpus={} distinct_findings={}",
+            exec.boots, state.corpus().count(), dedup.distinct());
+        if ranges_total > 0 {
+            eprintln!(
+                "[afl] function coverage: {}/{} ranges executed = {:.2}%",
+                seen_ranges.len(),
+                ranges_total,
+                100.0 * seen_ranges.len() as f64 / ranges_total as f64
+            );
+            // Per-range hits, so the misses can be attributed to symbols the way
+            // hydra's cov_functions.py does: sort ascending and hand the file to
+            // whatever reads it.
+            let mut bytes = Vec::with_capacity(8 * seen_ranges.len());
+            for i in 0..ranges_total as u32 {
+                if seen_ranges.contains(&i) {
+                    bytes.extend_from_slice(&1u64.to_le_bytes());
+                } else {
+                    bytes.extend_from_slice(&0u64.to_le_bytes());
+                }
             }
+            let _ = std::fs::write(
+                std::path::Path::new(&out_dir).join("fncov.rng"),
+                bytes,
+            );
         }
-        let _ = std::fs::write(
-            std::path::Path::new(&out_dir).join("fncov.rng"),
-            bytes,
-        );
     }
     for (k, v) in dedup.counts() {
         eprintln!("      {k}  x{v}");
@@ -640,4 +715,64 @@ fn load_edges(obs: &mut StdMapObserver<'_, u8, false>, edges: Option<&[u8]>) {
         }
     }
 }
+
+/// Extract the set of hit function hashes from a profraw blob using `llvm-profdata`.
+///
+/// Under KVM, QEMU TCG plugins never execute, so Asterinas' built-in minicov
+/// instrumentation provides coverage. `llvm-profdata show --all-functions --counts`
+/// produces lines with mangled function names followed by `Function count: N`.
+/// Hashing the function names to `u64` allows fast set union and bounded memory.
+fn parse_profraw_hits(
+    llvm_profdata: &std::path::Path,
+    ld_path: &std::path::Path,
+    blob: &std::path::Path,
+) -> Result<HashSet<u64>, String> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::io::BufRead;
+
+    let mut cmd = Command::new(llvm_profdata);
+    cmd.args(["show", "--all-functions", "--counts"])
+        .arg(blob)
+        .env("LD_LIBRARY_PATH", ld_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = cmd.spawn().map_err(|e| format!("spawn llvm-profdata: {e}"))?;
+    let stdout = child.stdout.take().ok_or_else(|| "no stdout".to_string())?;
+    let reader = std::io::BufReader::new(stdout);
+
+    let mut hits = HashSet::new();
+    let mut current_fn: Option<u64> = None;
+
+    for line in reader.lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        if line.starts_with("  ")
+            && line.ends_with(':')
+            && !line.starts_with("  Counters:")
+            && !line.starts_with("  Functions shown:")
+        {
+            let fn_name = line.trim().trim_end_matches(':');
+            let mut hasher = DefaultHasher::new();
+            fn_name.hash(&mut hasher);
+            current_fn = Some(hasher.finish());
+        } else if line.contains("Function count:") {
+            if let Some(hash) = current_fn.take() {
+                if let Some((_, count_part)) = line.split_once("Function count:") {
+                    if let Ok(cnt) = count_part.trim().parse::<u64>() {
+                        if cnt > 0 {
+                            hits.insert(hash);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = child.wait();
+    Ok(hits)
+}
+
 

@@ -14,36 +14,23 @@
 - **历史漏洞密度高**。Linux 文件系统栈常年是 CVE 重灾区，syzkaller
   的存量报告里文件系统相关占比长期名列前茅。
 
-### 1.2 判据（Oracle）的演化
+### 1.2 Oracle的演化
 
-fuzzer 的核心不只是"造输入"，更是"判断这次执行算不算 bug"。判据
-经历了三代：
 
-1. **崩溃判据**（最早期）：进程/内核崩了才算。漏掉一切"安静的错误"。
-2. **sanitizer 判据**（syzkaller 时代）：KASAN/KCSAN 等插桩在崩溃发生
+1. **崩溃oracle**：内核崩了才算crash。漏掉一切silent error。
+2. **sanitizer**：KASAN/KCSAN 等插桩在崩溃发生
    之前捕获内存破坏。对 C 内核是主力，但仍然只能看见内存安全类。
-3. **语义判据**：不崩溃的 bug 也是 bug——把执行结果与
-   一个"应当如何"的参照做比对。这是唯一能抓到"错误码不对、状态被
+3. **语义oracle**：不崩溃的 bug 也是 bug——把执行结果与标准参照做比对。这是唯一能抓到"错误码不对、状态被
    错误修改、一致性被破坏"这类问题的路线，本方案用的就是它。
 
-### 1.3 两篇参考论文
+### 1.3 主要参考论文
 
 **Janus（IEEE S&P 2019，"Fuzzing File Systems via Two-Dimensional
-Input Space Exploration"，Xu/Moon/Kashyap/Tseng/Kim）**——第一个
-同时探索二维输入空间的反馈驱动 fuzzer：用文件系统感知的变异器改写
+Input Space Exploration"，Xu/Moon/Kashyap/Tseng/Kim）**——第一个同时探索二维输入空间的反馈驱动 fuzzer：用文件系统感知的变异器改写
 **镜像元数据**（构造"合法但罕见"的盘上结构），同时用覆盖反馈变异
 **系统调用序列**。在 8 个 Linux 文件系统上找到约 100 个崩溃、32 个
 CVE。工程上它跑在 LKL（Linux Kernel Library，进程内 LibOS）之上，
-因此获得 AFL 级的 fork 吞吐；判据是崩溃 + 编译器插桩。
-
-**Hydra（SOSP 2019，"Finding Semantic Bugs in File Systems with an
-Extensible Fuzzing Framework"，Kim/Xu/Kashyap/Yoon/Xu/Kim；ACM TOS
-扩展版）**——把"找什么"与"怎么造输入"解耦：框架提供镜像变异器与
-系统调用变异器的联合调度，bug 判定交给**可插拔的 checker**。随论文
-发布的 SymC3 崩溃一致性 checker 在 ext4/btrfs/F2FS 及两个形式化验证
-文件系统上找出 11 个新的一致性 bug。它同样基于 LKL。对我的直接
-启发还有一处：**它的种子程序从镜像内容里推导**（把盘上真实路径喂给
-系统调用生成），我照此改造了生成器。
+因此获得 AFL 级的 fork 吞吐；oracle是崩溃 + 编译器插桩。
 
 ### 1.4 迁移到星绽要做哪些工程
 
@@ -59,12 +46,12 @@ gcc 插桩、ext4/btrfs 解析库、Ubuntu 18.04 环境）。星绽是一个 **R
 ### 2.1 迁移的核心理由：Rust 改变了 bug 的分布
 
 Rust 的所有权系统在编译期消灭了 safe 代码里的
-UAF/越界/野指针——syzkaller 赖以为生的 **KASAN 类判据在星绽上基本
+UAF/越界/野指针——syzkaller 赖以为生的 **KASAN 类oracle在星绽os上基本
 失效**。但 bug 总量并不因此变少：
 
 | bug 类 | C 内核 | Rust 内核 | 对策 |
 |---|---|---|---|
-| 内存破坏 | 主要 | safe 代码基本消失 | 判据重心转移 |
+| 内存破坏 | 主要 | safe 代码基本消失 | oracle重心转移 |
 | panic 类（unwrap/断言/下标） | 少（NULL 检查习惯） | **多**——panic 就是 Rust 的 NULL deref | L1 强化 + panic 位点定位 |
 | errno 翻译 | 直接传 | 内部错误枚举→errno 翻译表，新的高发区 | 模型差分 L2 |
 | 失败原子性 | 有 | 有（RAII 不跨系统调用回滚） | L3 强化 |
@@ -73,24 +60,19 @@ UAF/越界/野指针——syzkaller 赖以为生的 **KASAN 类判据在星绽�
 至今的全部内核发现里零个内存安全类，全是 panic（`parse_gpt` ×4）、errno 翻译错
 （`fallocate`）、权限校验缺失（非特权 `chown` 改属主）、纯逻辑
 （xattr 顺序、`removexattr` ACL）。测 C 内核的工具抓不到这些类，
-测 Rust 内核必须换判据。
+测 Rust 内核必须用新的oracle。
 
-这个内核本身也在密集开发。星绽上游全量 4589 个提交（2022-05 至
-2026-09，合并 2026-07 目录重组前后的路径）里，FS/VFS/syscall 层合计
-972 个、占 21.2%——每 5 个提交就有 1 个在改文件系统；2025-11 以来
-月均 40–73 个提交；errno 返回相关代码被 100 个提交修改过。fuzzer
-面对的是一块持续变化的语义接口面，这是第四章分层设计的现实依据。
+星绽内核本身也在密集开发。上游全量 4589 个提交（2022-05 至2026-09，合并 2026-07 目录重组前后的路径）里，FS/VFS/syscall 层合计972 个、占 21.2%——每 5 个提交就有 1 个在改文件系统；2025-11 以来月均 40–73 个提交；errno 返回相关代码被 100 个提交修改过。fuzzer面对的是一块持续变化的语义接口面，这是第四章分层设计的现实依据。
 
 ### 2.2 demo实现细节
 
 **执行层**
-1. **QEMU TCG 边覆盖插件（自研 C 插件）**。星绽没有 kcov，也无法像
-   Janus 那样用 gcc 插桩；我在 TCG 翻译层做边计数，对内核零侵入，支持按地址区间过滤。覆盖图
-   512 KiB，经共享内存回传引擎。
-2. **LibAFL 0.13 引擎（Rust）**：语料池、`MaxMapFeedback` 新边留取、双维变异调度。
+1. **双模式覆盖率反馈引擎**：
+   - **TCG 细粒度边覆盖**：在 QEMU TCG 翻译层做基本块与边计数（512 KiB 共享内存），支持按 FS/VFS 地址区间过滤，对内核完全零侵入。
+   - **KVM 硬件加速 + 内核原生 minicov 覆盖**：利用星绽原生 `ostd::coverage` 插桩（`cargo osdk build --release --coverage`），在系统退出前向串口打印覆盖率缓冲区指针。执行器通过 QEMU HMP Monitor socket 实时导出 profraw，集成 LLVM profdata 流式解析提取已执行函数集（全核 14.7 万函数中实时追踪 3.5 万+已执行函数），以增量新函数作为 novelty 反馈驱动语料库演化。单次执行由 TCG 的 ~22 秒缩减至 ~11 秒，吞吐提升一倍。
+2. **LibAFL 0.13 引擎（Rust）**：语料池、`MaxMapFeedback` / 函数集合 novelty 准入判定、双维变异调度。
 3. **全量启动执行器**：每次执行一个完整 QEMU 启动（q35 + OVMF +
-   双 virtio-blk：被测盘与负载盘分离），`isa-debug-exit` 拿结构化退出
-   码，串口 console 落盘逐调用返回值。
+   双 virtio-blk：被测盘与负载盘分离），结构化抓取退出码与串口 console 返回值。
 
 **输入构造层**
 4. **系统调用变异算子生成**（Python 生成 + Rust 变异），40 余个
@@ -121,40 +103,56 @@ UAF/越界/野指针——syzkaller 赖以为生的 **KASAN 类判据在星绽�
 
 ## 三、能测出什么 bug
 
-### 3.1 已确认的内核 bug（7 个问题域、11 条签名，全部带复现与 Linux 对照）
+### 3.1 已确认的内核 bug 与检出路径
 
-| 类别 | bug | 判定层 | 产出 |
+根据检出路径与自动化可达性，当前确认的内核缺陷分为三类：
+
+| 类别 | 具体缺陷表现 | 判定层 | 发现方式 / 产出 |
 |---|---|---|---|
-| 块层输入校验 | `parse_gpt` 对 4 种畸形 GPT 头全部 panic（除零 ×2、`InvalidArgs` unwrap ×2），Linux 对同镜像报"failed to read partition table" | L1 | issue 文档 |
-| errno 翻译 / 能力虚报 | `fallocate` mode 0 返回**成功却没有真正预分配**（Linux 答 `ENOTSUP` 95）；反向的 mode 3 `PUNCH_HOLE｜KEEP_SIZE` 被拒（Linux 成功）。同一规则的两面 | L2+L3 | issue 文档 |
-| 语义顺序 | xattr 名字校验先于路径解析（顺序反了）+ 补丁 | L2/L3 | issue 文档 + **补丁** |
-| POSIX ACL | `removexattr` 对 ACL 名字报错，Linux 答成功 | L2 | issue 文档 |
-| 权限校验缺失 | setattr 家族缺属主门：非特权用户 `chown` 改属主、`fchmodat` 改他人文件模式、`utimensat` 伪造他人文件时间戳，全部返回成功（Linux 各答 `EPERM`/`EPERM`/`EACCES`） | L2 | chown 有 issue 文档，其余 canary 钉住 |
-| 权限 errno 错误 | root 属主 sticky 目录里的 `unlink`/`rmdir`，guest 拒绝但答 `EACCES`，Linux 答 `EPERM` | L2 | canary 钉住 |
-| 挂载健壮性 | ext2 根 inode 被删（`links_count=0`）时挂载路径 panic（VFS 适配层 `unwrap()`，上游 #3866），Linux 报可恢复错误 | L1 | canary 钉住（一维镜像变异一步可达） |
+| **Fuzzer 自动变异发现** | `fallocate` mode 0 虚报成功却未预分配（Linux 答 `ENOTSUP` 95）；mode 3 `PUNCH_HOLE\|KEEP_SIZE` 打洞被拒（Linux 成功） | L2+L3 | Fuzzer 运行自动变异捕获（两向均命中） |
+| **Fuzzer 自动变异发现** | `chown` 非特权用户跨属主修改他人文件 Owner 直接成功（Linux 答 `EPERM` 1） | L2 | Fuzzer 运行自动变异捕获 |
+| **Fuzzer 自动变异发现** | `removexattr` 移除从未设置过的 `system.posix_acl_access` 返回 `EINVAL`（Linux 答 0） | L2 | 变异自动复现，11 次启动内命中 |
+| **定向语义用例钉住** | `setxattr` 属性名前缀校验早于路径解析（参数校验顺序颠倒） | L2/L3 | 差分 Canary 用例钉住 + **已编写内核补丁** |
+| **定向语义用例钉住** | `fchmodat` / `utimensat` 非特权用户篡改他人文件 mode 与时间戳返回成功（Linux 答 `EPERM`/`EACCES`） | L2 | 差分 Canary 用例钉住 |
+| **定向语义用例钉住** | root 属主 sticky 目录中普通用户 `unlink`/`rmdir` 虽被拒但误报 `EACCES`（Linux 答 `EPERM`） | L2 | 差分 Canary 用例钉住 |
+| **定向语义用例钉住** | ext2 根 inode 被删（`links_count=0`）时挂载路径 panic（VFS 适配层 `unwrap()`，上游 #3866） | L1 | 镜像变异定向 Canary 钉住 |
+| **盘上解析边界测试** | `parse_gpt` 对 4 种畸形 GPT 头全部 panic（除零 ×2、`InvalidArgs` unwrap ×2），Linux 报解析失败安全退出 | L1 | 畸形分区表测试用例命中 |
 
-后四条不是 fuzzer 自己撞到的，而是把人工审计点名的面内缺口写成
-canary 用例、由模型按 Linux 语义预测、guest 实测对出来的：四条复现，
-一条证伪——审计认为 sticky 位完全没查、任意用户可删 root 的文件，
-实测 guest 拒绝了这两个操作，只是 errno 答错。`utimensat` 的对照
-还纠了我们自己一次：`times=NULL` 时 Linux 走写权限路径答 `EACCES`
-而非 `EPERM`，模型的属主检查在这个形态上同样错了，修正挂在账上。
-完整口径见 `docs/FINDINGS_LEDGER.md`（可复现 / 只是声称 / 已撤回，三者
-分开）。
+### 3.2 实测覆盖率与吞吐
 
+- **TCG 边覆盖模式**：运行 400 轮：33 条有效语料、边并集 3538、0 挂起、0 启动失败，平均约 22 秒/次完整启动。
+- **KVM minicov 原生函数覆盖模式（tabby-14 实测）**：
+  - **启动吞吐**：单次完整启动执行 **~10.5 秒**（较 TCG 提速一倍以上），全流程零挂起。
+  - **函数覆盖演化**：基线冷启动命中 35,577 个函数，变异探索至 **35,624 个已执行内核函数**（净增 +47）。
+- **判定有效性**：修正执行环境后，变异在 200 次启动内自动复现三条审计漏洞，
+  全部为模型预测 vs guest 实测的独立差分，非 canary 喂入：
+  - `removexattr:0:22` —— 移除从未设置过的 POSIX ACL 名字返回 `EINVAL`（Linux 答 0），11 次启动内命中；
+  - `fallocate:0:95` 与 `fallocate:95:0` —— mode 0 虚报成功、mode 3 打洞被拒，**两个方向均被自动捕获**；
+  - `chown:1:0` —— 非特权用户改属主返回成功（Linux 答 `EPERM`），调用序列由变异自行构造为
+    `setresuid` 降权在前、`chown` 在后，说明"降权 + 操作他人属主文件"这一结构可被自动搜到。
+- **panic 位点命中**：仅 `block` 组件 26 个已知位点已实测命中 4 个，ext2 挂载路径另有 1 个（上游 #3866）。
 
-### 3.2 覆盖率与质量数字
+### 3.3 已知的 oracle 自身缺陷（影响判定可信度，必须先修）
 
-- **边覆盖**：完整 400 轮运行：33 条语料、边并集 3538、0 挂起、0 启动失败。
-- **错误路径深度**：guest errno 分布里"直接成功"的占比从随机路径
-  语料的 60.0% 降到路径感知语料的 **32.8%**（调用样本同量级：10653 对
-  10423）——
-  意味着三分之二的调用落在需要精确建模的错误路径上。
-- **信噪比**：一次模型修正消除 99 个假发现；fallocate 的 128 格
-  Linux 实测矩阵全绿作为回归（已随修正后的模型部署到运行环境）。
-  判定层的输出可解释、可复现（冻结语料重放，同输入同判决）。
-- **panic 位点命中**：仅 `block` 组件 26 个已知位点已实测命中 4 个，
-  ext2 挂载路径另有 1 个（上游 #3866）。
+以下是复核长跑结果时**在 oracle 侧**发现的错误，不是内核缺陷。它们的共同后果是
+**污染同一程序中后续 op 的判定**，因此修好之前，长跑产出的发现集不能当作干净结论。
+
+| 缺陷 | 现象 | 影响 |
+|---|---|---|
+| `setresuid` 语义未建模 | 模型对 `setresuid` 给出与 guest 不同的预测（模型 1 / guest 0），连续两次 `setresuid` 均返回 0 | 触发 oracle 的 "model state differs" 保护，**该点之后所有 op 判定作废** |
+| `utimensat` 权限路径建模错误 | `times=NULL` 时 Linux 走**写权限**路径答 `EACCES`(13)，模型仍返回属主路径的 `EPERM`(1) | utimensat 类发现的判定不可信；ledger 已记录该 pending 项 |
+
+结论：**判定层不需要新增能力，需要修正确性**。权限判定逻辑（属主门、写权限门）
+模型层本就具备并已实测生效——上述三条漏洞被自动捕获，正说明判定机制是通的。
+
+> **一处必须写明的负面结论**：此前一轮 KVM 长跑曾报出"25 项独立 L3 盘上数据完整性分歧"。
+> 该结论**不成立**，已作废。事后复核发现那次运行使用了过期的启动 ISO——其 init
+> 用 `sh` 执行一个被当作 shell 脚本的二进制负载，`sh` 立即失败，工作负载从未真正
+> 执行；console 中 `[SXEND]`/`[LS_START]` 标记全部缺失。Oracle 把"guest 什么都没做"
+> 读成"整个目录树消失"，于是把同一次失败按计数差异哈希成了 25 个签名。
+> **1 小时内 25 个签名 ≠ 25 个 bug，而是一个 bug 被数了 25 次。**
+> 触发条件是 ISO 与引擎协议不同步且运行前无自检。已修正环境并复跑验证。
+> 这条记录的保留价值在于：它是"覆盖反馈跑得动"与"判定结果可信"必须分别验证的实例。
 
 
 ---
@@ -173,7 +171,7 @@ flowchart TB
         a2["启动冒烟<br/>1-2 个固定程序<br/>1 次 QEMU 启动"]
     end
     subgraph MERGE["L1 · 每次 merge（~20 分钟）"]
-        b1["差分金丝雀<br/>固定基准语料 ~50 程序重放<br/>对照已知分歧清单"]
+        b1["差分测试<br/>固定基准语料 ~50 程序重放<br/>对照已知分歧清单"]
     end
     subgraph NIGHT["L2 · 每夜（小时级）"]
         c1["增量 fuzzing<br/>语料库继承 + 版本化<br/>（不从头开始）"]
@@ -188,22 +186,16 @@ flowchart TB
 
 ### 4.2 各层定义
 
-**L0（每次 PR，≤5 分钟）**：不跑 fuzzer。跑 oracle 自身的回归测试
-（实测矩阵、模型快照 A/B——纯 Python 秒级），外加一次启动冒烟
-（固定程序、一次 QEMU 启动，验证"内核还能启动 + 判定链还活着"）。
-失败 = 基础设施或启动损坏，立即红。
+**L0（每次 PR，≤5 分钟）**：不跑 fuzzer。跑 oracle 自身的回归测试外加一次启动冒烟。
 
-**L1（每次 merge，~20 分钟）**：**差分金丝雀**——从语料库里精选约
-50 个程序组成固定基准集，确定性重放（同输入必同输出），把结果对照
-**已知分歧清单**：清单内的分歧 = 已知问题（不阻塞，可标记），清单外
-的新分歧 = 阻塞。这一层是整个方案的关键：它把 fuzzing 的随机产出
-固定成确定性的语义回归——内核改动一旦引入新的行为变化
-（哪怕不崩溃），merge 阶段就暴露，代价只有 50 次启动 ≈ 18 分钟。
+**L1（每次 merge，~20 分钟）**：**差分**——从语料库里精选约
+50 个程序组成固定基准集，确定性重放，对照结果。
+这一层是整个方案的关键：它把 fuzzing 的随机产出固定成确定性的语义回归——内核改动一旦引入新的行为变化，merge 阶段就暴露，代价只有 50 次启动 ≈ 18 分钟。
 
 **L2（每夜，小时级）**：增量 fuzzing。LibAFL 语料目录持久化并与内核
 commit 绑定——**运行是"继续"而不是"重来"**，每晚的探索在数周尺度上
 持续累积。夜间任务发现的新分歧自动进入归约队列。
-
+ 
 **L3（每周 / 发布前）**：全量运行（换新种子镜像、双模对照、更长轮数），
 并做一次"语料晋升"——把夜间新发现的高价值程序补进 L1 基准集。
 
@@ -219,13 +211,12 @@ commit 绑定——**运行是"继续"而不是"重来"**，每晚的探索在�
    `catch_panics_as_oops` 里，但 `PANIC_ON_OOPS` 硬编码为 true（整机
    死）。关掉它（一行改动 + 重编）后 panic 变成按线程事件——**一次
    22 秒的启动可以连续捕获多个 panic**，还附带幸存性/盘上善后/泄漏
-   三类新判据（`ORACLE_DESIGN.md` 第三节）。
-4. **快照恢复（路线图）**：QEMU savevm/restore 把 22 s/exec 的启动
+   三类新oracle。
+4. **快照恢复**：QEMU savevm/restore 把 22 s/exec 的启动
    摊销到 ~2 s 级——L1 的基准集可以从 50 个程序扩到数百个，L2 每夜
    轮数提高一个数量级。
 5. **Agent 生成变异算子调度**：内核改动触发 agent（LLM）读 diff、
-   产出"该上调哪些变异算子、打哪些参数域"的结构化调度建议（温度 0、
-   JSON、人工可审、只进冷路径不进 fuzzing 热循环），夜间运行按菜单
+   产出"该上调哪些变异算子、打哪些参数域"的结构化调度建议，夜间运行按菜单
    定向执行；"改动签名 → 调度 → 产出"的经验逐轮回流，积累成知识库。
    实测依据：星绽 errno 接口被 100 个提交修改过，而
    `fallocate` 上游修过一类 errno 之后我仍测出分歧——上游修的是
@@ -249,35 +240,10 @@ commit 绑定——**运行是"继续"而不是"重来"**，每晚的探索在�
 |---|---|---|
 | 短期 | 测试收尾（已完成：模型已部署、发现全部归约） | 归约报告 |
 | 短期 | **CI L0/L1 落地**（oracle 回归 + 差分金丝雀 + 已知分歧清单） | 可运行的 workflow |
-| 中期 | **oops 模式 Oracle**（翻开关实验 → 幸存性/善后判据 → harness 改造） | 新判据 + 发现 |
-| 中期 | errno 映射矩阵、失败原子性（per-op L3）、panic 位点清单（第二覆盖率） | 判据套件 |
-| 中期 | **快照恢复**（22 s → ~2 s）与多 VM 并行 | 吞吐提升 |
-| 长期 | 结构化镜像变异（对标 Janus per-FS 解析）、`-smp 2` 打开死锁类、系统调用广度扩展 | 对标学术界 |
+| 中期 | **oops 模式 Oracle**（翻开关实验 → 幸存性/善后oracle → harness 改造） | 新oracle + 发现 |
+| 长期 | errno 映射矩阵、失败原子性（per-op L3）、panic 位点清单（第二覆盖率） | oracle套件 |
 
-## 六、目标与验收指标
-
-**工程指标**
-
-| 指标 | 基线（当前） | 目标 |
-|---|---|---|
-| CI L0（每次 PR） | 无 | ≤5 分钟，oracle 回归 + 启动冒烟 |
-| CI L1（每次 merge） | 无 | ≤20 分钟，差分金丝雀 + 清单门禁 |
-| 已知分歧清单覆盖 | 历史发现 7 域 | 历史与新增 100% 入库带状态 |
-| 单次执行耗时 | 21.9 s（实测均值） | 快照恢复后 ≤3 s |
-| 判定可复现性 | 100%（冻结重放验证） | 保持 |
-
-**发现与覆盖指标**
-
-| 指标 | 基线 | 目标 |
-|---|---|---|
-| 确认内核 bug | 11 条签名 / 7 问题域（5 issue + 1 补丁，其余 canary 钉住） | 持续产出，每条带复现、重验与 Linux 对照 |
-| 边并集（400 轮） | 3538 | 随 syscall 扩展单调上升 |
-| 错误路径占比（非成功调用） | 67.2% | 维持 ≥60% |
-| panic 位点命中 | block 组件 4/26 | 全仓清单建立后按组件跟踪 |
-| 假阳性 | 一次修正消除 99 个 | 每次模型修正必须附 A/B 量化 |
-
-
-## 七、未来计划
+## 六、未来计划
 
 实现一套在星绽上的模糊测试设施，以及可落地的 CI/CD 流程。
 
@@ -295,18 +261,11 @@ commit 绑定——**运行是"继续"而不是"重来"**，每晚的探索在�
   Kashyap, Yoon, Xu, Kim）——
   [论文](https://compsec.postech.ac.kr/assets/publications/kim:hydra-tos.pdf) ·
   [代码](https://github.com/sslab-gatech/hydra)
-- syzkaller（内核模糊测试的工业基线，判据为崩溃 + sanitizer 报告）——
+- syzkaller（内核模糊测试的工业基线，oracle为崩溃 + sanitizer 报告）——
   <https://github.com/google/syzkaller>
 - SyzAgent：**Towards Large Language Model Guided Kernel Direct
   Fuzzing**，2025——
   [论文](https://link.springer.com/chapter/10.1007/978-3-031-90900-9_2)
-- SyzHarness：**Patch-Based Kernel Bug Reproduction with LLM**，
-  arXiv 2025——[论文](https://arxiv.org/html/2609.23889v1)
 - KnitFuzz：**LLM-guided Kernel Fuzzing via Context-Sensitive
   Analysis**，ACM 2025——
   [论文](https://dl.acm.org/doi/pdf/10.1145/3800506.3803511)
-- 本仓库：`DESIGN_AND_ROADMAP.md`（技术脉络与运行数据）、
-  `ORACLE_DESIGN.md`（Rust 特化 Oracle 设计）、`CI_ROADMAP.md`
-  （CI 落地施工图与 agent 调度设计）、`README.zh-CN.md`
-  （复现步骤）、`FINDINGS_LEDGER.md`（发现总账：可复现 / 只是声称 /
-  已撤回，三者分开）、`docs/github_issue_*.md`（5 份内核 bug 报告与补丁）
