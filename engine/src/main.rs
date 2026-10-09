@@ -591,8 +591,13 @@ fn main() {
         if (i + 1) % 5 == 0 || i + 1 == iters {
             let secs = t0.elapsed().as_secs_f64();
             if is_minicov {
+                // `dumps` is here because "funcs" is a number that looks
+                // meaningful either way. Without it, a run whose dumps are all
+                // failing reports a flat, plausible coverage curve; with it,
+                // the same run reports funcs=N dumps=0, which is obviously
+                // broken to anyone reading the line.
                 eprintln!(
-                    "[afl] [{:>4}/{}] t={:.0}s corpus={} findings={} funcs={} hangs={} {:.1}s/exec",
+                    "[afl] [{:>4}/{}] t={:.0}s corpus={} findings={} funcs={} hangs={} dumps={}/{} {:.1}s/exec",
                     i + 1,
                     total_disp,
                     secs,
@@ -600,6 +605,8 @@ fn main() {
                     dedup.distinct(),
                     seen_functions.len(),
                     hangs,
+                    exec.minicov_dumps,
+                    exec.minicov_dumps + exec.minicov_misses,
                     secs / (i + 1) as f64
                 );
             } else {
@@ -628,12 +635,26 @@ fn main() {
 
     if is_minicov {
         eprintln!(
-            "\n[afl] done: boots={} corpus={} distinct_findings={} functions_covered={}",
+            "\n[afl] done: boots={} corpus={} distinct_findings={} functions_covered={} coverage_dumps={}/{}",
             exec.boots,
             state.corpus().count(),
             dedup.distinct(),
-            seen_functions.len()
+            seen_functions.len(),
+            exec.minicov_dumps,
+            exec.minicov_dumps + exec.minicov_misses
         );
+        // A run that produced no coverage at all must not report a coverage
+        // figure as if it meant something. Exiting non-zero makes it
+        // impossible for a caller -- or a person reading a log -- to mistake
+        // "the plumbing never worked" for "the code was already covered".
+        if exec.minicov_dumps == 0 {
+            eprintln!(
+                "[afl] FATAL: minicov was requested but no boot produced a \
+                 coverage blob; functions_covered={} is not a measurement.",
+                seen_functions.len()
+            );
+            std::process::exit(3);
+        }
     } else {
         eprintln!("\n[afl] done: boots={} corpus={} distinct_findings={}",
             exec.boots, state.corpus().count(), dedup.distinct());

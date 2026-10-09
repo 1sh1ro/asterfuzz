@@ -173,6 +173,16 @@ pub struct QemuExec {
     pub cfg: QemuCfg,
     pub use_cov: bool,
     pub boots: u64,
+    /// Boots that produced no coverage blob despite minicov being requested.
+    ///
+    /// Counted rather than ignored because the failure is silent in the worst
+    /// way: `parse_profraw_hits` on a missing blob yields an empty set, an
+    /// empty set means "+funcs=0", and "+funcs=0" is exactly what a converged
+    /// run looks like. A run whose coverage plumbing was never wired up is
+    /// indistinguishable from a run that found nothing new -- so the counter
+    /// is what separates them after the fact.
+    pub minicov_dumps: u64,
+    pub minicov_misses: u64,
 }
 
 impl QemuExec {
@@ -181,7 +191,50 @@ impl QemuExec {
         if !use_cov {
             eprintln!("[afl] WARNING: {} not found, running blind", cfg.cov_plugin.display());
         }
-        QemuExec { cfg, use_cov, boots: 0 }
+        // Refuse to start a minicov run whose plumbing is not actually wired,
+        // instead of spending the whole budget producing "+funcs=0" lines.
+        //
+        // Both settings are environment variables (`ASTERFUZZ_ACCEL`,
+        // `ASTERFUZZ_MINICOV`) rather than command-line flags, and a run that
+        // asks for KVM without asking for minicov is a run that will report
+        // zero coverage while looking entirely healthy: no error, no warning,
+        // and a progress line whose "funcs" field is simply absent. That is
+        // what happened to an hour-long run that reported a flat coverage
+        // curve. The two checks below are the ones that would have caught it
+        // in the first second rather than after 3600 seconds.
+        if let Some(dir) = &cfg.minicov {
+            eprintln!(
+                "[afl] coverage mode: minicov -> {} (accel={})",
+                dir.display(),
+                cfg.accel
+            );
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                eprintln!(
+                    "[afl] FATAL: minicov dir {} is not usable: {e}",
+                    dir.display()
+                );
+                std::process::exit(2);
+            }
+            if !std::path::Path::new("/dev/kvm").exists() {
+                eprintln!(
+                    "[afl] FATAL: ASTERFUZZ_ACCEL={} but /dev/kvm is not present; \
+                     QEMU would fall back to TCG, where the coverage plugin \
+                     cannot run. Set ASTERFUZZ_ACCEL=tcg to run without it.",
+                    cfg.accel
+                );
+                std::process::exit(2);
+            }
+            let profdata = std::env::var("ASTERFUZZ_LLVM_PROFDATA")
+                .unwrap_or_else(|_| "/home/ubuntu/af14/llvm-profdata".to_string());
+            if !std::path::Path::new(&profdata).exists() {
+                eprintln!(
+                    "[afl] FATAL: minicov requested but llvm-profdata not found at {profdata}; \
+                     every parse would fail and the run would report zero coverage."
+                );
+                std::process::exit(2);
+            }
+        }
+        QemuExec { cfg, use_cov, boots: 0, minicov_dumps: 0, minicov_misses: 0 }
     }
 
     /// Install a fresh image for this run. Copied rather than mutated in place
@@ -270,6 +323,24 @@ impl QemuExec {
         // the 14 MB blob -- a third of a KVM boot -- which is the price of
         // having coverage feedback at all under KVM.
         let minicov_blob = self.dump_minicov(&mut child);
+        if self.cfg.minicov.is_some() {
+            if minicov_blob.is_some() {
+                self.minicov_dumps += 1;
+            } else {
+                self.minicov_misses += 1;
+                // Loud on the first few, then counted. A boot that crashed
+                // before system exit legitimately has no blob, so this is not
+                // always a fault -- but a run where most boots miss is a run
+                // whose coverage feedback is not what the log says it is.
+                if self.minicov_misses <= 5 {
+                    eprintln!(
+                        "[afl] WARNING: boot {} produced no coverage blob \
+                         ({} so far)",
+                        self.boots, self.minicov_misses
+                    );
+                }
+            }
+        }
 
         let console = std::fs::read_to_string(&self.cfg.console).unwrap_or_default();
         // An empty serial log means the guest never started, not that it
