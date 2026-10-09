@@ -94,6 +94,22 @@ setattr family was described as structurally unreachable for want of a
 drop-privilege operator, but `setresuid` sits in the engine's syscall table, so
 the mutator does assemble "drop to uid 1000, then act".
 
+**When coverage is available, corrected.** This file and the executor's own
+comment both said a boot that does not reach system exit has no coverage blob.
+Measured against the panic path, that is wrong. A 216-byte `ops.img` drives the
+block layer past the end of `/dev/vdb` during device setup and panics `parse_gpt`
+at `partition.rs:214`; in that boot the panic is at console line 12 and
+`#### Coverage: 0xffff800024000000 14207272` is at line 111, printed afterwards
+by the shutdown path. The monitor dumps it fine: a parseable profile, 23,877
+functions non-zero and 1,604 of them in `aster_core::fs`, against 35,667 and
+4,654 for a full boot. A `[X1] MOUNT_FAIL` boot prints it too.
+
+So crashing inputs are not blind to the fuzzer, and the coverage they do carry
+is the relevant kind — the path into the crash. A hang is the case that stays
+blind: a guest wedged inside a syscall never reaches the shutdown path, so no
+marker and no blob, which is also what a timeout kill produces. The narrower
+statement is the correct one: a kill or a hang has no blob, a panic does.
+
 **Two entries in the same run are not yet clean**, and the caveat is not
 optional:
 
