@@ -54,13 +54,11 @@ pub struct QemuCfg {
     pub target_image: PathBuf,
     pub workload_image: PathBuf,
     pub console: PathBuf,
-    pub cov_plugin: PathBuf,
-    pub cov_ranges: PathBuf,
-    pub cov_shm: PathBuf,
-    /// Accelerator to hand QEMU. KVM boots ~4x faster than TCG, but the
-    /// coverage plugin's TB callbacks never fire under it (measured on
-    /// QEMU 8.2: tb_trans=0, tb_exec=0, insn_exec=0), so a KVM run takes
-    /// coverage from the guest's own minicov instrumentation instead.
+    /// Accelerator to hand QEMU. Coverage always comes from the guest's own
+    /// minicov instrumentation, which works under any accelerator; KVM is the
+    /// default because it boots ~4x faster than TCG (the TCG-plugin coverage
+    /// path this engine started with was removed -- its callbacks never fired
+    /// under KVM and the plugin is not installed on the build host).
     pub accel: String,
     /// HMP monitor socket, needed only for minicov runs: the coverage blob
     /// is announced as a guest pointer, and the monitor is the only way to
@@ -70,7 +68,6 @@ pub struct QemuCfg {
     pub minicov: Option<PathBuf>,
     pub ovmf: PathBuf,
     pub boot_timeout_s: u64,
-    pub map_size: usize,
 }
 
 impl Default for QemuCfg {
@@ -78,7 +75,7 @@ impl Default for QemuCfg {
         let w = PathBuf::from("/home/ubuntu/asterfuzz");
         QemuCfg {
             asterinas: PathBuf::from("/home/ubuntu/asterinas"),
-            accel: "tcg".to_string(),
+            accel: "kvm".to_string(),
             mon_sock: w.join("mon.sock"),
             minicov: None,
             iso: w.join("asterfuzz.iso"),
@@ -86,28 +83,19 @@ impl Default for QemuCfg {
             target_image: w.join("disk.img"),
             workload_image: w.join("ops.img"),
             console: w.join("console.log"),
-            cov_plugin: PathBuf::from("/home/ubuntu/qemu-plugin-cov/libcov_edge_nogate.so"),
-            cov_ranges: PathBuf::from("/home/ubuntu/hydra-asterinas/fs_ranges.txt"),
-            cov_shm: PathBuf::from("/dev/shm/asterfuzz_cov"),
             ovmf: PathBuf::from("/root/ovmf/release/OVMF.fd"),
             boot_timeout_s: 150,
-            map_size: 65536 * 8,
         }
     }
 }
 
 impl QemuCfg {
-    /// `QemuCfg::default()` with `ASTERFUZZ_WORKDIR` and `ASTERFUZZ_COV_SHM`
-    /// applied, when they are set.
+    /// `QemuCfg::default()` with `ASTERFUZZ_WORKDIR` applied, when it is set.
     ///
-    /// Two things make a second engine unusable alongside a run in progress:
     /// QEMU takes a write lock on `disk.img`, so only one guest at a time can
-    /// use a given image, and the coverage plugin writes to a single
-    /// `/dev/shm` path, where a second QEMU truncating the segment corrupts
-    /// the first one's edge bitmap. Pointing the workdir and the shm elsewhere
-    /// lets a repro case be booted alongside the run -- at the cost of
-    /// its own copy of every image, since the seed image is inside the
-    /// workdir too.
+    /// use a given image; pointing the workdir elsewhere lets a repro case (or
+    /// a parallel instance) be booted alongside the run, at the cost of its own
+    /// copy of every image, since the seed image is inside the workdir too.
     ///
     /// Unset means exactly the old paths, so the run in progress is
     /// unaffected by this existing at all.
@@ -120,16 +108,6 @@ impl QemuCfg {
             cfg.workload_image = w.join("ops.img");
             cfg.console = w.join("console.log");
             cfg.iso = w.join("asterfuzz.iso");
-        }
-        if let Ok(s) = std::env::var("ASTERFUZZ_COV_SHM") {
-            cfg.cov_shm = PathBuf::from(s);
-        }
-        // The ranges file must match the kernel build it filters: symbol
-        // addresses move on every rebuild, and a stale file silently filters
-        // whatever code now lives at the old addresses (the Sep 22 file was
-        // doing exactly that against the Sep 27 kernel).
-        if let Ok(s) = std::env::var("ASTERFUZZ_COV_RANGES") {
-            cfg.cov_ranges = PathBuf::from(s);
         }
         if let Ok(s) = std::env::var("ASTERFUZZ_ASTERINAS") {
             cfg.asterinas = PathBuf::from(s);
@@ -149,11 +127,6 @@ impl QemuCfg {
 
 /// What one guest run produced.
 pub struct RunResult {
-    pub edges: Option<Vec<u8>>,
-    /// One u64 counter per entry of the plugin's ranges file, in file order.
-    /// Not hashed, so a nonzero entry means "this range executed" with no
-    /// aliasing -- the only coverage signal in the run that has a denominator.
-    pub ranges: Option<Vec<u8>>,
     /// Path to this run's minicov blob, when ASTERFUZZ_MINICOV is set and
     /// the guest reached system exit (a crash before it has no blob, and
     /// that is the correct answer rather than a failure).
@@ -171,7 +144,6 @@ pub struct RunResult {
 
 pub struct QemuExec {
     pub cfg: QemuCfg,
-    pub use_cov: bool,
     pub boots: u64,
     /// Boots that produced no coverage blob despite minicov being requested.
     ///
@@ -187,10 +159,6 @@ pub struct QemuExec {
 
 impl QemuExec {
     pub fn new(cfg: QemuCfg) -> Self {
-        let use_cov = cfg.cov_plugin.exists();
-        if !use_cov {
-            eprintln!("[afl] WARNING: {} not found, running blind", cfg.cov_plugin.display());
-        }
         // Refuse to start a minicov run whose plumbing is not actually wired,
         // instead of spending the whole budget producing "+funcs=0" lines.
         //
@@ -215,14 +183,13 @@ impl QemuExec {
                 );
                 std::process::exit(2);
             }
-            if !std::path::Path::new("/dev/kvm").exists() {
+            if cfg.accel == "kvm" && !std::path::Path::new("/dev/kvm").exists() {
                 eprintln!(
-                    "[afl] FATAL: ASTERFUZZ_ACCEL={} but /dev/kvm is not present; \
-                     QEMU would fall back to TCG, where the coverage plugin \
-                     cannot run. Set ASTERFUZZ_ACCEL=tcg to run without it.",
-                    cfg.accel
+                    "[afl] WARNING: ASTERFUZZ_ACCEL=kvm but /dev/kvm is missing; \
+                     QEMU will refuse to start. Use ASTERFUZZ_ACCEL=tcg to run \
+                     without it, at ~4x the boot time -- coverage itself comes \
+                     from the guest and works either way."
                 );
-                std::process::exit(2);
             }
             let profdata = std::env::var("ASTERFUZZ_LLVM_PROFDATA")
                 .unwrap_or_else(|_| "/home/ubuntu/af14/llvm-profdata".to_string());
@@ -234,19 +201,13 @@ impl QemuExec {
                 std::process::exit(2);
             }
         }
-        QemuExec { cfg, use_cov, boots: 0, minicov_dumps: 0, minicov_misses: 0 }
+        QemuExec { cfg, boots: 0, minicov_dumps: 0, minicov_misses: 0 }
     }
 
-    /// Install a fresh image for this run. Copied rather than mutated in place
-    /// so a run that dies mid-write cannot poison the next one.
-    pub fn reset_image(&self) -> std::io::Result<()> {
-        self.stage_image(&self.cfg.seed_image)
-    }
-
-    /// Stage a specific image as the run's filesystem. `reset_image` is the
-    /// pristine case; the run's dirty rounds stage one of the frozen
-    /// fixtures instead. The copy is the whole image every time: fixtures are
-    /// immutable inputs, never evolved in place.
+    /// Stage a specific image as the run's filesystem: the pristine seed, one
+    /// of the frozen fixtures, or (with ASTERFUZZ_FIXTURE) a pinned one. The
+    /// copy is the whole image every time -- images are immutable inputs here,
+    /// never evolved in place.
     pub fn stage_image(&self, src: &std::path::Path) -> std::io::Result<()> {
         std::fs::copy(src, &self.cfg.target_image)?;
         Ok(())
@@ -277,12 +238,6 @@ impl QemuExec {
     pub fn run(&mut self, input: &SysInput) -> Result<RunResult, String> {
         self.write_workload(&input.prog.serialize()).map_err(|e| e.to_string())?;
         let _ = std::fs::remove_file(&self.cfg.console);
-        if self.use_cov {
-            let _ = std::fs::remove_file(&self.cfg.cov_shm);
-            let mut r = self.cfg.cov_shm.clone();
-            r.set_extension("rng");
-            let _ = std::fs::remove_file(&r);
-        }
         if self.cfg.minicov.is_some() {
             let _ = std::fs::remove_file(&self.cfg.mon_sock);
         }
@@ -385,36 +340,7 @@ impl QemuExec {
                 line.trim()
             ));
         }
-        let edges = if self.use_cov && self.cfg.cov_shm.exists() {
-            let b = std::fs::read(&self.cfg.cov_shm).map_err(|e| e.to_string())?;
-            // Slice to the configured map width rather than trusting the file:
-            // the plugin's shm is larger than the bitmap (it carries its own
-            // header/trailer), and handing the feedback a longer buffer than
-            // the history map was sized for panics on the resize path.
-            let n = self.cfg.map_size.min(b.len());
-            Some(b[..n].to_vec())
-        } else {
-            None
-        };
-        // The same plugin writes a second file next to the bitmap: one u64
-        // counter per entry of the ranges file, i.e. per symbol-sized chunk
-        // of FS code. That is what makes a coverage percentage possible --
-        // the edge bitmap is a hash, so its nonzero count has no denominator
-        // to divide by (see the EDGE_SLOTS note in main.rs). Ranges are not
-        // hashed, so `hit / ranges_total` is a real fraction, and hydra's
-        // cov_functions.py attributes the misses back to symbols the same way.
-        let rng_path = {
-            let p = self.cfg.cov_shm.as_os_str().to_os_string();
-            let mut q = std::path::PathBuf::from(&p);
-            q.set_extension("rng");
-            q
-        };
-        let ranges = if self.use_cov && rng_path.exists() {
-            std::fs::read(&rng_path).ok()
-        } else {
-            None
-        };
-        Ok(RunResult { edges, ranges, minicov_blob, console, timed_out, dur })
+        Ok(RunResult { minicov_blob, console, timed_out, dur })
     }
 
     /// Read the minicov blob out of a guest that has announced it and halted.
@@ -468,30 +394,18 @@ impl QemuExec {
     }
 
     fn qemu_args(&self) -> Vec<String> {
-        // Exactly one coverage source, and minicov changes two more things:
-        // it needs a monitor socket to read the blob back, and it must NOT
-        // carry isa-debug-exit, whose whole job is to end the QEMU before a
-        // monitor could be used.
+        // A minicov run needs a monitor socket to read the blob back, and it
+        // must NOT carry isa-debug-exit, whose whole job is to end the QEMU
+        // before a monitor could be used. A blind run has no blob to fetch and
+        // takes the debug-exit device instead.
         const EXIT_DEV: &str = "-device isa-debug-exit,iobase=0xf4,iosize=0x04";
-        let (plugin, monitor, debug_exit) = if self.cfg.minicov.is_some() {
+        let (monitor, debug_exit) = if self.cfg.minicov.is_some() {
             (
-                String::new(),
                 format!("-monitor unix:{},server,nowait", self.cfg.mon_sock.display()),
                 String::new(),
             )
-        } else if self.use_cov {
-            (
-                format!(
-                    "-plugin {},out={},ranges={},gate=0",
-                    self.cfg.cov_plugin.display(),
-                    self.cfg.cov_shm.display(),
-                    self.cfg.cov_ranges.display()
-                ),
-                String::new(),
-                EXIT_DEV.to_string(),
-            )
         } else {
-            (String::new(), String::new(), EXIT_DEV.to_string())
+            (String::new(), EXIT_DEV.to_string())
         };
         let raw = format!(
             "-drive file={},format=raw,index=2,media=cdrom \
@@ -506,7 +420,7 @@ write-zeroes=off,event_idx=off,indirect_desc=off \
              -device virtio-blk-pci,bus=pcie.0,addr=0xd,drive=x3,serial=vw2,\
 disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1 \
              -drive if=none,format=raw,id=x3,file={} \
-             -bios {} {}",
+             -bios {}",
             self.cfg.iso.display(),
             self.cfg.accel,
             self.cfg.console.display(),
@@ -515,7 +429,6 @@ disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1 \
             self.cfg.target_image.display(),
             self.cfg.workload_image.display(),
             self.cfg.ovmf.display(),
-            plugin,
         );
         raw.split_whitespace().map(|s| s.to_string()).collect()
     }

@@ -70,13 +70,6 @@ impl Arg {
     pub fn var(i: u32) -> Self {
         Arg { is_variable: 1, payload: i as u64 }
     }
-    pub fn is_var(&self) -> bool {
-        self.is_variable != 0
-    }
-    /// The literal, as the guest would read it: a raw 64-bit word.
-    pub fn as_i64(&self) -> i64 {
-        self.payload as i64
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,9 +186,6 @@ impl Prog {
         Ok(pr)
     }
 
-    pub fn find_var(&self, name: &str) -> Option<usize> {
-        self.variables.iter().position(|v| v.name == name)
-    }
 }
 
 struct Cursor<'a> {

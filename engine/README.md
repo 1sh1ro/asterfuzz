@@ -18,29 +18,32 @@ This is why LibAFL's input is a `Prog` (`src/input.rs`) rather than
 syscalls; a byte-level mutator over the wire format could only do that by
 accident, and it would have no idea which four bytes are the `mode` argument.
 
-## What LibAFL is doing
+## What decides the next input
 
-`MaxMapFeedback` over a `StdMapObserver` holding the coverage bitmap the QEMU
-TCG plugin writes to `/dev/shm`, with `StdState` keeping the novelty history.
-That is the "map coverage back into a LibAFL bitmap and let it decide the next
-step" loop, and it is a real LibAFL feedback, not a reimplementation of one.
+The guest's own minicov instrumentation (the kernel is built with LLVM
+source-based coverage). Each boot dumps a profile through the QEMU monitor,
+`llvm-profdata show --all-functions --counts` turns it into counters, and the
+engine keeps two sets: the **functions** entered (for the numbers in the docs)
+and the **features** — every function's entry count and every block/region
+counter, each quantized into AFL's `count_class_lookup8` bucket. A feature is
+novel if no earlier boot produced that (counter, bucket); that is the keep
+rule, and it is the minicov analogue of AFL's edge map with hit-count
+bucketing. Bucketing is sound here because the coverage is deterministic: two
+boots of the same program on the same image differ in zero features.
+
+The QEMU TCG-plugin path this engine started with is **gone**: its callbacks
+never fired under KVM (the only accelerator these runs use), it needed a
+plugin binary that is not installed on the build host, and a run that selected
+it printed "running blind" while reporting a flat, plausible-looking coverage
+curve. With `ASTERFUZZ_MINICOV` unset the run is now *explicitly* blind — no
+profiles, nothing kept on novelty — which is the control arm, and it says so in
+its first line.
 
 The QEMU loop itself is written out rather than going through LibAFL's
 `Executor` trait. That trait wants an observer tuple, an event manager and an
 exit-kind plumbed through a target that here does exactly one thing — write a
-blob to a disk, boot, read a bitmap. Calling `feedback.is_interesting` directly
-is the same decision LibAFL's own fuzzer makes, minus the generics.
-
-### The coverage map is 512 KiB, not 64 KiB
-
-`config.MAP_SIZE` in the Python run is 65536, and the plugin's shared
-memory is `MAP_SIZE * 8` *bytes*. The run reads all 524288 of them. An
-early version of this engine read 65536 and reported coverage frozen at 294
-edges while the run sat at 2366 — a ratio of almost exactly 8, which is
-the whole story. The observer is now sized to the real bitmap width, and the
-progress line reports the union of every edge seen so far rather than whichever
-map happened to be loaded last, so a boot that dies early no longer looks like
-the run lost all its coverage.
+blob to a disk, boot, read a profile. LibAFL is still the mutator/input
+vocabulary (`Input`, `Mutator`, `MutationResult`); the queue is a `Vec`.
 
 ## Two toolchain problems worth writing down
 
@@ -207,6 +210,87 @@ dead on arrival:
 ```sh
 python3 -m oracle.mkseeds /home/ubuntu/asterfuzz/seed_ext2_v2.img /home/ubuntu/asterafl/seeds_v2
 ```
+
+### Coverage filtering (when minicov is on)
+
+Three optional variables decide what coverage is measured and what the signal
+is; measurements are in `docs/FINDINGS_LEDGER.md` §1b.
+
+| variable | effect |
+|---|---|
+| `ASTERFUZZ_COV_FILTER=10aster_core2fs` | keep only functions whose mangled name contains the string — `aster_core`'s `fs` module, not the whole kernel |
+| `ASTERFUZZ_COV_BASELINE=<blob.raw>[:<blob>…]` | seed the seen set from same-ISO blobs (an empty program's boot per pool image), so the harness and the image pool are not counted as new coverage; an unreadable baseline exits |
+| `ASTERFUZZ_COV_MEASURE_ONLY=1` | collect and report coverage, but never keep an input on novelty |
+| `ASTERFUZZ_SCHEDULE=random` | restore the pre-AFL parent rule (uniform, half the time from the last four pool entries); default is AFL's queue walk (§1e) |
+| `ASTERFUZZ_FIXTURE=<n>` | pin every boot (seed pass included) to fixture `n` — the image dimension held constant, for measuring it or re-running a finding that depended on it (§1c) |
+| `ASTERFUZZ_FIXDIR=<dir>` | per-run fixture directory; the builder deletes and repopulates it, so **parallel runs must not share the default** |
+| `ASTERFUZZ_NO_FIXBUILD=1` | read `ASTERFUZZ_FIXDIR` as-is instead of rebuilding it — how a pre-minted, coverage-calibrated image pool is handed to a run (§1b/§1c) |
+
+Coverage is counted in **features**: every function's entry count and every
+block/region counter, each quantized into AFL's `count_class_lookup8` bucket
+(`parse_profraw_features`). This is the minicov analogue of AFL's edge map with
+hit-count bucketing, and it is what the keep rule reads. Functions are reported
+beside it because every earlier number in the docs is a function count.
+
+All of these are off when unset, and an *empty* value counts as unset. The final
+line reports both layers, the baselines, and each run's own contribution:
+
+```
+[afl] done: boots=43 corpus=23 distinct_findings=8 functions_covered=5259 \
+      fuzzer_added=603 features_covered=9359 fuzzer_added_features=1269 \
+      filtered_total=19997 baseline=4656 baseline_features=8090 coverage_dumps=43/43
+```
+
+## Building without network
+
+The build host (`tabby-14`) is a sealed container: DNS resolves, but every
+outbound TCP connection times out — `crates.io`, the rsproxy/ustc/tuna mirrors
+and apt alike. What it does have: clang 14/18 with libclang, `libssl-dev`,
+`libz3-dev`, `pkg-config`, and a Rust 1.85.0 toolchain at `/opt/rust` (not on
+`PATH`). The only missing piece is the crate dependency tree, so vendor it on a
+machine that does reach crates.io and carry it over:
+
+```sh
+# where crates.io is reachable, in a copy of this directory
+cargo update -p uuid --precise 1.26.1          # see below
+cargo vendor --versioned-dirs vendor-deps
+tar czf vendor-deps.tar.gz vendor-deps Cargo.lock
+scp vendor-deps.tar.gz Cargo.lock tabby-14:/home/ubuntu/af14/
+```
+
+```sh
+# on tabby-14
+cd /home/ubuntu/af14 && tar xzf vendor-deps.tar.gz
+mkdir -p engine/.cargo && cat > engine/.cargo/config.toml <<'EOF'
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "/home/ubuntu/af14/vendor-deps"
+EOF
+cd engine && PATH=/opt/rust/bin:$PATH cargo build --release --offline -j 32
+```
+
+Three traps, each paid for once:
+
+- **`uuid` must be pinned.** libafl's `std` feature pulls `uuid`, versions
+  1.27+ declare `rust-version = 1.89`, and the host toolchain is 1.85.0, so
+  cargo refuses to build it. `cargo update -p uuid --precise 1.26.1` picks the
+  newest release that still declares 1.85.0.
+- **The tarball has to land one level down.** Extracting with
+  `--strip-components=1 --wildcards "vendor-deps/*"` scatters the 110 crate
+  directories into the parent; the source replacement then reads an empty
+  directory and cargo fails with "no matching package named `libafl` found".
+  Extract the archive as it is (it already carries the directory), or move the
+  strays back into `vendor-deps/`.
+- **The vendored tree does not contain `libafl_bolts`.** `[patch.crates-io]`
+  in `Cargo.toml` points that crate at `vendor/libafl_bolts` (the upstream
+  source with `tuples::type_eq` replaced — see the comment there), so the path
+  directory has to exist; it is in the repository, and `cargo vendor` resolves
+  everything else.
+
+After that, rebuilds are incremental: source-only changes recompile `asterafl`
+alone, about 1–2 s on 64 cores.
 
 ## The throughput ceiling, stated plainly
 

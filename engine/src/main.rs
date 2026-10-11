@@ -6,13 +6,18 @@
 //! the Python oracle's job is to say whether the kernel's answers matched the
 //! model.
 //!
-//! LibAFL owns the feedback here for real: `MaxMapFeedback` over an
-//! `StdMapObserver` holding the plugin's bitmap decides what is interesting,
-//! and `StdState` keeps the novelty history. The QEMU loop is written out
-//! rather than going through libAFL's `Executor` trait because that trait's
-//! signature wants an observer tuple, an event manager and an exit-kind
-//! plumbing that a 25-second full-system boot does not actually use -- the
-//! executor here does one thing, and does it directly.
+//! Coverage comes from the guest's own minicov instrumentation (the kernel is
+//! built with LLVM source-based coverage): each boot dumps a profile through
+//! the monitor, and `llvm-profdata` turns it into features -- function entry
+//! counts and every region counter, bucketed AFL-style. Nothing else feeds the
+//! loop. The QEMU TCG-plugin path this engine started with was removed: its
+//! callbacks never fired under KVM, which is the only accelerator these runs
+//! use, and the plugin is not installed on the build host at all -- a run that
+//! selected it printed "running blind" and reported a flat, plausible-looking
+//! coverage curve. The QEMU loop is written out rather than going through
+//! libAFL's `Executor` trait because that trait's signature wants an observer
+//! tuple, an event manager and exit-kind plumbing that a full-system boot does
+//! not use -- the executor here does one thing, and does it directly.
 
 mod executor;
 mod image;
@@ -26,16 +31,7 @@ use std::collections::HashSet;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use libafl::corpus::{Corpus, InMemoryCorpus, Testcase};
 use libafl::inputs::Input;
-use libafl::events::NopEventManager;
-use libafl::executors::ExitKind;
-use libafl::feedbacks::{Feedback, MapFeedbackMetadata, MaxMapFeedback};
-use libafl::observers::StdMapObserver;
-use libafl::state::{HasCorpus, StdState};
-use libafl_bolts::ownedref::OwnedMutSlice;
-use libafl_bolts::tuples::tuple_list;
-use libafl_bolts::rands::StdRand;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -44,25 +40,6 @@ use input::SysInput;
 use mutator::SysMutator;
 use oracle::{Dedup, Finding, Oracle};
 use syscalls::SysTable;
-
-/// Coverage map width, in edges.
-///
-/// The plugin's shared map is `config.MAP_SIZE` u64 counters, one per edge,
-/// `config.MAP_SIZE * 8` bytes in total; the Python run reads exactly that
-/// (`shm.read_bytes()[:config.MAP_SIZE * 8]`). Reading only the first 65536
-/// bytes sees one eighth of the map -- which is why an early run reported a
-/// frozen 294 edges against the Python run's 2366, the ratio being almost
-/// exactly 8. The whole map has to be observed or the feedback is blind to
-/// seven eighths of what the guest executes.
-///
-/// The unit is the u64 slot, not the byte. Counting nonzero *bytes* -- as
-/// `absorb` and the observer both used to -- treats one counter as up to
-/// eight "edges": an edge hit 300 times in one boot contributes its low byte
-/// and its next byte, and the 400-run's 3538 was really 3131 edges plus 407
-/// hot-counter high bytes. Slot-granularity also gives the feedback one
-/// entry per edge, so a counter crossing 256 stops looking like a brand-new
-/// transition.
-const EDGE_SLOTS: usize = 65536;
 
 /// Load the seed corpus: programs the Python side already found interesting,
 /// one serialized program per file.
@@ -85,11 +62,6 @@ fn load_seeds(dir: &str) -> Vec<SysInput> {
 }
 
 fn main() {
-    // libAFL is built without `serdeany_autoreg`, so the feedback's history
-    // type has to be registered by hand or every `is_interesting` call aborts
-    // on an empty type registry. The returned token must outlive main.
-    let _registry_token = unsafe { MapFeedbackMetadata::<u8>::register() };
-
     let a: Vec<String> = std::env::args().collect();
     let arg = |k: &str, d: &str| -> String {
         a.iter()
@@ -169,17 +141,38 @@ fn main() {
     // months of measured corrections that a Rust port would get wrong first.
     const P_DIRTY: f64 = 0.25;
     const N_FIXTURES: usize = 4;
-    let fixdir = std::path::PathBuf::from("/home/ubuntu/asterfuzz/fixtures");
-    let built = Command::new("python3")
-        .args([
-            "-m", "asterfuzz.fixtures",
-            exec.cfg.seed_image.display().to_string().as_str(),
-            fixdir.display().to_string().as_str(),
-            &N_FIXTURES.to_string(),
-        ])
-        .current_dir("/home/ubuntu")
-        .stdin(Stdio::null())
-        .status();
+    // Per-run fixture directory. The default is the historical path, but two
+    // engines starting at once both call the builder, which deletes and
+    // repopulates this directory -- so parallel runs (or a repro booting
+    // alongside a campaign) need their own copy or they race on the files.
+    let fixdir = std::path::PathBuf::from(
+        std::env::var("ASTERFUZZ_FIXDIR")
+            .unwrap_or_else(|_| "/home/ubuntu/asterfuzz/fixtures".to_string()),
+    );
+    // A pre-minted pool replaces the builder: a calibration phase writes its
+    // kept images into the fixdir and starts the run with the builder
+    // disabled, so the pool is exactly what was measured rather than four
+    // fresh random pokes.
+    let no_fixbuild = std::env::var("ASTERFUZZ_NO_FIXBUILD")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .is_some();
+    let built: Option<std::io::Result<std::process::ExitStatus>> = if no_fixbuild {
+        None
+    } else {
+        Some(
+            Command::new("python3")
+                .args([
+                    "-m", "asterfuzz.fixtures",
+                    exec.cfg.seed_image.display().to_string().as_str(),
+                    fixdir.display().to_string().as_str(),
+                    &N_FIXTURES.to_string(),
+                ])
+                .current_dir("/home/ubuntu")
+                .stdin(Stdio::null())
+                .status(),
+        )
+    };
     let mut fixtures: Vec<std::path::PathBuf> = match std::fs::read_dir(&fixdir) {
         Ok(rd) => rd
             .flatten()
@@ -189,29 +182,57 @@ fn main() {
         Err(_) => Vec::new(),
     };
     fixtures.sort();
-    if built.map(|s| s.success()).unwrap_or(false) && !fixtures.is_empty() {
+    let fix_build_ok = matches!(&built, Some(Ok(st)) if st.success());
+    if no_fixbuild && !fixtures.is_empty() {
+        eprintln!(
+            "[afl] image fixtures: {} (pre-minted, builder disabled)",
+            fixtures.len()
+        );
+    } else if no_fixbuild {
+        eprintln!(
+            "[afl] WARNING: ASTERFUZZ_NO_FIXBUILD is set but {} has no \
+             fix* images; running pristine-only",
+            fixdir.display()
+        );
+        fixtures = vec![exec.cfg.seed_image.clone()];
+    } else if fix_build_ok && !fixtures.is_empty() {
         eprintln!("[afl] image fixtures: {} (fix0 pristine, frozen)", fixtures.len());
     } else {
         eprintln!("[afl] WARNING: fixture build failed, running pristine-only");
         fixtures = vec![exec.cfg.seed_image.clone()];
     }
 
-    // The coverage bitmap.
+    // Optional: pin every boot -- the seed pass included -- to one fixture
+    // image.
     //
-    // Two things here are deliberate. The map is *owned* by the observer rather
-    // than borrowed from a local `Vec`, because `OwnedMutSlice: Clone` deep
-    // copies -- so any scheme that clones the observer to get a second handle
-    // silently gives the two handles different buffers and the feedback reads a
-    // map nobody ever writes. And it is *not* wrapped in `track_indices()`:
-    // that exists for `IndexesLenTimeMinimizerScheduler`, which this engine
-    // does not use, and the wrapper hides the inner observer, leaving no way to
-    // load a run's edges into it. The feedback is built from this same instance
-    // so its handle resolves against this tuple.
-    let mut obs_tuple = tuple_list!(StdMapObserver::from_ownedref(
-        "edges",
-        OwnedMutSlice::from(vec![0u8; EDGE_SLOTS]),
-    ));
-    let mut feedback = MaxMapFeedback::new(&obs_tuple.0);
+    // Normally the fixtures are drawn per iteration (25% dirty) and the seed
+    // pass always runs against the pristine seed, so no single run can answer
+    // "how much of this coverage is the image's doing?" -- the same program
+    // never runs against two images. Pinning the index turns that into a
+    // five-run matrix over one program set, and it is also what a finding's
+    // repro wants when the image turned out to matter.
+    let force_fixture: Option<usize> = std::env::var("ASTERFUZZ_FIXTURE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse().unwrap_or_else(|_| {
+                eprintln!("[afl] FATAL: ASTERFUZZ_FIXTURE={s} is not a number");
+                std::process::exit(2);
+            })
+        });
+    if let Some(i) = force_fixture {
+        if i >= fixtures.len() {
+            eprintln!(
+                "[afl] FATAL: ASTERFUZZ_FIXTURE={i} but only {} fixtures exist",
+                fixtures.len()
+            );
+            std::process::exit(2);
+        }
+        eprintln!(
+            "[afl] image pinned: every boot runs against {}",
+            fixtures[i].display()
+        );
+    }
 
     let mut rng = StdRng::seed_from_u64(seed);
     // The path pool, built from the same frozen seed the fixtures derive from.
@@ -240,15 +261,11 @@ fn main() {
     }
     let mut mutator = SysMutator::new(table, 96, pool);
 
-    let mut state: StdState<_, _, _, _> = StdState::new(
-        StdRand::with_seed(seed ^ 0x5DEECE66D),
-        InMemoryCorpus::<SysInput>::new(),
-        InMemoryCorpus::new(),
-        &mut feedback,
-        &mut (),
-    )
-    .expect("state");
-    feedback.init_state(&mut state).expect("feedback init");
+    // The queue of inputs the run kept. This used to be libAFL's `StdState` +
+    // `InMemoryCorpus`; with the plugin feedback gone there is nothing for the
+    // state to hold that a `Vec` does not, and a `Vec` is what the AFL queue
+    // discipline (round-robin over entries, append on keep) wants anyway.
+    let mut corpus: Vec<SysInput> = Vec::new();
 
     let seeds = load_seeds(&seed_dir);
     eprintln!(
@@ -261,12 +278,17 @@ fn main() {
         eprintln!("[afl] WARNING: no seeds in {seed_dir}; starting from one built-in");
     }
 
-    // Union of every edge seen so far, so the progress line reports the
-    // run's coverage rather than whichever map happened to be loaded last.
-    // A boot that dies before the guest touches the filesystem leaves an
-    // all-zero map, and counting the observer alone makes that look like the
-    // run lost all its coverage.
-    let is_minicov = exec.cfg.minicov.is_some();
+    // Coverage is on iff a dump directory was given. Without it the run is
+    // BLIND -- no profiles, nothing kept on novelty, and the faster boot that
+    // comes with skipping the dump. A blind run is a legitimate control arm,
+    // but it must say so.
+    let coverage = exec.cfg.minicov.is_some();
+    if !coverage {
+        eprintln!(
+            "[afl] WARNING: ASTERFUZZ_MINICOV is unset -- running BLIND \
+             (no coverage collected, nothing kept on novelty)"
+        );
+    }
     let profdata_bin = std::env::var("ASTERFUZZ_LLVM_PROFDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from("/home/ubuntu/af14/llvm-profdata"));
@@ -274,47 +296,121 @@ fn main() {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from("/home/ubuntu/af14"));
     let mut seen_functions: HashSet<u64> = HashSet::new();
+    // The feature set is what the keep rule reads (functions + bucketed
+    // counters, see parse_profraw_features); the function set is kept beside it
+    // because every earlier number in the docs is a function count.
+    let mut seen_features: HashSet<u64> = HashSet::new();
+    let mut fs_total: usize = 0;
+    let mut baseline_functions: usize = 0;
+    let mut baseline_features: usize = 0;
 
-    if is_minicov {
+    // Coverage filtering, both optional and both off by default so a run with
+    // neither behaves exactly as before.
+    //
+    // `ASTERFUZZ_COV_FILTER` keeps only functions whose mangled name contains
+    // the string -- `10aster_core2fs` is the length-prefixed v0-mangling form
+    // of the crate `aster_core`'s `fs` module, and substring matching on bare
+    // words like "fs" is not usable because `2fs` occurs inside generic `core`
+    // symbols. `ASTERFUZZ_COV_BASELINE` names a blob from the same ISO whose
+    // covered functions are seeded into the seen set before the run starts:
+    // the harness mounts the image and recursively lists it on every boot, so
+    // without subtracting that boot-shaped baseline the first testcase already
+    // looks like it covered 4,654 filesystem functions and every later "new
+    // function" is allocator drift.
+    //
+    // Exiting when a requested baseline cannot be read is deliberate. An
+    // unreadable baseline would degrade silently to "no baseline", i.e. every
+    // boot looks novel and the run reports a number that means something other
+    // than what its command line says.
+    let cov_filter = std::env::var("ASTERFUZZ_COV_FILTER")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let cov_baseline = std::env::var("ASTERFUZZ_COV_BASELINE")
+        .ok()
+        .filter(|s| !s.is_empty());
+    // Measurement without steering. Blobs are still dumped and parsed and the
+    // coverage numbers are still reported, but a boot that reaches new
+    // functions is never marked interesting, so the corpus and the mutation
+    // pool stay exactly the seed set -- the selection behaviour of the blind
+    // arm. It exists so that "does the signal help?" can be asked of two arms
+    // that both produce coverage data; without it the coverage-free arm has no
+    // blobs to measure.
+    // An empty value is not "set": the run scripts build the engine's
+    // environment from `${VAR:-}`-style placeholders, so an unset option
+    // arrives as `VAR=`, and `is_ok()` alone would turn every empty variable
+    // into an enabled one.
+    let cov_measure_only = std::env::var("ASTERFUZZ_COV_MEASURE_ONLY")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .is_some();
+
+    if coverage {
         eprintln!(
             "[afl] coverage mode: minicov (llvm-profdata={}, ld_path={})",
             profdata_bin.display(),
             profdata_ld.display()
         );
+        if let Some(pat) = &cov_filter {
+            eprintln!("[afl] coverage filter: names containing {pat:?}");
+        }
+        match &cov_baseline {
+            Some(paths) => {
+                // A colon-separated list: every blob's coverage is pre-spent.
+                // The calibration phase passes one blob per pool image, which
+                // is how image-attributable coverage stops being credited to
+                // whichever program happens to run against that image first.
+                let mut fn_union: HashSet<u64> = HashSet::new();
+                let mut feat_union: HashSet<u64> = HashSet::new();
+                let mut total = 0usize;
+                let mut n_blobs = 0usize;
+                for p in paths.split(':').filter(|s| !s.is_empty()) {
+                    let (fns, feats, t) = parse_profraw_features(
+                        &profdata_bin,
+                        &profdata_ld,
+                        std::path::Path::new(p),
+                        cov_filter.as_deref(),
+                    )
+                    .unwrap_or_else(|e| {
+                        eprintln!("[afl] FATAL: baseline {p} is unreadable: {e}");
+                        std::process::exit(2);
+                    });
+                    total = total.max(t);
+                    n_blobs += 1;
+                    fn_union.extend(fns);
+                    feat_union.extend(feats);
+                }
+                baseline_functions = fn_union.len();
+                baseline_features = feat_union.len();
+                fs_total = total;
+                seen_functions = fn_union;
+                seen_features = feat_union;
+                eprintln!(
+                    "[afl] coverage baseline: {baseline_functions} functions / \
+                     {baseline_features} features from {n_blobs} blob(s) \
+                     ({fs_total} match the filter)"
+                );
+            }
+            None if cov_filter.is_some() => eprintln!(
+                "[afl] WARNING: coverage filter without a baseline; the harness \
+                 path will count as new coverage on every boot"
+            ),
+            None => {}
+        }
+        if cov_measure_only {
+            eprintln!(
+                "[afl] coverage MEASURE-ONLY: blobs are collected and reported, \
+                 but novelty never keeps an input"
+            );
+        }
     }
 
-    let mut seen_edges: HashSet<u32> = HashSet::new();
-    let absorb = |edges: Option<&[u8]>, seen: &mut HashSet<u32>| {
-        if let Some(e) = edges {
-            for (i, w) in e.chunks_exact(8).enumerate().take(EDGE_SLOTS) {
-                if w.iter().any(|&b| b != 0) {
-                    seen.insert(i as u32);
-                }
-            }
-        }
-    };
-
-    // Function-level coverage: one bit per range of the ranges file, i.e. per
-    // symbol-sized chunk of FS code, accumulated across every boot.
-    //
-    // This is the number with a denominator. The edge bitmap counts hashed
-    // slots, so its nonzero count is not a coverage fraction and cannot be
-    // divided by anything; ranges are not hashed, so hit/total is a rate over
-    // code the kernel actually contains. Ranges counted as executed means the
-    // plugin saw a TB start inside them, so this is code coverage, not edge
-    // coverage -- the same thing hydra's cov_functions.py reports.
-    let mut seen_ranges: HashSet<u32> = HashSet::new();
-    let mut ranges_total: usize = 0;
-    let absorb_ranges = |ranges: Option<&[u8]>, seen: &mut HashSet<u32>, total: &mut usize| {
-        if let Some(b) = ranges {
-            let n = b.len() / 8;
-            *total = (*total).max(n);
-            for (i, w) in b.chunks_exact(8).enumerate() {
-                if w.iter().any(|&c| c != 0) {
-                    seen.insert(i as u32);
-                }
-            }
-        }
+    // Appended to every per-boot feedback line so the union is readable as
+    // "fuzzer contribution + boot baseline" without re-deriving it from the
+    // startup line.
+    let base_note = if cov_baseline.is_some() {
+        format!(", baseline={baseline_functions}")
+    } else {
+        String::new()
     };
 
     // Evaluate the seeds first: they are the inputs most likely to produce
@@ -323,8 +419,10 @@ fn main() {
     let mut pool: Vec<SysInput> = Vec::new();
     let mut launch_failures = 0u32;
     for (si, s) in seeds.into_iter().enumerate() {
-        if exec.reset_image().is_err() {
-            eprintln!("[afl] FATAL: cannot stage {}", exec.cfg.seed_image.display());
+        let stage_src = force_fixture
+            .map_or_else(|| exec.cfg.seed_image.clone(), |i| fixtures[i].clone());
+        if exec.stage_image(&stage_src).is_err() {
+            eprintln!("[afl] FATAL: cannot stage {}", stage_src.display());
             std::process::exit(2);
         }
         let r = match exec.run(&s) {
@@ -344,47 +442,46 @@ fn main() {
             }
         };
         launch_failures = 0;
-        let (interesting, feedback_disp) = if is_minicov {
-            let hits = if let Some(blob) = &r.minicov_blob {
-                parse_profraw_hits(&profdata_bin, &profdata_ld, blob).unwrap_or_default()
+        let (interesting, feedback_disp) = if coverage {
+            let (fns, feats, total) = if let Some(blob) = &r.minicov_blob {
+                parse_profraw_features(&profdata_bin, &profdata_ld, blob, cov_filter.as_deref())
+                    .unwrap_or_default()
             } else {
-                HashSet::new()
+                (HashSet::new(), HashSet::new(), 0)
             };
+            if total > 0 {
+                fs_total = total;
+            }
+            // Novelty is counted in features (bucketed counters), not in
+            // functions: a branch taken for the first time inside a function
+            // the run already knew is a new feature and was invisible before.
             let mut gained = 0;
-            for h in hits {
-                if seen_functions.insert(h) {
+            for f in feats {
+                if seen_features.insert(f) {
                     gained += 1;
                 }
             }
-            let is_int = gained > 0;
-            (is_int, format!("+funcs={gained} (total={})", seen_functions.len()))
+            for h in fns {
+                seen_functions.insert(h);
+            }
+            let is_int = gained > 0 && !cov_measure_only;
+            (
+                is_int,
+                format!(
+                    "+feat={gained} (fns={} feats={}{base_note})",
+                    seen_functions.len(),
+                    seen_features.len()
+                ),
+            )
         } else {
-            load_edges(&mut obs_tuple.0, r.edges.as_deref());
-            let before = seen_edges.len();
-            absorb(r.edges.as_deref(), &mut seen_edges);
-            absorb_ranges(r.ranges.as_deref(), &mut seen_ranges, &mut ranges_total);
-            let is_int = feedback
-                .is_interesting(
-                    &mut state,
-                    &mut NopEventManager::new(),
-                    &s,
-                    &obs_tuple,
-                    &ExitKind::Ok,
-                )
-                .unwrap_or(false);
-            (is_int, format!("+edges={}", seen_edges.len() - before))
+            // Blind run: nothing measured, nothing kept.
+            (false, String::from("+blind"))
         };
         // Per-seed tags rather than one shared "seed": a shared tag makes each
         // seed's console overwrite the previous one's, after which no claim
         // about an individual seed can be checked against what it printed.
         let tag = format!("seed{si}");
         let _ = oracle.check(&s, &r.console, &tag, r.timed_out, r.dur, None, false);
-        if let Some(e) = &r.edges {
-            let _ = std::fs::write(
-                std::path::Path::new(&out_dir).join(format!("{tag}.edges")),
-                e,
-            );
-        }
         eprintln!(
             "[afl] seed{si} ops={} {} kept={}",
             s.prog.syscalls.len(),
@@ -392,16 +489,7 @@ fn main() {
             interesting
         );
         if interesting {
-            let mut tc = Testcase::new(s.clone());
-            if !is_minicov {
-                let _ = feedback.append_metadata(
-                    &mut state,
-                    &mut NopEventManager::new(),
-                    &obs_tuple,
-                    &mut tc,
-                );
-            }
-            let _ = state.corpus_mut().add(tc);
+            corpus.push(s.clone());
         }
         pool.push(s);
     }
@@ -411,11 +499,11 @@ fn main() {
     }
     eprintln!(
         "[afl] seed pass done: corpus={} {}",
-        state.corpus().count(),
-        if is_minicov {
-            format!("funcs={}", seen_functions.len())
+        corpus.len(),
+        if coverage {
+            format!("funcs={} feats={}", seen_functions.len(), seen_features.len())
         } else {
-            format!("edges={}", seen_edges.len())
+            String::from("blind")
         }
     );
 
@@ -423,6 +511,15 @@ fn main() {
     let mut hangs = 0u64;
     let mut keys: HashSet<u64> = HashSet::new();
     keys.insert(pool[0].key());
+    // Round-robin cursor over the pool (AFL's queue walk). `ASTERFUZZ_SCHEDULE=random`
+    // restores the old tail-biased draw, so the schedule itself can be A/B'd.
+    let mut pool_cursor = 0usize;
+    let schedule_random = std::env::var("ASTERFUZZ_SCHEDULE")
+        .map(|s| s == "random")
+        .unwrap_or(false);
+    if schedule_random {
+        eprintln!("[afl] schedule: random (pre-AFL tail-biased draw)");
+    }
 
     for i in 0..iters {
         if let Some(d) = deadline {
@@ -437,21 +534,42 @@ fn main() {
         // Image first: which filesystem this input runs against is drawn
         // before the program is mutated, and it stays fixed while the
         // program's mutation steps run. Zero means the pristine seed; anything
-        // else is one of the frozen fixtures.
-        let fx = if fixtures.len() > 1 && rng.random_bool(P_DIRTY) {
-            1 + rng.random_range(0..(fixtures.len() - 1) as u64) as usize
+        // else is one of the frozen fixtures. A pinned index skips the draw --
+        // the image dimension is then held constant on purpose.
+        let fx = force_fixture.unwrap_or_else(|| {
+            if fixtures.len() > 1 && rng.random_bool(P_DIRTY) {
+                1 + rng.random_range(0..(fixtures.len() - 1) as u64) as usize
+            } else {
+                0
+            }
+        });
+        // Image drawn and fixed; then the parent (AFL queue walk).
+        let (parent_idx, base) = if schedule_random {
+            pick_random(&pool, &mut rng)
         } else {
-            0
+            pick_queue(&pool, &mut pool_cursor)
         };
-        // Energy-directed selection: an input that produced a lot of new
-        // coverage gets more attempts. Uniform selection over the corpus
-        // spends most of its budget re-running whatever was added first.
-        let (parent_idx, base) = pick(&pool, &mut rng);
         let mut inp = base.clone();
         let nsteps = 1 + rng.random_range(0..3);
         let mut changed = false;
         for _ in 0..nsteps {
-            if mutator.mutate_once(&mut rng, &mut inp.prog) == libafl::mutators::MutationResult::Mutated {
+            // AFL's splice, in the discrete program space: re-issue a call the
+            // *donor* made, rebuilt from this program's own state so the result
+            // stays executable (the donor's variable indices mean nothing
+            // here). Shapes are what unlock code (§1b), and this is the only
+            // operator that moves a shape between lineages instead of re-rolling
+            // one -- the compound programs that gained the most came from
+            // mutating diverse seeds, not from re-rolling a clone.
+            let donor = if pool.len() >= 2 && rng.random_bool(0.3) {
+                Some(rng.random_range(0..pool.len()))
+            } else {
+                None
+            };
+            let res = match donor {
+                Some(j) => mutator.splice_from(&mut rng, &mut inp.prog, &pool[j].prog),
+                None => mutator.mutate_once(&mut rng, &mut inp.prog),
+            };
+            if res == libafl::mutators::MutationResult::Mutated {
                 changed = true;
             }
         }
@@ -483,75 +601,59 @@ fn main() {
         if r.timed_out {
             hangs += 1;
         }
-        let (interesting, feedback_disp) = if is_minicov {
-            let hits = if let Some(blob) = &r.minicov_blob {
-                parse_profraw_hits(&profdata_bin, &profdata_ld, blob).unwrap_or_default()
+        let (interesting, feedback_disp) = if coverage {
+            let (fns, feats, total) = if let Some(blob) = &r.minicov_blob {
+                parse_profraw_features(&profdata_bin, &profdata_ld, blob, cov_filter.as_deref())
+                    .unwrap_or_default()
             } else {
-                HashSet::new()
+                (HashSet::new(), HashSet::new(), 0)
             };
+            if total > 0 {
+                fs_total = total;
+            }
+            // Novelty is counted in features (bucketed counters), not in
+            // functions: a branch taken for the first time inside a function
+            // the run already knew is a new feature and was invisible before.
             let mut gained = 0;
-            for h in hits {
-                if seen_functions.insert(h) {
+            for f in feats {
+                if seen_features.insert(f) {
                     gained += 1;
                 }
             }
-            let is_int = gained > 0;
-            (is_int, format!("+funcs={gained} (total={})", seen_functions.len()))
+            for h in fns {
+                seen_functions.insert(h);
+            }
+            let is_int = gained > 0 && !cov_measure_only;
+            (
+                is_int,
+                format!(
+                    "+feat={gained} (fns={} feats={}{base_note})",
+                    seen_functions.len(),
+                    seen_features.len()
+                ),
+            )
         } else {
-            load_edges(&mut obs_tuple.0, r.edges.as_deref());
-            let before = seen_edges.len();
-            absorb(r.edges.as_deref(), &mut seen_edges);
-            absorb_ranges(r.ranges.as_deref(), &mut seen_ranges, &mut ranges_total);
-            let gained = seen_edges.len() - before;
-            let is_int = feedback
-                .is_interesting(
-                    &mut state,
-                    &mut NopEventManager::new(),
-                    &inp,
-                    &obs_tuple,
-                    &ExitKind::Ok,
-                )
-                .unwrap_or(false);
-            (is_int, format!("+edges={gained}"))
+            // Blind run: nothing measured, nothing kept.
+            (false, String::from("+blind"))
         };
 
         // Forensics for every executed input, kept or not: the program and the
         // console so a behaviour claim can be checked against what the guest
-        // actually printed, and the raw edge map for kept ones so a coverage
-        // claim can be checked against the bitmap rather than trusted.
+        // actually printed. (Each boot's coverage profile is kept in the
+        // minicov directory, so a coverage claim can be re-derived offline.)
         let tag = format!("int{i}");
         let _ = inp.to_file(std::path::Path::new(&out_dir).join(format!("{tag}.prog")));
         let _ = std::fs::write(
             std::path::Path::new(&out_dir).join(format!("{tag}.console")),
             &r.console,
         );
-        if interesting {
-            if let Some(e) = &r.edges {
-                let _ = std::fs::write(
-                    std::path::Path::new(&out_dir).join(format!("{tag}.edges")),
-                    e,
-                );
-            }
-        }
         eprintln!(
             "[afl] it{} parent=pool[{}] steps={} img={} {} kept={}",
             i, parent_idx, nsteps, fx, feedback_disp, interesting
         );
 
         if interesting {
-            // Same as the seed pass: without append_metadata the history map
-            // never learns what this input covered, and the next comparison is
-            // against zeros again.
-            let mut tc = Testcase::new(inp.clone());
-            if !is_minicov {
-                let _ = feedback.append_metadata(
-                    &mut state,
-                    &mut NopEventManager::new(),
-                    &obs_tuple,
-                    &mut tc,
-                );
-            }
-            let _ = state.corpus_mut().add(tc);
+            corpus.push(inp.clone());
             pool.push(inp.clone());
         }
 
@@ -590,20 +692,21 @@ fn main() {
 
         if (i + 1) % 5 == 0 || i + 1 == iters {
             let secs = t0.elapsed().as_secs_f64();
-            if is_minicov {
+            if coverage {
                 // `dumps` is here because "funcs" is a number that looks
                 // meaningful either way. Without it, a run whose dumps are all
                 // failing reports a flat, plausible coverage curve; with it,
                 // the same run reports funcs=N dumps=0, which is obviously
                 // broken to anyone reading the line.
                 eprintln!(
-                    "[afl] [{:>4}/{}] t={:.0}s corpus={} findings={} funcs={} hangs={} dumps={}/{} {:.1}s/exec",
+                    "[afl] [{:>4}/{}] t={:.0}s corpus={} findings={} funcs={} feats={} hangs={} dumps={}/{} {:.1}s/exec",
                     i + 1,
                     total_disp,
                     secs,
-                    state.corpus().count(),
+                    corpus.len(),
                     dedup.distinct(),
                     seen_functions.len(),
+                    seen_features.len(),
                     hangs,
                     exec.minicov_dumps,
                     exec.minicov_dumps + exec.minicov_misses,
@@ -611,35 +714,42 @@ fn main() {
                 );
             } else {
                 eprintln!(
-                    "[afl] [{:>4}/{}] t={:.0}s corpus={} findings={} edges={} hangs={} {:.1}s/exec",
+                    "[afl] [{:>4}/{}] t={:.0}s corpus={} findings={} blind hangs={} {:.1}s/exec",
                     i + 1,
                     total_disp,
                     secs,
-                    state.corpus().count(),
+                    corpus.len(),
                     dedup.distinct(),
-                    seen_edges.len(),
                     hangs,
                     secs / (i + 1) as f64
                 );
-                if ranges_total > 0 {
-                    eprintln!(
-                        "[afl]           fncov {}/{} = {:.1}%",
-                        seen_ranges.len(),
-                        ranges_total,
-                        100.0 * seen_ranges.len() as f64 / ranges_total as f64
-                    );
-                }
             }
         }
     }
 
-    if is_minicov {
+    if coverage {
+        // `functions_covered` / `features_covered` are the unions the run saw,
+        // baseline included when one was loaded; `fuzzer_added*` is each union
+        // minus its baseline, i.e. what the testcases reached that the harness
+        // and the image pool do not reach on their own. `filtered_total` is the
+        // denominator the blob declares (`--all-functions` rows matching the
+        // filter) so the fraction has a stated base instead of a remembered
+        // constant. Features are the keep rule's unit (bucketed counters);
+        // functions are reported because every earlier number is one.
         eprintln!(
-            "\n[afl] done: boots={} corpus={} distinct_findings={} functions_covered={} coverage_dumps={}/{}",
+            "\n[afl] done: boots={} corpus={} distinct_findings={} functions_covered={} \
+             fuzzer_added={} features_covered={} fuzzer_added_features={} filtered_total={} \
+             baseline={} baseline_features={} coverage_dumps={}/{}",
             exec.boots,
-            state.corpus().count(),
+            corpus.len(),
             dedup.distinct(),
             seen_functions.len(),
+            seen_functions.len().saturating_sub(baseline_functions),
+            seen_features.len(),
+            seen_features.len().saturating_sub(baseline_features),
+            fs_total,
+            baseline_functions,
+            baseline_features,
             exec.minicov_dumps,
             exec.minicov_dumps + exec.minicov_misses
         );
@@ -656,48 +766,37 @@ fn main() {
             std::process::exit(3);
         }
     } else {
-        eprintln!("\n[afl] done: boots={} corpus={} distinct_findings={}",
-            exec.boots, state.corpus().count(), dedup.distinct());
-        if ranges_total > 0 {
-            eprintln!(
-                "[afl] function coverage: {}/{} ranges executed = {:.2}%",
-                seen_ranges.len(),
-                ranges_total,
-                100.0 * seen_ranges.len() as f64 / ranges_total as f64
-            );
-            // Per-range hits, so the misses can be attributed to symbols the way
-            // hydra's cov_functions.py does: sort ascending and hand the file to
-            // whatever reads it.
-            let mut bytes = Vec::with_capacity(8 * seen_ranges.len());
-            for i in 0..ranges_total as u32 {
-                if seen_ranges.contains(&i) {
-                    bytes.extend_from_slice(&1u64.to_le_bytes());
-                } else {
-                    bytes.extend_from_slice(&0u64.to_le_bytes());
-                }
-            }
-            let _ = std::fs::write(
-                std::path::Path::new(&out_dir).join("fncov.rng"),
-                bytes,
-            );
-        }
+        eprintln!(
+            "\n[afl] done: boots={} corpus={} distinct_findings={} (BLIND: no coverage collected)",
+            exec.boots,
+            corpus.len(),
+            dedup.distinct()
+        );
     }
     for (k, v) in dedup.counts() {
         eprintln!("      {k}  x{v}");
     }
 }
 
-/// Pick a parent.
+/// Pick a parent the way AFL walks its queue: every entry gets a turn, in
+/// order, and new entries are appended.
 ///
-/// Half the draws are uniform over the whole pool, half favor the tail --
-/// later entries are the ones that found coverage recently. Tail-only froze
-/// everything outside the last four slots: the window slides as the pool
-/// grows, so early entries were revisited only while they were still in it,
-/// and once the pool passed ~20 the twelve seeds -- the most diverse inputs
-/// in the pool, twenty-odd syscalls each across different syscall families
-/// -- were never a parent again. The second half of a run then re-rolled a
-/// dozen near-clones while coverage sat still.
-fn pick(pool: &[SysInput], rng: &mut StdRng) -> (usize, SysInput) {
+/// The rule this replaced (kept for `ASTERFUZZ_SCHEDULE=random`) drew a parent
+/// uniformly and, half the time, from the last four entries -- "recently
+/// interesting" as a proxy for energy. Measured against the arms in §1b, that
+/// proxy was backwards: every fs gain came from a *seed* parent, and the ten
+/// iterations that ran on coverage-kept clones gained nothing at all, so pool
+/// growth kept spending budget on diversity the search had stopped using.
+/// Cycling the queue keeps the seeds in rotation forever while still giving
+/// each kept input its turn.
+fn pick_queue(pool: &[SysInput], cursor: &mut usize) -> (usize, SysInput) {
+    let i = *cursor % pool.len();
+    *cursor += 1;
+    (i, pool[i].clone())
+}
+
+/// The pre-AFL rule: uniform over the pool, half the time from the tail.
+fn pick_random(pool: &[SysInput], rng: &mut StdRng) -> (usize, SysInput) {
     let i = if pool.len() <= 4 || rng.random_bool(0.5) {
         rng.random_range(0..pool.len())
     } else {
@@ -706,48 +805,45 @@ fn pick(pool: &[SysInput], rng: &mut StdRng) -> (usize, SysInput) {
     (i, pool[i].clone())
 }
 
-/// Copy a run's edges into the observer's map, zero-padding a short read.
-///
-/// A boot that died before the plugin wrote anything leaves the shm file
-/// absent rather than short, but a plugin that was killed mid-flush can leave
-/// it partial. Padding with zeros is the right answer in both cases: a zero slot
-/// is exactly what `MaxMapFeedback` treats as "this edge was not hit".
-fn load_edges(obs: &mut StdMapObserver<'_, u8, false>, edges: Option<&[u8]>) {
-    let mut it = obs.iter_mut();
-    match edges {
-        None => for d in it.by_ref() { *d = 0; },
-        Some(e) => {
-            // One observer entry per u64 counter slot, binarized. The plugin's
-            // counters reset every boot, so a raw count is a sample of "how
-            // many times this boot", and MaxMapFeedback then calls an input
-            // novel because a familiar edge was hit one more time than some
-            // earlier boot happened to -- the demo run kept 8 of 8 inputs on
-            // that noise, 6 of them with zero new slots, and the main run
-            // grew its corpus to 358 on a coverage curve that barely moved.
-            // Clamping to "hit or not" turns the feedback into AFL-stable
-            // novelty: an input is kept exactly when it reached a transition
-            // nothing had reached before. The raw counts still go to disk
-            // with the per-input .edges dump for anyone who wants the
-            // intensities back.
-            for (d, w) in it.by_ref().zip(e.chunks_exact(8)).take(EDGE_SLOTS) {
-                *d = w.iter().any(|&b| b != 0) as u8;
-            }
-            for d in it { *d = 0; }
-        }
-    }
-}
-
-/// Extract the set of hit function hashes from a profraw blob using `llvm-profdata`.
+/// Extract the coverage features of one profraw blob.
 ///
 /// Under KVM, QEMU TCG plugins never execute, so Asterinas' built-in minicov
-/// instrumentation provides coverage. `llvm-profdata show --all-functions --counts`
-/// produces lines with mangled function names followed by `Function count: N`.
-/// Hashing the function names to `u64` allows fast set union and bounded memory.
-fn parse_profraw_hits(
+/// instrumentation provides coverage. `llvm-profdata show --all-functions
+/// --counts` produces, per function, an entry count and the block/region
+/// counters it declares.
+///
+/// A feature is one *bucket* of one counter, AFL-style: the entry count and
+/// every region counter. This replaces the boolean "was this function entered"
+/// set the engine used to keep, which is the coarsest layer of the same dump —
+/// and the reason the signal had no direction (§1b): a mutation that changes a
+/// flag or an offset takes a different branch *inside* the same function and
+/// produced no new feature at all. Regions are this target's equivalent of
+/// AFL's edge counters, and the buckets are AFL's `count_class_lookup8`, which
+/// is usable here because this coverage is deterministic — two boots of the
+/// same program on the same image differ in zero features, buckets included
+/// (`tools/blobfeatures.py`, measured before this was written).
+///
+/// `filter` keeps only functions whose name contains the string; `None` keeps
+/// every function, which is the whole-kernel signal this had before the filter
+/// existed. The third value returned is the count of functions the blob has
+/// rows for at all -- the denominator of a coverage fraction. It is
+/// `--all-functions` that makes the denominator visible: a function the boot
+/// never entered still gets a row, with `Function count: 0`.
+///
+/// The denominator counts distinct *names*, not rows. One mangled name can
+/// carry several rows -- the same function appears once per codegen unit that
+/// instantiated it -- so counting rows gives 24,106 fs rows for a set of
+/// 19,997 names, and a percentage divided by the row count would understate
+/// coverage against every other tool that uses the name set (fsreplay.py
+/// counts names).
+///
+/// Returned: (functions entered, features, distinct matching names).
+fn parse_profraw_features(
     llvm_profdata: &std::path::Path,
     ld_path: &std::path::Path,
     blob: &std::path::Path,
-) -> Result<HashSet<u64>, String> {
+    filter: Option<&str>,
+) -> Result<(HashSet<u64>, HashSet<u64>, usize), String> {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     use std::io::BufRead;
@@ -763,8 +859,10 @@ fn parse_profraw_hits(
     let stdout = child.stdout.take().ok_or_else(|| "no stdout".to_string())?;
     let reader = std::io::BufReader::new(stdout);
 
-    let mut hits = HashSet::new();
-    let mut current_fn: Option<u64> = None;
+    let mut functions: HashSet<u64> = HashSet::new();
+    let mut features: HashSet<u64> = HashSet::new();
+    let mut matching_names: HashSet<u64> = HashSet::new();
+    let mut current_fn: Option<(u64, bool)> = None;
 
     for line in reader.lines() {
         let line = match line {
@@ -777,23 +875,71 @@ fn parse_profraw_hits(
             && !line.starts_with("  Functions shown:")
         {
             let fn_name = line.trim().trim_end_matches(':');
+            let kept = filter.map(|f| fn_name.contains(f)).unwrap_or(true);
             let mut hasher = DefaultHasher::new();
             fn_name.hash(&mut hasher);
-            current_fn = Some(hasher.finish());
-        } else if line.contains("Function count:") {
-            if let Some(hash) = current_fn.take() {
+            let hash = hasher.finish();
+            if kept {
+                matching_names.insert(hash);
+            }
+            current_fn = Some((hash, kept));
+        } else if let Some((hash, true)) = current_fn {
+            // Both counter lines below belong to the function whose name was
+            // read last; a function the filter dropped contributes nothing.
+            if line.contains("Function count:") {
                 if let Some((_, count_part)) = line.split_once("Function count:") {
                     if let Ok(cnt) = count_part.trim().parse::<u64>() {
                         if cnt > 0 {
-                            hits.insert(hash);
+                            functions.insert(hash);
+                            features.insert(feature(hash, 0, count_class(cnt)));
                         }
+                    }
+                }
+            } else if let Some(rest) = line.trim().strip_prefix("Block counts: [") {
+                let Some(list) = rest.strip_suffix(']') else {
+                    continue;
+                };
+                for (i, tok) in list.split(',').enumerate() {
+                    let Ok(cnt) = tok.trim().parse::<u64>() else {
+                        continue;
+                    };
+                    if cnt > 0 {
+                        features.insert(feature(hash, i + 1, count_class(cnt)));
                     }
                 }
             }
         }
     }
     let _ = child.wait();
-    Ok(hits)
+    Ok((functions, features, matching_names.len()))
+}
+
+/// One coverage feature: which counter of which function, in which bucket.
+fn feature(fn_hash: u64, slot: usize, bucket: u8) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    fn_hash.hash(&mut h);
+    slot.hash(&mut h);
+    bucket.hash(&mut h);
+    h.finish()
+}
+
+/// AFL's `count_class_lookup8` over a 64-bit counter: how many times a counter
+/// fired, quantized. Coarse on purpose — 128+ is a single bucket, so a hot loop
+/// cannot keep producing "new coverage" by running one more iteration.
+fn count_class(c: u64) -> u8 {
+    match c {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4..=7 => 4,
+        8..=15 => 5,
+        16..=31 => 6,
+        32..=127 => 7,
+        _ => 8,
+    }
 }
 
 

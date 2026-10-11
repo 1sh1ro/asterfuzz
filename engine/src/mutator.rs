@@ -52,10 +52,6 @@ impl SysMutator {
         }
     }
 
-    pub fn pool_len(&self) -> usize {
-        self.pool.as_ref().map_or(0, |p| p.len())
-    }
-
 
     /// Structural class: insert, delete, split, duplicate, move.
     fn structural(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
@@ -417,6 +413,30 @@ impl SysMutator {
             self.argument(rng, p)
         }
     }
+
+    /// AFL's splice, expressed in the discrete program space: re-issue a call
+    /// the *donor* made, rebuilt against this program's own state.
+    ///
+    /// Rebuilding the arguments rather than copying the donor's variable table
+    /// is what keeps the result executable: a variable index in the donor means
+    /// something else here, or nothing at all. What migrates is the *shape* --
+    /// which syscall -- and shape is what unlocks code (FINDINGS_LEDGER §1b):
+    /// the biggest single gains came from compound programs built by editing
+    /// diverse seeds, and this is the only operator that moves a shape between
+    /// lineages instead of re-rolling one.
+    pub fn splice_from(&mut self, rng: &mut impl Rng, p: &mut Prog, donor: &Prog) -> MutationResult {
+        if donor.syscalls.is_empty() || p.syscalls.len() >= self.max_ops {
+            return MutationResult::Skipped;
+        }
+        let d = &donor.syscalls[rng.random_range(0..donor.syscalls.len())];
+        let Some(t) = self.table.get(d.nr).cloned() else {
+            return MutationResult::Skipped;
+        };
+        let at = rng.random_range(0..=p.syscalls.len());
+        let sc = self.build_call(rng, &t, p);
+        p.syscalls.insert(at, sc);
+        MutationResult::Mutated
+    }
 }
 
 impl Named for SysMutator {
@@ -472,7 +492,7 @@ fn pick_flags(rng: &mut impl Rng, gate: u64, excl: Excl) -> i64 {
     // `Excl::Low3`: the low three bits are one-of-N and everything above them
     // is independent -- O_ACCMODE is the only one, and O_WRONLY|O_RDWR is an
     // invalid word rather than two open modes.
-    let v = match excl {
+    match excl {
         Excl::One => {
             let b = all[rng.random_range(0..all.len())];
             return b as i64;
@@ -491,7 +511,7 @@ fn pick_flags(rng: &mut impl Rng, gate: u64, excl: Excl) -> i64 {
             return v as i64;
         }
         Excl::Any => {}
-    };
+    }
     let mut chosen = all;
     // Partial Fisher-Yates: keep the first k, shuffle the rest behind them.
     for i in 0..k {
@@ -631,10 +651,6 @@ pub struct FdTable {
 }
 
 impl FdTable {
-    pub fn is_empty(&self) -> bool {
-        self.file.is_empty() && self.dir.is_empty()
-    }
-
     /// One of `self`, chosen for a position that wants `want`.
     ///
     /// The fallbacks mirror `PathPool::pick`: a position asking for a directory
