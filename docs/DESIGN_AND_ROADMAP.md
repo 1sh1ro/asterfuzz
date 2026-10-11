@@ -73,7 +73,11 @@ Hydra 的核心由三个解耦组件构成：
    - **高命中路径采样 + Hydra 参数变异**：序列器维护符号树，使 `write/truncate/chmod/chown/unlink/utimensat/rmdir/rename/link` 以 **85% 概率靶向命中当前已存在的节点**，15% 概率探测负向路径（`ENOENT`）；支持操作删改、乱序交换、跨种子 `splice` 拼接、末尾追加长尾操作。
    - **`syz` 裸系统调用扩展**：从 `syscall/arch/x86.rs` 自动提取 245 个系统调用号，支持向 1MB Scratch 内存池填入畸形结构体并通过 `syscall(nr, a0..a5)` 裸调直击内核。
 
-### 2.2 能力二：零侵入、防崩溃丢失的 QEMU TCG 边覆盖率引导
+### 2.2 能力二：零侵入、防崩溃丢失的 QEMU TCG 边覆盖率引导（**已移除**）
+
+> 该机制已从引擎删除：插件回调在 KVM 下从不触发（而现在只跑 KVM），且构建机上根本没有插件，
+> 选中它只会打出 "running blind" 并报一条平坦的覆盖曲线。覆盖率现在只来自 guest 的 minicov
+> 插桩；下面描述保留为历史。
 为了解决 Asterinas 无 `kcov` 且 `minicov` 在 Panic 时丢失覆盖率的问题，我们实现了 **QEMU TCG 插件 `libcov_edge_nogate.so`**：
 - **符号精准过滤**：从 Asterinas 内核 ELF 符号表中提取 596 个文件系统核心函数地址区间（`fs_ranges.txt`），过滤掉时钟中断、调度器与用户态 BusyBox 噪声。
 - **AFL 风格边哈希**：在基本块翻译与执行回调中计算 `edge_id = (prev_block_idx ^ cur_block_idx) % 65536`。
