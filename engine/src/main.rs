@@ -343,6 +343,38 @@ fn main() {
         .ok()
         .filter(|s| !s.is_empty())
         .is_some();
+    // Finding-driven admission. The coverage signal says "code ran that had
+    // not"; the oracle's says "the kernel answered differently than Linux
+    // would" -- and every confirmed bug in the ledger arrived by the second
+    // signal and none by the first (§1f: 15x the boots bought +2% coverage
+    // while findings kept scaling). An input whose boot produced a finding
+    // the run has not seen is therefore kept even when it added no feature,
+    // so the shape that reached a divergence stays in the queue to be
+    // mutated further. Rediscovery does not re-keep: the dedup key gates it,
+    // which is the dual-axis rule the Python corpus's vitality decay
+    // implements for the same reason.
+    //
+    // Scope is deliberate. It applies to the guided arm only (coverage on,
+    // measure-only off): the blind and measure-only arms are controls whose
+    // definition is "nothing is ever kept on novelty", and letting findings
+    // keep inputs there would silently change what those arms measure. "0"
+    // is the only disable; any other value, empty included, means on.
+    let keep_on_finding = std::env::var("ASTERFUZZ_KEEP_ON_FINDING")
+        .map(|s| s != "0")
+        .unwrap_or(true);
+    // Auto-minted baselines. §1b's denoised signal exists only when the
+    // harness-shaped boot path is pre-spent, and the switch is an env var
+    // that is easy to forget: an un-baselined guided run reports +35,666
+    // functions on its first boot and the keep rule chases boot noise, which
+    // is exactly the regime §2 measured steering losing in. When minicov is
+    // on and no explicit ASTERFUZZ_COV_BASELINE is given, the engine boots
+    // the empty program once per fixture itself and pre-spends that union --
+    // the same blob the manual calibration names. "0" restores the old
+    // behaviour.
+    let no_auto_baseline = std::env::var("ASTERFUZZ_COV_AUTOBASELINE")
+        .map(|s| s == "0")
+        .unwrap_or(false);
+    let mut auto_baselined = false;
 
     if coverage {
         eprintln!(
@@ -390,6 +422,84 @@ fn main() {
                      ({fs_total} match the filter)"
                 );
             }
+            // No explicit baseline: mint one instead of degrading to the
+            // un-baselined regime. The empty program booted once per fixture
+            // is exactly the blob `ASTERFUZZ_COV_BASELINE` names (§1c used
+            // those boots to measure per-image coverage), coverage is
+            // deterministic so the minted union is reproducible, and the cost
+            // is one boot per fixture with no oracle and no keep. A pinned
+            // fixture (ASTERFUZZ_FIXTURE) baselines only itself, so the
+            // `-n 0` calibration runs still leave their pinned image's
+            // empty-program blob at mc/1.raw where the scripts harvest it.
+            None if !no_auto_baseline => {
+                let targets: Vec<&std::path::PathBuf> = match force_fixture {
+                    Some(i) => vec![&fixtures[i]],
+                    None => fixtures.iter().collect(),
+                };
+                eprintln!(
+                    "[afl] coverage auto-baseline: one empty-program boot per \
+                     fixture ({} of {}); not judged, not kept",
+                    targets.len(),
+                    fixtures.len()
+                );
+                let mut fn_union: HashSet<u64> = HashSet::new();
+                let mut feat_union: HashSet<u64> = HashSet::new();
+                let mut n_blobs = 0usize;
+                let mut fails = 0u32;
+                for src in &targets {
+                    if exec.stage_image(src).is_err() {
+                        eprintln!("[afl] FATAL: cannot stage {}", src.display());
+                        std::process::exit(2);
+                    }
+                    let empty = SysInput::new(prog::Prog::default());
+                    let r = match exec.run(&empty) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            fails += 1;
+                            eprintln!("[afl] baseline boot failed ({fails} in a row): {e}");
+                            if fails >= 3 {
+                                eprintln!(
+                                    "[afl] FATAL: {fails} consecutive launch failures, aborting"
+                                );
+                                std::process::exit(2);
+                            }
+                            continue;
+                        }
+                    };
+                    fails = 0;
+                    if let Some(blob) = &r.minicov_blob {
+                        let (fns, feats, t) = parse_profraw_features(
+                            &profdata_bin,
+                            &profdata_ld,
+                            blob,
+                            cov_filter.as_deref(),
+                        )
+                        .unwrap_or_default();
+                        if t > 0 {
+                            fs_total = t;
+                        }
+                        fn_union.extend(fns);
+                        feat_union.extend(feats);
+                        n_blobs += 1;
+                    }
+                }
+                baseline_functions = fn_union.len();
+                baseline_features = feat_union.len();
+                seen_functions = fn_union;
+                seen_features = feat_union;
+                auto_baselined = true;
+                eprintln!(
+                    "[afl] coverage baseline: {baseline_functions} functions / \
+                     {baseline_features} features from {n_blobs} auto-minted \
+                     empty-program boot(s) ({fs_total} match the filter)"
+                );
+                if cov_filter.is_none() {
+                    eprintln!(
+                        "[afl] WARNING: baseline without a filter; allocator \
+                         drift above the baseline can still admit near-duplicates"
+                    );
+                }
+            }
             None if cov_filter.is_some() => eprintln!(
                 "[afl] WARNING: coverage filter without a baseline; the harness \
                  path will count as new coverage on every boot"
@@ -402,12 +512,18 @@ fn main() {
                  but novelty never keeps an input"
             );
         }
+        if keep_on_finding && !cov_measure_only {
+            eprintln!(
+                "[afl] keep rule: feature novelty OR a finding new to this run \
+                 (ASTERFUZZ_KEEP_ON_FINDING=0 restores coverage-only admission)"
+            );
+        }
     }
 
     // Appended to every per-boot feedback line so the union is readable as
     // "fuzzer contribution + boot baseline" without re-deriving it from the
     // startup line.
-    let base_note = if cov_baseline.is_some() {
+    let base_note = if cov_baseline.is_some() || auto_baselined {
         format!(", baseline={baseline_functions}")
     } else {
         String::new()
@@ -510,7 +626,13 @@ fn main() {
     let t0 = Instant::now();
     let mut hangs = 0u64;
     let mut keys: HashSet<u64> = HashSet::new();
-    keys.insert(pool[0].key());
+    // Every seed's key, not just the first: a mutation that rebuilds a byte
+    // identical copy of seed #3 passes a one-element prelude and costs a full
+    // boot to be told nothing. The seed pass already ran all of them, so all
+    // of their keys belong here.
+    for s in &pool {
+        keys.insert(s.key());
+    }
     // Round-robin cursor over the pool (AFL's queue walk). `ASTERFUZZ_SCHEDULE=random`
     // restores the old tail-biased draw, so the schedule itself can be A/B'd.
     let mut pool_cursor = 0usize;
@@ -601,7 +723,7 @@ fn main() {
         if r.timed_out {
             hangs += 1;
         }
-        let (interesting, feedback_disp) = if coverage {
+        let (cov_interesting, mut feedback_disp) = if coverage {
             let (fns, feats, total) = if let Some(blob) = &r.minicov_blob {
                 parse_profraw_features(&profdata_bin, &profdata_ld, blob, cov_filter.as_deref())
                     .unwrap_or_default()
@@ -647,32 +769,29 @@ fn main() {
             std::path::Path::new(&out_dir).join(format!("{tag}.console")),
             &r.console,
         );
-        eprintln!(
-            "[afl] it{} parent=pool[{}] steps={} img={} {} kept={}",
-            i, parent_idx, nsteps, fx, feedback_disp, interesting
-        );
-
-        if interesting {
-            corpus.push(inp.clone());
-            pool.push(inp.clone());
-        }
 
         // The oracle is not gated on coverage.  A bug that the coverage map has
         // already seen is still a bug, and gating here meant a divergence was
         // only ever reported if it happened to arrive on an input that also
         // set a new edge -- which is a property of the fuzzer's luck, not of
         // the kernel.  The seed pass has always run unconditionally.
+        //
+        // It also runs *before* the keep decision now, not after it: the
+        // verdict it returns is half of what "interesting" means below, so
+        // the order is load-bearing rather than cosmetic.
         let fs = oracle.check(
             &inp,
             &r.console,
-            &format!("int{i}"),
+            &tag,
             r.timed_out,
             r.dur,
             Some(&fixtures[fx]),
             fx != 0,
         );
+        let mut novel = 0usize;
         for f in &fs {
             if dedup.add(f) {
+                novel += 1;
                 eprintln!("[afl] FINDING {} :: {}", f.dedup, f.detail);
             }
             all_findings.push(f.clone());
@@ -688,6 +807,28 @@ fn main() {
                 dedup.distinct(),
                 inp.prog.syscalls.len()
             )));
+        }
+
+        // The keep rule. Feature novelty is the coverage signal's half; a
+        // finding new to this run is the oracle's half, and it is the half
+        // every confirmed bug has actually arrived by (the ledger's own A/Bs
+        // never measured the coverage half moving an outcome). Blind and
+        // measure-only arms are excluded on purpose: their definition is
+        // "nothing is ever kept on novelty", and findings keeping inputs
+        // there would change what the control arms measure.
+        let keep_for_finding = keep_on_finding && coverage && !cov_measure_only && novel > 0;
+        if novel > 0 {
+            feedback_disp.push_str(&format!(" +novel_findings={novel}"));
+        }
+        let interesting = cov_interesting || keep_for_finding;
+        eprintln!(
+            "[afl] it{} parent=pool[{}] steps={} img={} {} kept={}",
+            i, parent_idx, nsteps, fx, feedback_disp, interesting
+        );
+
+        if interesting {
+            corpus.push(inp.clone());
+            pool.push(inp.clone());
         }
 
         if (i + 1) % 5 == 0 || i + 1 == iters {

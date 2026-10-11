@@ -213,7 +213,7 @@ python3 -m oracle.mkseeds /home/ubuntu/asterfuzz/seed_ext2_v2.img /home/ubuntu/a
 
 ### Coverage filtering (when minicov is on)
 
-Three optional variables decide what coverage is measured and what the signal
+These variables decide what coverage is measured and what the signal
 is; measurements are in `docs/FINDINGS_LEDGER.md` §1b.
 
 | variable | effect |
@@ -225,6 +225,8 @@ is; measurements are in `docs/FINDINGS_LEDGER.md` §1b.
 | `ASTERFUZZ_FIXTURE=<n>` | pin every boot (seed pass included) to fixture `n` — the image dimension held constant, for measuring it or re-running a finding that depended on it (§1c) |
 | `ASTERFUZZ_FIXDIR=<dir>` | per-run fixture directory; the builder deletes and repopulates it, so **parallel runs must not share the default** |
 | `ASTERFUZZ_NO_FIXBUILD=1` | read `ASTERFUZZ_FIXDIR` as-is instead of rebuilding it — how a pre-minted, coverage-calibrated image pool is handed to a run (§1b/§1c) |
+| `ASTERFUZZ_COV_AUTOBASELINE=0` | disable auto-minted baselines. Default: with minicov on and no `ASTERFUZZ_COV_BASELINE`, the engine boots the empty program once per fixture before the seed pass and pre-spends that union as the baseline — the same blob the manual calibration names, so a guided run can no longer silently degrade to the un-baselined regime of §1a/§1b (first boot "+35,666 functions", keep rule chasing boot noise). A pinned `ASTERFUZZ_FIXTURE` baselines only itself, which keeps the `-n 0` calibration runs' `mc/1.raw` harvest working |
+| `ASTERFUZZ_KEEP_ON_FINDING=0` | restore coverage-only admission (the §1e keep rule). Default: an input is also kept when its boot produced a finding the run has not seen, so the shape that reached a divergence stays in the queue to be mutated further; rediscovery does not re-keep (the dedup key gates it). Applies to the guided arm only — blind and measure-only are controls and keep nothing by definition |
 
 Coverage is counted in **features**: every function's entry count and every
 block/region counter, each quantized into AFL's `count_class_lookup8` bucket
@@ -232,14 +234,35 @@ block/region counter, each quantized into AFL's `count_class_lookup8` bucket
 hit-count bucketing, and it is what the keep rule reads. Functions are reported
 beside it because every earlier number in the docs is a function count.
 
-All of these are off when unset, and an *empty* value counts as unset. The final
-line reports both layers, the baselines, and each run's own contribution:
+All of these are off when unset, and an *empty* value counts as unset — except
+the two newest, which default to on and are described after the sample line.
+The final line reports both layers, the baselines, and each run's own
+contribution:
 
 ```
 [afl] done: boots=43 corpus=23 distinct_findings=8 functions_covered=5259 \
       fuzzer_added=603 features_covered=9359 fuzzer_added_features=1269 \
       filtered_total=19997 baseline=4656 baseline_features=8090 coverage_dumps=43/43
 ```
+
+Two of the newest defaults are **on** rather than off, and both exist because a
+forgotten env var used to change what every number means:
+
+* the **auto-baseline** mints the per-fixture baseline itself (empty program,
+  one boot per fixture, before the seed pass), so an un-baselined guided run
+  is no longer possible by accident;
+* the **finding-driven keep rule** admits an input whose boot produced a
+  finding new to this run, in addition to feature novelty. The ledger's own
+  A/Bs never measured the coverage half moving an outcome (§1e: "steering
+  never produced a gain the unsteered arm was not already getting"), while
+  every confirmed bug arrived by mutation + the oracle (§1f: coverage
+  saturates at ~15× boots, findings do not) — so the verdict the loop selects
+  on now includes the oracle's. A crash or hang reproducer is kept the same
+  way, which the coverage rule alone never did.
+
+Neither is measured yet. The adjudication protocol is §1e's — n ≥ 20 paired
+instances per arm on the parallel lever — and `tools/findkeep_ab.sh` runs the
+one-pair smoke version of it.
 
 ## Building without network
 
