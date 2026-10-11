@@ -3,8 +3,9 @@
 //! A test case here is not a byte blob that a decoder happens to accept. It is
 //! literally a list of syscalls with parenthesised arguments, and it has to
 //! survive a round trip through the guest unchanged. `program.py` on the host
-//! owns the authoritative definition; this is a mirror of it, and
-//! `tests::roundtrip_matches_python` is what keeps the two honest.
+//! owns the authoritative definition; this is a mirror of it, and the
+//! Python-side roundtrip test (`tests/test_model_semantics.py::
+//! test_serialization_roundtrip_is_stable`) is what keeps the two honest.
 //!
 //! Wire format (little-endian throughout), matching `program.py::serialize`:
 //!
@@ -24,19 +25,6 @@
 //! where the blob ends.
 
 use serde::{Deserialize, Serialize};
-
-/// Variable type tags, matching `program.py`. Unused here -- the guest
-/// reads them and the host model is the one that cares -- but this is the
-/// file a cross-check between the two implementations lands on.
-#[allow(dead_code)]
-pub mod tags {
-pub const T_LONG: u8 = 1;
-pub const T_INT: u8 = 2;
-pub const T_CHAR: u8 = 3;
-pub const T_UCHAR: u8 = 4;
-pub const T_PATH: u8 = 5;
-pub const T_PTR: u8 = 6;
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Var {

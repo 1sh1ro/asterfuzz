@@ -265,7 +265,10 @@ fn main() {
     // `InMemoryCorpus`; with the plugin feedback gone there is nothing for the
     // state to hold that a `Vec` does not, and a `Vec` is what the AFL queue
     // discipline (round-robin over entries, append on keep) wants anyway.
-    let mut corpus: Vec<SysInput> = Vec::new();
+    // How many inputs the run kept. A Vec used to live here, but nothing
+    // ever read it back -- the pool below is what mutation draws from -- so
+    // the count is the whole state.
+    let mut corpus: usize = 0;
 
     let seeds = load_seeds(&seed_dir);
     eprintln!(
@@ -605,7 +608,7 @@ fn main() {
             interesting
         );
         if interesting {
-            corpus.push(s.clone());
+            corpus += 1;
         }
         pool.push(s);
     }
@@ -614,8 +617,7 @@ fn main() {
         std::process::exit(2);
     }
     eprintln!(
-        "[afl] seed pass done: corpus={} {}",
-        corpus.len(),
+        "[afl] seed pass done: corpus={corpus} {}",
         if coverage {
             format!("funcs={} feats={}", seen_functions.len(), seen_features.len())
         } else {
@@ -827,7 +829,7 @@ fn main() {
         );
 
         if interesting {
-            corpus.push(inp.clone());
+            corpus += 1;
             pool.push(inp.clone());
         }
 
@@ -844,7 +846,7 @@ fn main() {
                     i + 1,
                     total_disp,
                     secs,
-                    corpus.len(),
+                    corpus,
                     dedup.distinct(),
                     seen_functions.len(),
                     seen_features.len(),
@@ -859,7 +861,7 @@ fn main() {
                     i + 1,
                     total_disp,
                     secs,
-                    corpus.len(),
+                    corpus,
                     dedup.distinct(),
                     hangs,
                     secs / (i + 1) as f64
@@ -882,7 +884,7 @@ fn main() {
              fuzzer_added={} features_covered={} fuzzer_added_features={} filtered_total={} \
              baseline={} baseline_features={} coverage_dumps={}/{}",
             exec.boots,
-            corpus.len(),
+            corpus,
             dedup.distinct(),
             seen_functions.len(),
             seen_functions.len().saturating_sub(baseline_functions),
@@ -910,7 +912,7 @@ fn main() {
         eprintln!(
             "\n[afl] done: boots={} corpus={} distinct_findings={} (BLIND: no coverage collected)",
             exec.boots,
-            corpus.len(),
+            corpus,
             dedup.distinct()
         );
     }

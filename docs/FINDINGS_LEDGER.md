@@ -527,12 +527,15 @@ kernel bugs of the audited `chown` class.
 
 **Provenance of the judge for every number above.** The model that judged all of
 these runs is the host copy `/home/ubuntu/asterfuzz/model.py` (77,292 bytes, md5
-`0ab34b2ab179dcf7d70b81032884f847`), archived in this repository as
-`oracle/model_2026-10-08_ran.py`. The repository's own `oracle/model.py` is a
-different, larger copy (82,576 bytes, the `_fd_arg` refactor) that has **never**
-been used in a run — validating it against the archived one is Tier 1-C work.
-Without the archive the finding counts above could not be reproduced from this
-repository alone, which is why it is committed rather than described.
+`0ab34b2ab179dcf7d70b81032884f847`). It was archived in this repository as
+`oracle/model_2026-10-08_ran.py`; by 2026-10-11 the repository's own
+`oracle/model.py` had converged with that archive byte for byte (same md5), so
+the second in-tree copy was removed — the judge bytes are pinned by git
+history (the commit that introduced the archive) rather than by a duplicate
+file, and the md5 above remains the statement of which model these counts
+describe. Without that pin the finding counts above could not be reproduced
+from this repository alone, which is why the provenance is recorded here
+rather than left to memory.
 
 Artifacts: `/home/ubuntu/af14/nr_{A,B1..B15,C1..C4}/` (logs, blobs, out),
 `/home/ubuntu/af14/nr_collect/` (per-instance and merged unions,

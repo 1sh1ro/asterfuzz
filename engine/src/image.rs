@@ -32,9 +32,7 @@ const S_IFREG: u16 = 0x8000;
 const S_IFLNK: u16 = 0xA000;
 const S_IFSOCK: u16 = 0xC000;
 
-const SB_INODES_COUNT: usize = 0x00;
-const SB_BLOCKS_COUNT: usize = 0x04;
-const SB_FIRST_DATA_BLOCK: usize = 0x14;
+const SB_BLOCKS_COUNT: usize = 0x04;const SB_FIRST_DATA_BLOCK: usize = 0x14;
 const SB_LOG_BLOCK_SIZE: usize = 0x18;
 const SB_BLOCKS_PER_GROUP: usize = 0x20;
 const SB_INODES_PER_GROUP: usize = 0x28;
@@ -220,7 +218,6 @@ impl<'a> Layout<'a> {
         }
         let gd_off = (first_data_block as usize + 1) * bs;
         let total_blocks = u32le(img, sb + SB_BLOCKS_COUNT)?;
-        let inodes_count = u32le(img, sb + SB_INODES_COUNT)?;
         if total_blocks as usize * bs > img.len() || gd_off + desc > img.len() {
             return None;
         }
@@ -243,7 +240,6 @@ impl<'a> Layout<'a> {
         if groups.is_empty() {
             return None;
         }
-        let _ = inodes_count;
         Some(Layout { img, bs, inode_size, inodes_per_group, groups })
     }
 

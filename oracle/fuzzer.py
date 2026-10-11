@@ -149,7 +149,7 @@ class Corpus:
     """Two-dimension entries: (image bytes, syscall program) equally first-class."""
 
     def __init__(self, seed_prog, seed=None):
-        self.entries = [{"image": None, "prog": seed_prog.clone(),
+        self.entries = [{"prog": seed_prog.clone(),
                          "id": 0, "score": 0, "total_new_edges": 0,
                          "rounds_since_new": 0,
                          "rounds_since_novel_finding": 0,
@@ -218,7 +218,7 @@ class Corpus:
                 entry.get("rounds_since_novel_finding", 0) + 1
         return novel
 
-    def add(self, image, prog, new_edges, generation):
+    def add(self, prog, new_edges, generation):
         if new_edges <= 0:
             return False
         # Identity is the program alone. The image is a per-round fixture, not
@@ -229,7 +229,7 @@ class Corpus:
         for e in self.entries:
             if e["hash"] == h:
                 return False
-        self.entries.append({"image": image, "prog": prog.clone(),
+        self.entries.append({"prog": prog.clone(),
                              "id": len(self.entries), "score": new_edges,
                              "total_new_edges": new_edges,
                              "rounds_since_new": 0,

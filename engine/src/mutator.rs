@@ -12,14 +12,10 @@
 //! whole pair to get there, and the odds of guessing both the right pair and
 //! the right arguments are vanishing.
 
-use std::borrow::Cow;
-
-use libafl::mutators::{MutationResult, Mutator};
-use libafl_bolts::Named;
+use libafl::mutators::MutationResult;
 use rand::Rng;
 
 use crate::image::{pick_from, PathPool, Want};
-use crate::input::SysInput;
 use crate::prog::{Arg, Prog, Sc, Var};
 use crate::syscalls::{ArgKind, Excl, SysTable};
 
@@ -36,7 +32,6 @@ pub struct SysMutator {
     /// kernel's answer.
     p_structural: f64,
     max_ops: usize,
-    pub name: Cow<'static, str>,
 }
 
 impl SysMutator {
@@ -48,7 +43,6 @@ impl SysMutator {
             pool,
             p_structural: 0.5,
             max_ops,
-            name: Cow::from("sysmut"),
         }
     }
 
@@ -436,18 +430,6 @@ impl SysMutator {
         let sc = self.build_call(rng, &t, p);
         p.syscalls.insert(at, sc);
         MutationResult::Mutated
-    }
-}
-
-impl Named for SysMutator {
-    fn name(&self) -> &Cow<'static, str> {
-        &self.name
-    }
-}
-
-impl<S> Mutator<SysInput, S> for SysMutator {
-    fn mutate(&mut self, _state: &mut S, input: &mut SysInput) -> Result<MutationResult, libafl::Error> {
-        Ok(self.mutate_once(&mut rand::rng(), &mut input.prog))
     }
 }
 

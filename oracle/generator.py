@@ -32,7 +32,7 @@ import random
 from . import operators as ops_mod
 from . import syscalls as S
 from .program import (Arg, Program, Syscall, LONG, STRING, PUCHAR, PVOID,
-                      FD_FILE, FD_DIR, FD_SYMLINK, FD_NONE,
+                      FD_FILE, FD_DIR, FD_NONE,
                       FO_FILE, FO_DIR, FO_SYMLINK, FO_FIFO)
 
 # --- mutation weights --------------------------------------------------------
@@ -505,9 +505,6 @@ class Generator:
         spec = S.SYSCALLS.get(sc.name)
         if spec is None:
             return
-        for a in spec.args:
-            if a.kind in ("FD_FILE", "FD_DIR", "FD_ANY"):
-                break
         if sc.name == "openat":
             path = self._path_arg(p, sc, 1)
             flags = sc.literal(2) or 0

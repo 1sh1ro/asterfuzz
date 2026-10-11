@@ -42,8 +42,11 @@ its first line.
 The QEMU loop itself is written out rather than going through LibAFL's
 `Executor` trait. That trait wants an observer tuple, an event manager and an
 exit-kind plumbed through a target that here does exactly one thing — write a
-blob to a disk, boot, read a profile. LibAFL is still the mutator/input
-vocabulary (`Input`, `Mutator`, `MutationResult`); the queue is a `Vec`.
+blob to a disk, boot, read a profile. From LibAFL only the vocabulary
+remains: `Input` on `SysInput` and `MutationResult` on the mutator's returns
+(the `Mutator`/`Named` trait impls themselves were plumbing the loop never
+called — the main loop invokes the inherent `mutate_once`/`splice_from`
+directly — and were removed); the queue is a counter.
 
 ## Two toolchain problems worth writing down
 

@@ -46,7 +46,6 @@ fn image_id(path: &std::path::Path) -> String {
 pub struct Oracle {
     script: PathBuf,
     workdir: PathBuf,
-    pub calls: u64,
 }
 
 /// Minimal JSON string-array reader. The bridge's output is a flat array of
@@ -149,7 +148,7 @@ impl Oracle {
         // looks for /home/ubuntu/wd2out/int5.prog, which does not exist. An
         // absolute workdir makes the engine's own cwd irrelevant to the oracle.
         let wd = std::fs::canonicalize(&wd).unwrap_or(wd);
-        Oracle { script: PathBuf::from(script), workdir: wd, calls: 0 }
+        Oracle { script: PathBuf::from(script), workdir: wd }
     }
 
     /// Run the bridge over one program + console.
@@ -200,7 +199,6 @@ impl Oracle {
             .current_dir("/home/ubuntu")
             .stdin(Stdio::null())
             .output();
-        self.calls += 1;
         match out {
             Ok(o) if o.status.success() => {
                 let mut found = parse_findings(&String::from_utf8_lossy(&o.stdout));

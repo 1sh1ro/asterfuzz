@@ -29,12 +29,12 @@ from .program import LONG, STRING, PUCHAR, PVOID
 # --- errno numbers, Linux's --------------------------------------------------
 E_OK = 0
 E_PERM, E_NOENT, E_SRCH, E_INTR = 1, 2, 3, 4
-E_IO, E_NXIO, E_BADF, E_CHILD, E_AGAIN = 5, 6, 9, 10, 11
-E_NOMEM, E_ACCES, E_FAULT, E_BUSY = 12, 13, 14, 16
+E_NXIO, E_BADF, E_CHILD, E_AGAIN = 6, 9, 10, 11
+E_ACCES, E_FAULT, E_BUSY = 13, 14, 16
 E_EXIST, E_XDEV, E_NODEV, E_NOTDIR = 17, 18, 19, 20
 E_ISDIR, E_INVAL, E_NFILE, E_MFILE = 21, 22, 23, 24
 E_ESPIPE = 29
-E_NOSPC, E_ROFS, E_TXTBSY, E_FBIG = 28, 30, 26, 27
+E_ROFS, E_TXTBSY, E_FBIG = 30, 26, 27
 E_NAMETOOLONG, E_LOOP, E_NODATA = 36, 40, 61
 # ERANGE is 34, not ENAMETOOLONG: the xattr name-length rule reports it, and
 # confusing the two had the model answer a 300-byte name with the wrong errno.
@@ -161,11 +161,6 @@ def xattr_name_errno(name: str) -> int:
     if not any(name.startswith(p) for p in XATTR_EXT2_PREFIX):
         return E_INVAL
     return E_OK
-
-
-def xattr_max_name(name: str) -> int:
-    """ext2 caps a name at 255 bytes including the terminating NUL."""
-    return 255
 
 
 def xattr_max_value(ns: str) -> int:
@@ -932,10 +927,8 @@ class SysReplay:
             return self._create_for_open(sc, p, flags, mode)
         acc = flags & O_ACCMODE
         if node["type"] == "dir":
-            if want_dir:
-                if acc == O_WRONLY or acc == O_RDWR:
-                    return E_ISDIR
-                return self._open_ret(sc, Fd("dir", p, flags, 0))
+            # With or without O_DIRECTORY, a directory opens read-only and
+            # fails EISDIR for a writable access mode.
             if acc == O_WRONLY or acc == O_RDWR:
                 return E_ISDIR
             return self._open_ret(sc, Fd("dir", p, flags, 0))
@@ -1223,8 +1216,9 @@ class SysReplay:
             return e
         if node["type"] != "symlink":
             return E_INVAL
-        if self._int(self._a(sc, 3)) == 0:
-            return E_OK
+        # The bufsiz argument does not change the errno prediction either way:
+        # L2 compares errnos only, and the byte count is data the model does
+        # not track.
         return E_OK
 
     # ---- metadata -----------------------------------------------------------

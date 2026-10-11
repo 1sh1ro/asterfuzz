@@ -128,7 +128,6 @@ class Layout:
         if g >= len(self.groups):
             return None
         byte = idx * self.inode_size
-        off = self.groups[g]["it"] * self.bs + byte
         off = (self.groups[g]["it"] + byte // self.bs) * self.bs + byte % self.bs
         return off if off + self.inode_size <= len(self.img) else None
 

@@ -26,8 +26,6 @@ from . import fuzzer as fuzzer_mod
 from .fuzzer import Executor, Feedback, Corpus, make_image_mutator
 from .program import serialize, FO_FILE, FO_DIR, FO_SYMLINK, FO_FIFO
 
-WORKLOAD_SECTORS = 128          # 64 KiB vdb; a program blob is ~1-2 KiB
-
 # Share of rounds that run on the pristine seed, i.e. the share whose errno
 # matrix is judged against the symbolic model. The rest draw a perturbed
 # fixture, which exercises mount robustness and L3 persistence but cannot be
@@ -372,9 +370,6 @@ def main():
         console, edges, timed_out = ex.boot()
         dur = time.time() - t0
 
-        result_image = (config.TARGET_IMAGE.read_bytes()
-                        if config.TARGET_IMAGE.exists() else bytes(img_data))
-
         replay = model.replay(prog, base=base_tree)
         verdict = oracle.check(console, prog, replay,
                                strict_image=not image_dirty,
@@ -389,7 +384,7 @@ def main():
 
         if new_edges > 0:
             entry["rounds_since_new"] = 0
-            added = corpus.add(result_image, prog, new_edges, it)
+            added = corpus.add(prog, new_edges, it)
 
             if added or it == 1:
                 qid = len(corpus.entries) - 1

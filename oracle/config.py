@@ -13,15 +13,12 @@ WORKDIR = Path("/home/ubuntu/asterfuzz")
 WORKLOAD_IMAGE = WORKDIR / "ops.img"
 TARGET_IMAGE = WORKDIR / "disk.img"
 ISO = Path("/home/ubuntu/asterfuzz/asterfuzz.iso")
-ISO_ROOT = Path("/home/ubuntu/asterfuzz/iso_root")
-KERNEL_ELF = Path("/home/ubuntu/asterinas/target/osdk/asterinas-osdk-bin.elf")
 KERNEL_ELF_ISO = Path("/home/ubuntu/asterinas/target/osdk/iso_root/boot/asterinas-osdk-bin")
 OVMF = Path("/root/ovmf/release/OVMF.fd")
 CONSOLE_LOG = WORKDIR / "console.log"
 COV_PLUGIN = Path("/home/ubuntu/qemu-plugin-cov/libcov_edge_nogate.so")
 COV_RANGES = Path("/home/ubuntu/hydra-asterinas/fs_ranges.txt")
 COV_SHM = Path("/dev/shm/asterfuzz_cov")
-SYSEXEC = "ffffffff88bb770d"  # LSTAR in this build (re-derive if kernel changes)
 
 # Hydra-asterinas inheritance: its libafl havoc sidecar (bytes -> bytes, image
 # length preserved) and its 72-image boot-survivor anomaly corpus.
@@ -45,16 +42,3 @@ BOOT_TIMEOUT_S = 150
 BOOT_TIMEOUT_GRACE_S = 3
 
 MAP_SIZE = 65536
-MAX_TOTAL_ARGS = 2 * 1024 * 1024
-
-QEMU_ARGS = (
-    "-cpu Icelake-Server,+x2apic,+vmx -smp 1 -m 1G --no-reboot "
-    "-machine q35,kernel-irqchip=split -accel tcg "
-    "-display none -device isa-debug-exit,iobase=0xf4,iosize=0x04 "
-    "-device virtio-blk-pci,bus=pcie.0,addr=0x6,drive=x0,serial=vfz,"
-    "disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1,"
-    "request-merging=off,backend_defaults=off,discard=off,write-zeroes=off,"
-    "event_idx=off,indirect_desc=off "
-    "-drive if=none,format=raw,id=x0,file={disk} "
-    "-bios /root/ovmf/release/OVMF.fd"
-)
