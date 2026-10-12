@@ -329,6 +329,32 @@ guest 走满 boot_timeout，仍 <1%）。
 进池并过覆盖门）；③ 用 dep1 的语料并集重算一遍全 campaign 行覆盖，
 确认 ext2 聚合的天花板移动。
 
+### 现场运行的 integrity 分歧归因（2026-10-12，已结案）
+
+第一个 10 分钟现场运行冒出 **9 个 L3 完整性分歧**（旧 campaign 十小时
+只有 1 个反复出现的），当时列为重点嫌疑。逐个重判（`oracle.check` 对
+每个原始程序 + 它自己的 console 重放）后**全部结案为 L2 级联噪声**：
+
+- 每个程序的 `l2_desynced_at` 都有值（分歧点 op 2-21，正是那些新形状的
+  errno 分歧）——模型终态是从内核从未有过的状态重放出来的；
+- 两个最硬的嫌疑各做了最小复现：`fallocate(49,153)` 与对 5 路硬链接的
+  写入，**会话内 size 正确、经 harness 自己的 sync/umount/remount 后
+  依然正确**（49,153 / 16,384 都在）——内核没有丢数据；
+- 其中一个程序的内核列表甚至**带着 finding 声称缺失的值**（LS1 里
+  hard2 = 14,554，而 finding 说"!= 100"的另一侧是模型的虚构状态）。
+
+这暴露并修复了一个 harness 缺陷（FINDINGS_LEDGER §5）：L3 的模型比对
+只对 hang/crash 门控，没对 L2 失同步门控。现在
+`_integrity_finding_due` 三重门控（hang/crash、L2 失同步、扰动镜像），
+4 个单测；主机同步后 int38/int35 重判：integrity finding 抑制、L2 保留。
+
+现场运行 29 个签名的最终归因：**1 个 canary 真 bug 复现**
+（fallocate:95:0）+ 2 个已知模型家族 + **~13 个新形状 errno 分歧**
+（lseek/readv/writev/ftruncate/f-\*xattr/linkat 族——模型还没学过这些
+形状的语义，是模型侧待办）+ **9 个级联噪声**（本节，已由门控消除）。
+真正的"新 finding → 新 bug"判定仍需模型补齐新形状语义之后才能做——
+这是下一个自然任务。
+
 ## 六、正交与风险
 
 - **快照/预算不换深度**：15× boot 只买 +2% 函数；深度靠形状。快照的收益

@@ -833,6 +833,7 @@ kept corpus.
 | engine `FD_CONSUMERS` (`mutator.rs`) omitted `lseek` | split could never create the one shape that jumps past the direct blocks — with the seed door shut too, `lseek` was unreachable in the whole loop | same |
 | `pick_int`'s dictionary tops out at 4097 | no op could ever carry a size or offset past 48 KB (12 direct blocks) or 4.05 MB (single→double indirect boundary) | same |
 | `getdents64`'s template omitted its `count` argument (`oracle/syscalls.py:319`; engine table `217 getdents64 db`) | every `getdents64` call passed a garbage third register and never succeeded; census: 0 occurrences | same |
+| `oracle.check` reported the model-derived L3 integrity comparison even after L2 had desynced the two worlds (`stop_at >= 0`) | the depth campaign's first live run emitted 9 integrity findings in 10 minutes; re-judging every program against its own console showed the model desynced each time, and minimal repros of the flagged paths persisted correctly across the harness's own remount (one program's kernel listing even carried the value the finding called missing) — the mismatches were our cascade | `_integrity_finding_due` + `tests/test_l3_desync_gate.py` |
 
 `ci/kernel_syscalls.json` is the kernel's own dispatch table
 (`syscall/arch/x86.rs`), committed so the case checks run in CI without a

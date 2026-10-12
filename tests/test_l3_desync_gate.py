@@ -1,0 +1,36 @@
+"""The model-derived L3 comparison is silent once L2 has desynced the worlds.
+
+Found during the depth campaign's first live run (2026-10-12): nine integrity
+findings in ten minutes, each a "size PATH: model != kernel" mismatch. Every
+program behind them had an earlier L2 errno divergence, so the model's final
+tree was replayed from a state the kernel never had -- one program's listing
+even showed the kernel value the finding claimed was missing. Minimal repros
+of the flagged paths (fallocate-extended size, a write to a 5-link inode)
+persisted correctly across the harness's own remount. The mismatches were our
+cascade; the gate below is what keeps them out of the finding stream.
+"""
+import sys
+
+sys.path.insert(0, ".")
+
+from oracle.oracle import _integrity_finding_due  # noqa: E402
+
+
+def test_hung_or_crashed_never_reports():
+    assert not _integrity_finding_due(True, False, -1, True, ["x"])
+    assert not _integrity_finding_due(False, True, -1, True, ["x"])
+
+
+def test_desync_never_reports():
+    # stop_at >= 0: the model moved onto a state the kernel never had.
+    assert not _integrity_finding_due(False, False, 0, True, ["size /a: 1 != 2"])
+    assert not _integrity_finding_due(False, False, 17, True, ["missing /a"])
+
+
+def test_perturbed_image_never_reports():
+    assert not _integrity_finding_due(False, False, -1, False, ["missing /a"])
+
+
+def test_clean_round_with_mismatches_reports():
+    assert _integrity_finding_due(False, False, -1, True, ["size /a: 1 != 2"])
+    assert not _integrity_finding_due(False, False, -1, True, [])

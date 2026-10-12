@@ -49,6 +49,26 @@ def _digest(messages) -> str:
     blob = "\n".join(sorted(messages)).encode("utf-8", "replace")
     return hashlib.sha1(blob).hexdigest()[:12]
 
+
+def _integrity_finding_due(hung: bool, crashed: bool, stop_at: int,
+                           strict_image: bool, mism: list) -> bool:
+    """Whether the model-derived L3 comparison may be reported as a finding.
+
+    Three ways to be unsound, each with its own guard. A hung or crashed boot
+    never reached umount/sync, so the remounted dump describes a dirty or
+    absent filesystem. An L2 divergence (stop_at >= 0) moved the model onto a
+    state the kernel never had, so a model-vs-remount mismatch at this point
+    is our cascade and not the kernel's -- the depth campaign's first live
+    run emitted nine integrity findings in ten minutes, and re-judging every
+    one of its programs against its own console showed l2_desynced_at set
+    each time, with minimal repros of the flagged paths persisting correctly.
+    And a perturbed image leaves the model describing a different filesystem
+    from the one the guest mounted (the strict_image gate).
+    """
+    if hung or crashed or stop_at >= 0:
+        return False
+    return bool(strict_image and mism)
+
 # Calls whose effect is a persistent attribute of an inode rather than a
 # descriptor or a return value. A divergence in one of these desyncs the
 # model from the kernel even when the model believed it changed nothing --
@@ -319,7 +339,7 @@ def check(console: str, ops, model_replay, strict_image: bool,
     l3_skipped = False
     if hung or crashed:
         l3_skipped = True
-    elif strict_image and mism:
+    elif _integrity_finding_due(hung, crashed, stop_at, strict_image, mism):
         # No size gate here: a round that diverges on 40 paths is the most
         # interesting kind, not the kind to drop. Detail is truncated for
         # readability; the full count is kept.
