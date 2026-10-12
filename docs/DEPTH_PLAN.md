@@ -157,6 +157,49 @@ ext2 聚合 71.3%、fs 模块 33.1%。S0 的关键读数（每条机制都由 SX
 5. 种子重生成（mkseeds，24 op 以上）+ `depth_seeds/`：把 S0 验证有效的形状
    固化成"镜像×程序"配对种子（种子必须钉在它读得懂的镜像上）。
 
+### S1 执行结果（2026-10-12）
+
+五项全部落地：`_has_operand` 的 FD_ANY 改读 `any_fds()`；`FD_CONSUMERS`
+补 `lseek`；`split_call` 增加 `FD_RETURNERS` 保护（lseek 的 offset、
+getdents64 的字节数不再被当 fd 塞给后续调用）；`pick_int` 字典 16→29
+（加入 12288/49152/4243456 边界族与 2^31/2^32−1/2^63−1 稀疏偏移）；
+getdents64 补 `count`，主机表行改为 `dbi`。pytest 273 通过；主机引擎
+重编（13.7 s）；`findkeep_campaign.sh` 增加 `SEEDS` 覆盖。
+
+种子重建：mkseeds 对 v2 镜像重生成 10 条 × 24 op（旧 `ab_seeds` 是
+1–4 op 的种子），外加 `churn_many.prog`（83 op：/many 上 30 create +
+15 unlink + 8 rename）与 S0 三条探针种子（sparse_jump / grow_48k /
+falloc_ind）。本地 600 程序统计：lseek 出现于 **35%** 的程序（107/600 带
+≥2^31 的偏移），read/write/ftruncate/f\*xattr ~45%，getdents64 9.5%。
+
+冒烟（`TAG=smoke SEEDBASE=90`，420 s 预算，1 对实例）：
+
+- **58 个 boot：functions_covered=5548（fuzzer_added +892）、
+  features=11061（+2971）、25 findings、dumps 58/58**——已经超过旧
+  campaign 最好实例（fk2/off9，458 boots：5514 / +858）。
+- 种子 pass 本身即解锁：`churn_many` 一条 +466 函数；`sparse_jump`
+  单 boot +137 features（深 insert 是少数函数、多条 region 的形状）。
+- 语料操作族普查（新 58 boots vs 旧 fk2/off9 的 458 boots）：
+
+| 操作 | 旧（603 条语料 / 1 h） | 新（78 条语料 / 58 boots） |
+|---|---|---|
+| lseek | 0 | **50** |
+| ftruncate | 0 | **46** |
+| getdents64 | 0 | **14** |
+| readv + writev | 0 | **56** |
+| read | 2 | **32** |
+| write | 17 | **63** |
+| sendfile | 1 | **16** |
+| flock | 0 | **57** |
+| fchmod + fchown | 0 | **47** |
+
+- getdents64 定点验证：三参数探针 `[SX 1] r=456 e=0`（修复前永远 `r=0`），
+  但单探针行覆盖 **+0**——readdir 路径本就在 harness `ls -laR` 的地板里；
+  它的价值在"边改边读"的组合形状。
+
+arm D 已启动（`TAG=dep1 SEEDS=depth_seeds SEEDBASE=100`，10 对 × 3600 s，
+20 实例并行），验收按 §五。
+
 ## 四、S2：镜像池与覆盖门
 
 - 用 `tools/mkgeom.py` 铸"深度池"：nearfull（ENOSPC）、碎片空闲、大目录、
