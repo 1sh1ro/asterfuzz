@@ -210,6 +210,33 @@ arm D 已启动（`TAG=dep1 SEEDS=depth_seeds SEEDBASE=100`，10 对 × 3600 s�
 - A/B 用的 fixture 池从"5 个无内容扰动"换成 pristine + 内容池（arm C 已
   验证过该配置能付钱）。
 
+### S2 执行结果（2026-10-12）
+
+池已铸（`tools/mkdepth_pool.sh`），关键设计是**同树**：四个变体全部从
+campaign 实际启动的 `seed_ext2.img` 生成，语料里的路径参数不失效——arm C
+的教训是异树镜像会把大多数程序变成 ENOENT：
+
+| 镜像 | 内容 | 空闲块 |
+|---|---|---|
+| fix0 | pristine 拷贝 | 339 |
+| fix1 | nearfull（连续填充） | **29**（ENOSPC 必撞） |
+| fix2 | bigdir：/many +1400 项 | 334（inode +1400） |
+| fix3 | bigdeep：/d1/big1 换成 4.3 MB 实块（跨 4,243,456 B 单→双间接界） | 63 |
+
+四张全部 e2fsck 干净；选择门即 S0 的测量（nearfull=最大单矿、bigdir/churn
+=dir 深矿、bigdeep=free 深路径），per-image 预扣由 auto-baseline 自动完成
+（启动日志：`one empty-program boot per fixture (4 of 4)`）。
+
+① xattr 缺口同步补齐：`_xattr_value` draws 0..4096（4064 = 一块减 EA 头），
+且 `_reconcile_xattr` 让声明 size 与 value 长度对齐（778 调用零失配）——
+生成器不再把"内核读到的值"和"模型看到的值"分开。
+
+冒烟（`TAG=dpsmoke`，420 s，SEEDS=depth_seeds2）：**48 boots → 5,671
+函数 / +1,017**，比 S1-only 冒烟（58 boots → 5,548 / +892）更快到更高。
+
+arm E = S1 + ① + S2 全量，已启动（`TAG=dep2 SEEDBASE=300`，10 对 × 3600 s，
+`POOL=depthfx`、`SEEDS=depth_seeds2`），验收同 §五。
+
 ## 五、S3：arm D 与验收
 
 - arm D = S1 修复 + 新种子 + S2 池，与 arm A 同预算（1 小时 × 10 对）。
