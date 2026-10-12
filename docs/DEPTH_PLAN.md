@@ -1,0 +1,135 @@
+# 深度路线：把覆盖从"函数级饱和"推进到函数内部
+
+> **定位**：覆盖率的"推深度"施工文档，与 `SNAPSHOT_EXECUTOR.md` 同级。
+> 诊断部分的每个数字都来自 2026-10-12 的语料普查——fk2/off9 一小时的全部
+> 603 条保留语料，用 `oracle/program.py` 自己的 `deserialize` 解析（主机
+> 副本 `/tmp/fk2_off9_out/`）。相关账目：FINDINGS_LEDGER §1c/§1d/§1g/§1h/§5。
+
+## 一、诊断：数据路径在语料里近乎灭绝
+
+一小时 603 条保留语料的操作族计数：
+
+| 族 | 计数 | | 族 | 计数 |
+|---|---|---|---|---|
+| setxattr | 597 | | read | **2** |
+| truncate | 430 | | sendfile | **1** |
+| openat | 412 | | write | **17**（最大字面量 −8） |
+| removexattr | 404 | | lseek | **0** |
+| mkdirat/unlinkat/renameat2 | 101/83/99 | | ftruncate | **0** |
+| fgetxattr | 101 | | getdents64 | **0** |
+| fallocate | 259 | | readv/writev | **0** |
+
+种群是元数据操作支配的：数据路径操作族接近灭绝。这不是采样波动，是四堵墙
+的机械结果，每堵墙都有代码与实测两重证据：
+
+### 墙 1：lseek 物理不可达（三道门全关）
+
+- **种子门**：`oracle/generator.py` 的 `_has_operand` 把 `FD_ANY` 映射成
+  `FD_NONE` 再查 `p.fds()`，而 `Program.fds(kind)` 是 `f[2] == kind` 的精确
+  相等过滤——没有任何 fd 的 kind 是 `FD_NONE`，检查恒假。带 `FD_ANY` 参数且
+  在 `NEEDS_OPERAND` 里的 8 个调用因此**在 mkseeds 里永远生成不出来**：
+  `lseek`、`fchmod`、`fchown`、`flock`、`fsetxattr`、`fgetxattr`、
+  `flistxattr`、`fremovexattr`。（`_fd_arg` 本身对 FD_NONE 是对的——
+  `p.any_fds()`——只有 `_has_operand` 这一处错。）实测：本地 4000 个生成
+  程序 0 条 lseek；主机 `ab_seeds` 是 10 条**每条 1-4 个 op**的种子，同样没有。
+- **split 门**：`engine/src/mutator.rs` 的 `FD_CONSUMERS`（18 个 fd 消费
+  op，split 给返回 fd 的调用接后半段时用）**没有 lseek**。
+- **insert 门**：引擎只插入 `path_touching()` 的模板；lseek 的表行是
+  `8 lseek ait`，没有 `p`。
+
+### 墙 2：整数字典天花板 ~4KB
+
+`engine/src/mutator.rs` 的 `pick_int`（`INTERESTING` 16 个值，最大 4097）是
+**所有**新插入调用参数和被变异参数的取值来源（`build_call` 与 `argument()`
+都从这里画）。48KB（12 个直接块）与 4.05MB（12+1024 块，单→双间接边界）
+两个磁盘布局边界上没有任何值可达。语料里 write 的字面量最大值是 −8
+（`18446744073709551608`，即 `pick_int` 的负数抽样）。
+
+### 墙 3：生长到不了双间接
+
+单次写 ≤8KB（缓冲 8KB；12288 的抽样会短传输），`MAX_SYSCALLS=96` →
+理论字面上限 768KB < 4.05MB。唯一的深跳是稀疏写 `lseek(2^31/2^33) + write`，
+而它被墙 1 杀死。block_ptr_tree.rs 停在 17%（单小时）就是这两个事实的和。
+
+### 墙 4：getdents64 缺 `count` 参数
+
+`oracle/syscalls.py:319` 的模板只有 `[fd, dirp]`（真 syscall 是
+`getdents64(fd, dirp, count)`），引擎表行同为 `217 getdents64 db`。每次调用
+的 rdx 是垃圾值，返回 EINVAL/EFAULT——语料里 0 次出现正是因为它从未成功过。
+
+### 推论
+
+- §1c 的"镜像维度是装饰性的"是这四堵墙的**推论**：图像带 3.2MB/6MB/20MB
+  实块文件和 600 字节 EA，但没有程序会读、会截断到深处、会写过大。
+- §1d 与 §1f arm C 是反证：手写 reader（自带 `lseek`+`read`）在内容镜像上
+  拿到 +52/+104 函数、features/boot 6.5-6.9（+20-29%）。形状一旦存在，
+  内容就付钱。
+
+## 二、S0：探针（本次执行）
+
+12 条手写单 boot 探针 × 配对镜像，度量 = 相对**同镜像空程序 boot** 的
+llvm-cov 行级增量（block_ptr_tree.rs / inode/dir/mod.rs / xattr.rs /
+ext2/fs.rs 四个目标文件 + ext2 聚合 + 新函数数）。每条探针先在模型里
+replay 校验再执行。`tools/depthprobe.sh`（探针与执行）、
+`tools/depthcov.py`（报告汇总）。
+
+| # | 探针 | 镜像 | 目标形状 |
+|---|---|---|---|
+| 1 | sparse_jump | pristine | `lseek(2^31)+write`、`lseek(2^33)+write`、`ftruncate(0)`：双/三间接 insert+free |
+| 2 | grow_48k | pristine | 7×8KB 写跨 13 块界、offset 49152 读、截到 24576：单间接 insert/读/释放 |
+| 3 | falloc_ind | pristine | `fallocate(0,0,49153)`：一调用跨入单间接，再截到 4096 |
+| 4 | trunc_s49153 | sizes | 边界文件（13 块）的间接块读 + 释放 |
+| 5 | read_dbl | bigfile | 6MB 文件 `lseek 5M` 读：双间接 lookup（§1d 对照组） |
+| 6 | falloc_dbl | bigfile | `fallocate(0,0,4243457)`：一调用跨入双间接，再释放 |
+| 7 | trunc_dbl | bigholes | 20MB 文件截到 4096：整棵双间接子树释放 |
+| 8 | dir_churn | wide | 1500 项目录里 create×40 / unlink×20 / rename×8：目录块增长、槽复用、分裂 |
+| 9 | xattr_sizes | xattr | `setxattr` 值 8/100/500/2000/4000B：内联与 EA 块边界（4000B 期望溢出错误路径） |
+| 10 | getdents_wide | wide | 大目录 `getdents64`（预期直接暴露墙 4） |
+| 11 | enospc | nearfull（新铸，<60 空闲块） | 连续写至 ENOSPC：balloc 失败与回滚 |
+| 12 | read_ctl | pristine | 不存在路径的读（阴性对照，期望 ≈ 0 增量） |
+
+基线：每个用到的镜像跑一次空程序 boot（7 次）。总计 19 次 boot。
+
+## 三、S1：修复清单（每项一行级，除注明外）
+
+1. `oracle/generator.py` `_has_operand`：`FD_ANY` 改用 `p.any_fds()`。
+2. `engine/src/mutator.rs` `FD_CONSUMERS` 补 `lseek`；split 的
+   fd 来源要按"返回的是描述符"判断（lseek 返回 off_t，其后续 split 应跳过
+   或改用其 fd 参数——实现时加保护，否则 `write(fd=offset)` 是纯 EBADF）。
+3. `pick_int` 的 `INTERESTING` 扩为磁盘布局边界：
+   `{12287,12288,12289, 49151,49152,49153, 4243455,4243456,4243457,
+   4194304, 2^31, 2^63−1}`（表里 Int 不区分 LEN/OFF；理想是按 syscall+位置
+   给字典，最小版先进公共字典）。
+4. `oracle/syscalls.py` getdents64 补 `ArgSpec("count","LEN")`；重生成
+   `syscalls.txt`（引擎表由 Python 表导出，导出脚本与流程见 engine/README）。
+5. 种子重生成（mkseeds，24 op 以上）+ `depth_seeds/`：把 S0 验证有效的形状
+   固化成"镜像×程序"配对种子（种子必须钉在它读得懂的镜像上）。
+
+## 四、S2：镜像池与覆盖门
+
+- 用 `tools/mkgeom.py` 铸"深度池"：nearfull（ENOSPC）、碎片空闲、大目录、
+  6MB/20MB 实块、大 xattr、边界尺寸组（已有 `sizes.img`）。
+- 池子的选择门从"命名字段变了"换成**深度探针覆盖率增量**——§1c 自己给出
+  的结论，现成机制：`geom_calib.sh` + `ASTERFUZZ_COV_BASELINE` 的
+  per-image 预扣。
+- A/B 用的 fixture 池从"5 个无内容扰动"换成 pristine + 内容池（arm C 已
+  验证过该配置能付钱）。
+
+## 五、S3：arm D 与验收
+
+- arm D = S1 修复 + 新种子 + S2 池，与 arm A 同预算（1 小时 × 10 对）。
+- 指标：四个目标文件的行覆盖（llvm-cov，`tools/depthcov.py`）、
+  features/boot（arm C 的 6.5-6.9 为参照）、落在这些路径上的新 finding。
+- 通过线（先定后测）：block_ptr_tree.rs 行覆盖 ≥2×（对照 arm A 的
+  118→343 一小时轨迹），dir/mod.rs ≥1.5×。
+
+## 六、正交与风险
+
+- **快照/预算不换深度**：15× boot 只买 +2% 函数；深度靠形状。快照的收益
+  是"更多形状组合的尝试次数"，排在 S1-S3 之后。
+- **L2 模型噪声先修**（setresuid 家族、fd 处理），否则深路径产出的新签名
+  会被已知模型缺陷淹没。
+- 风险：ENOSPC/大目录镜像会拖慢 boot（arm C 教训：340-432 boots vs 463）；
+  稀疏 2GB 文件的 L3 重挂载/列举只走元数据，预期无影响但要实测（S0 探针
+  1 的第 5 个 op 之后就看得到）。`2^62/2^63` 的量级可能被内核截为 EFBIG——
+  S0 会给出答案，用 2^33 作为三间接试探。

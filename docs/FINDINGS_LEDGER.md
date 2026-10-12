@@ -814,6 +814,12 @@ Against kernel HEAD `54f0ac2f7f56`:
 Not kernel defects. Recorded because each one made a case report "clean" while
 checking nothing, which is worse than a missing case.
 
+The 2026-10-12 depth audit (`docs/DEPTH_PLAN.md`) added a second group: faults
+in the *input space* rather than in a case check. Each of these kept a whole
+class of syscalls out of every campaign's reach — invisible in any single
+run's report (there is nothing to report), visible only in a census of the
+kept corpus.
+
 | fault | effect | guard |
 |---|---|---|
 | `oracle/syscalls.py` omitted the `size` argument from every `*xattr` call | values stored and read back were zero-length; `getxattr` returned 0 instead of 3 | `tests/test_xattr_wire.py` |
@@ -823,6 +829,10 @@ checking nothing, which is worse than a missing case.
 | the case builder passed `AT_FDCWD` to syscalls with no dirfd (`chown`, `symlinkat`, `truncate`, all four `*xattr`) | guest answered `EFAULT` before reaching the code under test | `tests/test_case_args.py` |
 | the case builder passed one dirfd to `renameat`/`linkat`, which take two | second path landed in the wrong slot | `tests/test_case_args.py` |
 | `verify_seed.py` only checked that expected paths exist | a probe loop-mounted the seed read-write, left `/d1/lnk` behind, and every later run answered `EEXIST` where it meant to create the symlink | `verify_seed.py` now also reports unexpected entries |
+| `_has_operand` mapped `FD_ANY` to `FD_NONE`, and `Program.fds` filters by equality | eight `FD_ANY` calls — `lseek`, `fchmod`, `fchown`, `flock`, and the four `f*` xattr calls — were never generated into any seed; census: `lseek` 0 in 603 kept programs | `tools/depthprobe.sh` (S0) |
+| engine `FD_CONSUMERS` (`mutator.rs`) omitted `lseek` | split could never create the one shape that jumps past the direct blocks — with the seed door shut too, `lseek` was unreachable in the whole loop | same |
+| `pick_int`'s dictionary tops out at 4097 | no op could ever carry a size or offset past 48 KB (12 direct blocks) or 4.05 MB (single→double indirect boundary) | same |
+| `getdents64`'s template omitted its `count` argument (`oracle/syscalls.py:319`; engine table `217 getdents64 db`) | every `getdents64` call passed a garbage third register and never succeeded; census: 0 occurrences | same |
 
 `ci/kernel_syscalls.json` is the kernel's own dispatch table
 (`syscall/arch/x86.rs`), committed so the case checks run in CI without a
