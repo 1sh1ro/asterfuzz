@@ -27,6 +27,10 @@ N="${3:-10}"
 # fresh offset.
 TAG="${TAG:-fk}"
 SEEDBASE="${SEEDBASE:-0}"
+# SEEDS points the runner at a different corpus (the S1 depth-seed rebuild uses
+# this); the seeds dir must have been generated against the same image the
+# instance boots (basecase/work/seed_ext2.img).
+SEEDS="${SEEDS:-$AF/ab_seeds}"
 
 launch() {  # name rngseed keep
   local name=$1 rng=$2 keep=$3
@@ -40,7 +44,7 @@ launch() {  # name rngseed keep
     ASTERFUZZ_LD_LIBRARY_PATH="$AF" ASTERFUZZ_COV_FILTER=10aster_core2fs \
     ASTERFUZZ_FIXDIR="$POOL" ASTERFUZZ_NO_FIXBUILD=1 ASTERFUZZ_ASTERINAS="$base/work" \
     ASTERFUZZ_KEEP_ON_FINDING=$keep \
-    "$AF/engine/target/release/asterafl" -seeds "$AF/ab_seeds" \
+    "$AF/engine/target/release/asterafl" -seeds "$SEEDS" \
       -table "$AF/syscalls.txt" -oracle "$AF/engine/oracle_bridge.py" \
       -out "$base/out" -t "$BUDGET" -seed "$rng" \
       > "$base/log" 2>&1 &

@@ -316,7 +316,8 @@ _add(_sc("fdatasync", [ArgSpec("fd", "FD_ANY")]))
 _add(_sc("sendfile", [ArgSpec("out_fd", "FD_FILE"), ArgSpec("in_fd", "FD_FILE"),
                       ArgSpec("offset", "OFF"), ArgSpec("count", "LEN")],
          ret="count"))
-_add(_sc("getdents64", [ArgSpec("fd", "FD_DIR"), ArgSpec("dirp", "BUF")],
+_add(_sc("getdents64", [ArgSpec("fd", "FD_DIR"), ArgSpec("dirp", "BUF"),
+                        ArgSpec("count", "LEN")],
          ret="count"))
 _add(_sc("readlinkat", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
                         ArgSpec("buf", "BUF"), ArgSpec("bufsiz", "LEN")],

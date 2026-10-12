@@ -206,8 +206,15 @@ impl SysMutator {
         let i = rng.random_range(0..p.syscalls.len());
         let orig = p.syscalls[i].clone();
         // Does the original actually produce a descriptor? Only then is there
-        // anything for the second half to consume.
-        let ret_var = if orig.ret_index >= 0 {
+        // anything for the second half to consume -- and only for the calls
+        // that really mint descriptors, not merely record a return value
+        // (see FD_RETURNERS).
+        let fd_ret = self
+            .table
+            .get(orig.nr)
+            .map(|t| Self::FD_RETURNERS.contains(&t.name))
+            .unwrap_or(false);
+        let ret_var = if orig.ret_index >= 0 && fd_ret {
             Some(orig.ret_index as usize)
         } else {
             None
@@ -247,12 +254,29 @@ impl SysMutator {
     /// fd-returning call produce the same follow-up: the operator had a random
     /// first stage and no random second stage, and the write/ftruncate/xattr
     /// chains were never generated at all.
+    ///
+    /// `lseek` is here because of what S0 measured: `lseek(2^31)` + `write`
+    /// is the one shape that jumps straight into the double-indirect region,
+    /// and with the seed door shut too (the generator's FD_ANY check) lseek
+    /// had been unreachable in the entire loop. One op in this list is what
+    /// lets `openat -> lseek` ever be assembled.
     const FD_CONSUMERS: &[&str] = &[
         "write", "read", "readv", "writev", "sendfile", "ftruncate",
         "fchmod", "fchown", "fsetxattr", "fgetxattr", "flistxattr",
         "fremovexattr", "fdatasync", "fsync", "fallocate", "getdents64",
-        "flock", "close",
+        "flock", "lseek", "close",
     ];
+
+    /// Calls that return a fresh descriptor.
+    ///
+    /// A recorded return slot is not the same as "returns a descriptor":
+    /// `lseek` returns an offset and `getdents64` a byte count, and driving a
+    /// follow-up's fd position from one of those is an EBADF that costs a
+    /// boot. Only these names get the fd-follow half of `split_call`;
+    /// everything else takes the ordinary insert path.
+    const FD_RETURNERS: &[&str] =
+        &["openat", "open", "creat", "dup", "dup2", "dup3", "memfd_create",
+          "socket", "accept", "accept4"];
 
     fn fd_follow_pool(&self) -> Vec<usize> {
         self.table
@@ -506,9 +530,17 @@ fn pick_flags(rng: &mut impl Rng, gate: u64, excl: Excl) -> i64 {
 /// Literals worth trying. Random integers alone almost always land on
 /// nonsense; these are the values that actually change which branch the kernel
 /// takes (empty, 1, -1, the boundary sizes, and the directory modes).
+///
+/// The tail of the list is the ext2 on-disk layout boundary set, added after
+/// S0 (docs/DEPTH_PLAN.md) measured what its absence cost: with nothing past
+/// 4097 in this dictionary, no op the loop can invent ever crosses 48 KiB
+/// (12 direct blocks) or 4,243,456 B (the last single-indirect byte), so the
+/// indirect-block insert paths were unreachable by construction.
 fn pick_int(rng: &mut impl Rng) -> i64 {
-    const INTERESTING: [i64; 16] = [
+    const INTERESTING: [i64; 29] = [
         0, 1, -1, 2, -2, 4095, 4096, 4097, 511, 512, 513, 255, 256, 0o777, 0o644, 0o700,
+        12287, 12288, 12289, 49151, 49152, 49153, 4243455, 4243456, 4243457,
+        4194304, 2147483648, 4294967295, 9223372036854775807,
     ];
     if rng.random_bool(0.6) {
         INTERESTING[rng.random_range(0..INTERESTING.len())]

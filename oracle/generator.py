@@ -485,9 +485,19 @@ class Generator:
 
     def _has_operand(self, p: Program, spec: S.SyscallSpec):
         for a in spec.args:
-            if a.kind in ("FD_FILE", "FD_DIR", "FD_ANY") and not p.fds(
-                    {"FD_FILE": FD_FILE, "FD_DIR": FD_DIR,
-                     "FD_ANY": FD_NONE}[a.kind]):
+            # `FD_ANY` must consult `any_fds()`, not `fds(FD_NONE)`: `fds` is
+            # an equality filter and no descriptor is ever tagged FD_NONE, so
+            # the FD_NONE spelling made every FD_ANY call (lseek, fchmod,
+            # fchown, flock, the four f* xattr calls) fail this check and
+            # vanish from every seed the generator ever produced. The depth
+            # audit of 2026-10-12 found it by census: zero lseek across a
+            # whole hour of kept corpus. `_fd_arg` already reads FD_NONE the
+            # intended way; this now agrees with it.
+            if a.kind == "FD_ANY":
+                if not p.any_fds():
+                    return False
+            elif a.kind in ("FD_FILE", "FD_DIR") and not p.fds(
+                    {"FD_FILE": FD_FILE, "FD_DIR": FD_DIR}[a.kind]):
                 return False
             if a.kind == "PATH" and not self._known_paths(p):
                 return False
