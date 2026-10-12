@@ -688,10 +688,9 @@ What the table supports:
   axis: one hour's outcome is still a couple of chunky draws. The hypothesis
   the rule exists for — finding-shape parents compound into more findings
   over longer windows — is neither supported nor refuted here.
-- **Operating guidance until a longer window runs:** hour-scale runs (CI,
-  regression) should set `ASTERFUZZ_KEEP_ON_FINDING=0` — they buy the corpus
-  growth and pay the coverage; overnight adjudication is the next experiment
-  this table motivates, same runner, `-t 28800`.
+- **Operating guidance until a longer window runs** is at the bottom of this
+  section, after the second sample — the first sample's advice did not
+  survive it.
 
 The 1 h campaign also produced the decomposition numbers that re-anchored the
 snapshot plan's assumptions (cold boot ~4.6 s, not 7; teardown 0.4-13.9 s and
@@ -700,6 +699,45 @@ load-sensitive; memsave 0.55 s with the single-connection monitor protocol) —
 
 Artifacts: `/home/ubuntu/af14/fk10_{on,off}{1..10}/{log,mc,out}` (4,983 blobs,
 ~71 GB), summarizer `tools/findkeep_campaign.sh summarize`.
+
+### The second sample: fk2, seeds 11-20 — the cost claim did not survive
+
+`TAG=fk2 SEEDBASE=10` (the runner's seed offset; the engine is deterministic,
+so a fresh sample wants fresh seeds), same ISO/pool/seeds-dir, launched
+against the post-cleanup binary. Lighter co-tenancy this window: ~447
+boots/arm at 8.0-8.1 s/exec (fk10: ~249 at 14.4) — budget and load moved
+together, so cross-sample comparisons carry that confound; within-sample
+pairing stays clean. Hangs: 5 in 8,940 boots (0.06%, split 2 on / 3 off) —
+background rate, fk10's zero was luck.
+
+| axis | on | off | mean diff | on wins | (fk10, for contrast) |
+|---|---|---|---|---|---|
+| corpus | 133.2 | 108.9 | +24.3 | **10/10** | +10.0, 10/10 |
+| distinct findings | 47.0 | 48.8 | −1.8 | 6/10 | +2.2, 5/4/1 |
+| fuzzer_added functions | 742 | 758 | −15.6 | 4/10 | −90.8, 2/10 |
+| fuzzer_added features | 2,478 | 2,428 | +50.6 | 6/10 | −373.5, 0/10 |
+
+Merged over the 20 independent pairs: corpus +17.2 with 20/20 wins (the one
+thing both samples agree on completely); findings +0.2 mean, 11/20 wins,
+sd ≈ 10 — the 1 h verdict is now **sealed, not pending**: at this budget the
+rule neither helps nor hurts findings. And the coverage payment the first
+sample measured (features −373.5, 0/10) faded to noise at 447 boots (+50.6,
+6/10) — whether that is the budget (displacement is a short-run effect the
+corpus outgrows) or the load window (both moved together) these two samples
+cannot separate.
+
+Per-instance distinct findings rose from ~29 at 250 boots to ~48 at 447 —
+findings scaling with boots, §1f's campaign result reproduced at pair scale.
+
+**Operating guidance, revised by the second sample:** the "=0 for hour-scale
+runs" advice is withdrawn — its premise (a coverage payment) did not
+replicate. The default stays on: it costs nothing either sample can measure,
+the corpus grows 20/20, and the compounding question remains exactly where it
+was — an overnight window is still the only adjudicator that can move it
+(`TAG=fk8 SEEDBASE=20 bash findkeep_campaign.sh launch 28800 10`).
+
+Artifacts: `/home/ubuntu/af14/fk2_{on,off}{1..10}/{log,mc,out}` (~8,940
+blobs, ~127 GB).
 
 ## 2. Withdrawn
 
