@@ -21,6 +21,15 @@ IMG_nearfull="$AF/dp_nearfull/nearfull.img"
 
 img_of() { local v="IMG_$1"; echo "${!v}"; }
 
+# DP_ONLY="label1 label2" reruns just those boots (the summary always covers
+# every report already on disk).
+ONLY="${DP_ONLY:-}"
+want() {
+  [ -z "$ONLY" ] && return 0
+  case " $ONLY " in *" $1 "*) return 0 ;; esac
+  return 1
+}
+
 echo "=== disk check ==="
 df -h "$AF" | tail -1
 
@@ -52,7 +61,8 @@ while free() > 40 and n < 60:
     want = min(256, max(16, free() - 30))
     with open(chunk, "wb") as f:
         f.write(b"x" * (want * 4096))
-    debugfs -w -R f"write {chunk} /full{n}" img > /dev/null 2>&1
+    subprocess.run(["debugfs", "-w", "-R", f"write {chunk} /full{n}", img],
+                   capture_output=True)
     n += 1
 print("nearfull: chunks written", n, "free blocks now", free())
 PY
@@ -289,13 +299,19 @@ run_one() {  # $1 label, $2 program path, $3 image
     ASTERFUZZ_MON_SOCK="$base/mon.sock" ASTERFUZZ_LLVM_PROFDATA="$AF/llvm-profdata" \
     ASTERFUZZ_LD_LIBRARY_PATH="$AF" ASTERFUZZ_COV_FILTER=10aster_core2fs \
     ASTERFUZZ_FIXDIR="$base/fix" ASTERFUZZ_NO_FIXBUILD=1 \
+    ASTERFUZZ_COV_AUTOBASELINE=0 \
     ./target/release/asterafl -seeds "$base/seeds" -table "$AF/syscalls.txt" \
       -oracle "$AF/engine/oracle_bridge.py" -out "$base/out" -n 0 -seed 0 \
       > "$base/log" 2>&1 )
-  if [ -f "$base/mc/1.raw" ]; then
-    python3 "$AF/blobnames.py" "$base/mc/1.raw" | LC_ALL=C sort -u > "$base/names.txt"
+  # The auto-baseline feature mints its own empty-program boot first, so the
+  # seed's blob is the LAST dump, not mc/1.raw — and with
+  # ASTERFUZZ_COV_AUTOBASELINE=0 set below there is only one dump anyway.
+  local blob
+  blob=$(ls -1 "$base"/mc/*.raw 2>/dev/null | tail -1)
+  if [ -n "$blob" ]; then
+    python3 "$AF/blobnames.py" "$blob" | LC_ALL=C sort -u > "$base/names.txt"
     ( cd "$AF" && LD_LIBRARY_PATH="$AF" "$AF/llvm-profdata-0707" merge -o "$base/idx.profdata" \
-        "$base/mc/1.raw" > "$base/merge.log" 2>&1 \
+        "$blob" > "$base/merge.log" 2>&1 \
       && LD_LIBRARY_PATH="$AF" "$AF/llvm-cov-0707" report \
         -instr-profile="$base/idx.profdata" "$AF/kernel/cov_kernel.elf" > "$base/rep.txt" 2> "$base/cov.err" )
     echo "$label: blob+report ok"
@@ -306,12 +322,12 @@ run_one() {  # $1 label, $2 program path, $3 image
 
 echo "=== baselines (empty program per image) ==="
 for tag in pristine sizes bigfile bigholes wide xattr nearfull; do
-  run_one "empty_$tag" "$AF/dp_empty/empty.prog" "$(img_of "$tag")"
+  want "empty_$tag" && run_one "empty_$tag" "$AF/dp_empty/empty.prog" "$(img_of "$tag")"
 done
 
 echo "=== probes ==="
 while read -r name tag; do
-  run_one "p_$name" "$AF/dp_seeds/$name.prog" "$(img_of "$tag")"
+  want "p_$name" && run_one "p_$name" "$AF/dp_seeds/$name.prog" "$(img_of "$tag")"
 done < "$AF/dp_cases.txt"
 
 # ---------------------------------------------------------------- summary

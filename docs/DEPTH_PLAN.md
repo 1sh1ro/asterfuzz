@@ -90,6 +90,58 @@ replay 校验再执行。`tools/depthprobe.sh`（探针与执行）、
 
 基线：每个用到的镜像跑一次空程序 boot（7 次）。总计 19 次 boot。
 
+### S0 结果（2026-10-12 执行）
+
+12/12 探针在模型里 replay 通过；行数为覆盖行数（括号为文件覆盖率；文件
+总行数：block_ptr_tree 687 / dir/mod 548 / xattr 440 / ext2-agg 4,787）。
+
+| 探针 | 镜像 | block_ptr_tree | dir/mod | xattr.rs | 新函数 |
+|---|---|---|---|---|---|
+| sparse_jump | pristine | 118→**373** (54.3%) | 82→180 (32.9%) | 19→63 (14.3%) | +237 |
+| grow_48k | pristine | 118→**393** (57.2%) | 82→180 | 19→63 | +239 |
+| falloc_ind | pristine | 118→**393** (57.2%) | 82→180 | 19→63 | +232 |
+| falloc_dbl | bigfile | 118→**403** (58.7%) | 82→180 | 19→63 | +229 |
+| enospc | nearfull | 118→**501** (72.9%) | 82→180 | 19→63 | +244 |
+| dir_churn | wide | 118→256 (37.3%) | 84→**336** (61.3%) | 19→31 | **+496** |
+| xattr_sizes | xattr | 118→118 (+0) | 82→82 (+0) | 19→**310** (70.5%) | +141 |
+| trunc_s49153 | sizes | 118→161 (+43) | +0 | 19→63 | +72 |
+| trunc_dbl | bigholes | 118→155 (+37) | +0 | 19→63 | +64 |
+| read_dbl | bigfile | 118→136 (**+18**) | +0 | +0 | +8 |
+| getdents_wide | wide | **+0** | +0 | +0 | **+0** |
+| read_ctl（阴性对照） | pristine | +0 | +1 | +0 | +1 |
+
+对照行：§1g arm A（同一 pristine 镜像，整整 **1 小时** 462 boots）——
+block_ptr_tree 343（50%）、dir/mod 406（74%）、xattr 349（79%）、
+ext2 聚合 71.3%、fs 模块 33.1%。S0 的关键读数（每条机制都由 SX 轨迹核对）：
+
+1. **稀疏跳成功**：`[SX 1] lseek r=2147483648 e=0`、`[SX 2] write r=8192
+   e=0`、`[SX 3] lseek r=8589934592 e=0`——星绽 ext2 接受 2GiB/8GiB 偏移的
+   稀疏文件，双/三间接的 insert 与 free 路径被真实走到。**一条 7 op 探针
+   把 block_ptr_tree 推到 54.3%，超过整个模糊小时的 50%。**
+2. **ENOSPC 是最大单矿**：近满镜像（free 29 blocks）上写 192KB，第 18 次
+   写起连续 `[SX] write r=-28 e=28`。27 op → block_ptr_tree 72.9%
+   （+383 行，比小时多 158 行）、ext2 聚合 54.4%。分配失败与回滚路径是
+   当前最大的未覆盖矿脉。
+3. **目录深度在 churn**：1500 项目录上 40 create / 20 unlink / 8 rename →
+   dir/mod 61.3%（+252 行），一条探针逼近小时的 74%；+496 新函数为全表之最。
+4. **xattr 深度在值尺寸**：8/100/500/2000/4000B 五次 setxattr → xattr.rs
+   70.5%（+291 行），逼近小时的 79%。
+5. **读便宜、写/分配贵**：6MB 文件 `lseek 5M` 读只有 +18 行（复现 §1d 的
+   +8 函数）——深度集中在 mutation 一侧，lookup 是薄路径。
+6. **getdents64 = +0**，除阴性对照外唯一全零探针：`[SX 1] ? r=0 e=0`
+   （缺 count → rdx=0，"读 0 条"）。墙 4 由测量确认，修复列 S1。
+7. 阴性对照合格（+1 行）。
+
+工程备注（探针脚本的坑）：引擎的 auto-baseline 会在每个 run 里先跑一次
+空程序 boot，脚本必须取**最后一个** dump（或设
+`ASTERFUZZ_COV_AUTOBASELINE=0`）。第一版取 `mc/1.raw` 拿到的正是自动基线
+的空 boot blob，结果全表 +0——已修进 `tools/depthprobe.sh`。
+
+**结论**：四个目标文件各自的深矿都有一条 3-27 op 的形状直达，而这些形状
+在当前 corpus 里物理不存在（墙 1-3）；S1 的优先级按实测重排为——可携带
+这些形状的种子与字典（稀疏跳/跨界 fallocate/超 12 块写序/大 xattr 值）
+先于镜像池；镜像池里 nearfull 与 wide 收益最大（enospc 与 dir_churn）。
+
 ## 三、S1：修复清单（每项一行级，除注明外）
 
 1. `oracle/generator.py` `_has_operand`：`FD_ANY` 改用 `p.any_fds()`。
