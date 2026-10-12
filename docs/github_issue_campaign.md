@@ -29,8 +29,10 @@ Instance `fk2/off9` (seed 19, coverage-only keep rule): **458 boots in one
 hour, 5,514 of the 19,997 `aster_core::fs` function names covered (27.6%)**,
 43 distinct divergence signatures in that hour alone. The staircase is the
 coverage story in one picture: each step is a *shape unlock* — a mutation
-that assembles a syscall combination reaching new code (an `open` with the
-right flag bits, a read past the direct blocks, the xattr reader) — and the
+that assembles a syscall combination reaching new code (the xattr family
+assembling a full reader, directory churn carrying create/unlink/rename
+into new entry-set shapes, a `truncate` chain walking the block-pointer
+tree) — and the
 plateaus between steps are why: coverage here is a property of finding new
 program shapes, not of re-running known ones.
 
@@ -86,9 +88,10 @@ The floor, the totals, and the plateau agree: coverage here counts
 *functions entered*, and one hour already enters ~85% of every function
 this configuration can enter at all — more boots cannot move that number
 (15× bought +2%). The headroom is inside the functions: 47.3% of reachable
-lines are covered, and ext2's uncovered 1,375 lines concentrate in
-indirect-block writes (`block_ptr_tree.rs`, 17% covered) and directory
-mutation (`dir/mod.rs`, 15%) — the data-consuming shapes the reader-seed
+lines are covered, and ext2's remaining ~1,000 uncovered lines (1,375
+after a single hour) concentrate in indirect-block writes
+(`block_ptr_tree.rs`, 17% covered) and directory mutation
+(`dir/mod.rs`, 15%) — the data-consuming shapes the reader-seed
 arm already showed can be opened (78 functions nothing else reached,
 +20-29% features per boot). The next runs push depth — deeper shapes, not
 bigger budgets.
