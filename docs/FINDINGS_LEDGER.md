@@ -644,6 +644,63 @@ Artifacts: `llvm-profdata-0707` / `llvm-cov-0707` on the host; `nr_*/merged.prof
 `/tmp/rep_1.txt` (one boot) and `/tmp/rep_A.txt` (arm A) hold the full per-file
 tables.
 
+## 1h. The finding-driven keep rule, adjudicated at n=10 pairs
+
+The keep rule (commit 6efbdab: an input is also kept when its boot produced a
+finding new to the run; blind and measure-only arms excluded by definition)
+plus the auto-baseline ran its first campaign: 10 paired instances × 1 h,
+same ISO, same 5-fixture pool, same 10 seeds, `-seed` matched within each
+pair, both arms auto-minting identical baselines. Runner:
+`tools/findkeep_campaign.sh` (launch/status/summarize).
+
+Mechanism first, because a knob that does not do what it says cannot be
+adjudicated: across the 10 off-arms, 56 boots had a novel finding and zero new
+features and every one printed `kept=false`; across the 10 on-arms, 73 such
+boots, every one `kept=true`. The auto-baseline's first production run minted
+4,656 functions / 8,090 features from 5 empty-program boots — the same numbers
+§1b's manual calibration produced, which is the cross-check that the minted
+blob is the named blob.
+
+Paired outcomes (on − off per pair, n = 10):
+
+| axis | on mean | off mean | mean diff | on wins | sd |
+|---|---|---|---|---|---|
+| corpus | 87.1 | 77.1 | +10.0 | **10/10** | 4.6 |
+| distinct findings | 30.3 | 28.1 | +2.2 | 5/10 (1 tie) | 8.1 |
+| fuzzer_added functions | 625 | 716 | −90.8 | 2/10 | 136.5 |
+| fuzzer_added features | 1,765 | 2,139 | −373.5 | **0/10** | 345.8 |
+
+(Features_covered and fuzzer_added_features differ by the same 8,090 baseline
+in every arm, so their paired differences are one quantity, not two.)
+
+Boots were matched (251.1 vs 247.2 per pair; the host carried a co-tenant
+syzkaller set through the window, applying to both arms). Hangs: zero in all
+20 instances; coverage dumps 4,983/4,983.
+
+What the table supports:
+
+- **The rule works and its cost is real.** Finding-kept shapes displace
+  novelty-kept parents: the corpus is bigger in every pair, and the feature
+  union is smaller in every pair — 0/10 is the hardest signal in this table,
+  and −13% on features is the price of admission.
+- **Findings at 1 h are unresolved.** +2.2 mean with sd 8.1 and a 5/4/1 split
+  is noise at this budget, which is §1e's verdict transplanted onto a new
+  axis: one hour's outcome is still a couple of chunky draws. The hypothesis
+  the rule exists for — finding-shape parents compound into more findings
+  over longer windows — is neither supported nor refuted here.
+- **Operating guidance until a longer window runs:** hour-scale runs (CI,
+  regression) should set `ASTERFUZZ_KEEP_ON_FINDING=0` — they buy the corpus
+  growth and pay the coverage; overnight adjudication is the next experiment
+  this table motivates, same runner, `-t 28800`.
+
+The 1 h campaign also produced the decomposition numbers that re-anchored the
+snapshot plan's assumptions (cold boot ~4.6 s, not 7; teardown 0.4-13.9 s and
+load-sensitive; memsave 0.55 s with the single-connection monitor protocol) —
+`tools/exec_decomp.py`, written down in `docs/SNAPSHOT_EXECUTOR.md` §五.
+
+Artifacts: `/home/ubuntu/af14/fk10_{on,off}{1..10}/{log,mc,out}` (4,983 blobs,
+~71 GB), summarizer `tools/findkeep_campaign.sh summarize`.
+
 ## 2. Withdrawn
 
 | claim | why it is gone |

@@ -65,23 +65,41 @@ minicov 的 monitor 流程天然契合：guest `poweroff -f` 后 halt 不退出
 （为了等 blob 被读），现在的结尾是 `stop → memsave → quit`，改成
 `stop → memsave → loadvm` 即成循环。冷启动只发生在每个 fixture 的第一次。
 
-## 五、预期收益（待 Phase 0 实测校准）
+## 五、Phase 0 实测：22 s 的账和设计时的假设不一样
 
-| 成分 | 现状（估） | 快照后 |
+`tools/exec_decomp.py`（空程序、KVM+monitor、与 executor.rs 同参数），
+2026-10-12，主机 loadavg 15-21（syzkaller 同机共租），5 次采样：
+
+| 成分 | 实测 | 与设计假设的出入 |
 |---|---|---|
-| OVMF + GRUB + 内核冷启动 | ~7 s | 0（每 fixture 一次） |
-| loadvm 恢复 | — | ~1-2 s（待测） |
-| dd + 程序执行 + teardown | ~2 s | ~2 s |
-| minicov blob memsave | 2.2 s | 2.2 s（不动，是地板） |
-| llvm-profdata 解析 | ~1-2 s | ~1-2 s（不动） |
-| oracle bridge（每轮 fork python3） | ~1-2 s | ~1-2 s（不动） |
+| OVMF+GRUB+内核+init → `[X0]` | **4.2-5.4 s**（均值 ~4.6） | 假设 ~7 s——高估了；快照能省的上限比预想小 |
+| `[X0]` → 快照点 `[LS0_END]` | +0.1-0.8 s | mount+LS0，符合预期 |
+| 程序执行（空程序） | +0.04 s | 真实 35-op 程序另测（Phase 3 等价门时） |
+| teardown（sync/umount/remount/LS） | **0.4 – 13.9 s** | 设计里没单列。**强负载敏感**（co-tenant 下 40×）；且 loadvm 后每轮仍要完整执行——**快照省不掉这段** |
+| minicov memsave（14.2 MB） | **0.55 s** | 引擎注释的 2.2 s 已过时；见下方的 monitor 交互坑 |
+| llvm-profdata 解析 | 0.28 s | |
+| oracle bridge | 0.05 s | |
+| 端到端（空程序冷链，含 QEMU 退出） | **13.2 s** | v5 的 22.4 s/exec 含真实程序与旧工具链，见 §八 |
 
-**预估 6-8 s/exec（≈3×）**；路线图里的 ~3 s 对应的是 blind 臂（无 minicov
-拖取与解析）。blob 拖取 2.2 s 是新地板——要再往下只能改内核侧（把 blob
-直接写到盘上而不是 monitor 拖取），列为后续独立项，不阻塞本方案。
+两个 Phase 0 学到的、写进方案里的教训：
 
-吞吐的真正意义不在数字本身：§1e 的裁决协议（n ≥ 20 对）从"一个下午"
-压到"两三个小时"，findings 轴的复利实验才跑得起多个预算档位。
+1. **monitor 交互必须单连接复刻 executor.rs**。`stop`/`memsave` 分连接发送时，
+   命令被接受但 dump 永不产生，且无任何报错——测量脚本第一版把这种静默
+   失败记成了"30.5 s 的 memsave"，实际是自己的轮询超时。快照执行器的
+   `loadvm` 循环沿用同一交互模式，不另发明。
+2. **独占窗口本身是 5-10× 的免费杠杆**。teardown 的 sync/umount 在共租下
+   从 0.4 s 涨到 14 s。任何计时口径（本表、等价性门、s/exec 入账）都必须
+   附 loadavg，共租窗口的数字不得与独占窗口混表。
+
+### 修正后的收益预期（待 Phase 3 等价门实测）
+
+冷链（空程序）13.2 s 中，快照可省的是冷启动 ~4.6 s 与 QEMU spawn/teardown
+~1 s；teardown（负载敏感）、memsave 0.55 s、profdata、bridge 全部保留。
+**修正预估：空程序口径 ~7-9 s/exec（约 1.5-2×），显著低于本方案初稿的
+3-4×**；真实程序的差值要等 Phase 3 用 35-op 程序测。若要更大加速比，
+优先级应重排为：① 独占调度窗口（免费）→ ② teardown 减负（L3 的二次
+`ls -laR` 与 remount 可否合并/裁剪，需 oracle 语义评估）→ ③ 快照 →
+④ blob 落盘替代 monitor 拖取。路线图 "~26 s → ~3 s" 的表述按本表修订。
 
 ## 六、重校准（不重校准的快照化是假迁移）
 
@@ -101,11 +119,12 @@ exec 的 blob 自动携带 mount+LS0 的已花费计数，**语义与现在的 b
 
 ## 七、施工阶段（每项可打勾）
 
-### Phase 0：时间分解实测（先行，一天）
+### Phase 0：时间分解实测（已完成 ✅ 2026-10-12）
 
-- [ ] `tools/exec_decomp.sh`：在冷启动日志里按标记计时——QEMU 起到
-      `[X1]`、`[X1]` 到 `[LS0_END]`、dd 到 `[FDONE]`、monitor memsave、
-      profdata 解析、oracle bridge 各占多少。第五节的表用实测数字替换。
+- [x] `tools/exec_decomp.py`：实测表与三个假设修正见 §五（冷启动 ~4.6 s
+      非 7 s；teardown 负载敏感且快照省不掉；memsave 0.55 s 且 monitor
+      必须单连接交互）。数字采自共租窗口（loadavg 15-21），切换默认前的
+      验收计时须在独占窗口重跑。
 
 ### Phase 1：guest 侧改造（半天）
 

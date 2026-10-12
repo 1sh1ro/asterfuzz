@@ -322,11 +322,18 @@ alone, about 1–2 s on 64 cores.
 
 Each execution is a full QEMU boot of Asterinas with no snapshot restore:
 **~25 seconds** (22.4 s/exec measured on the v5 run). That is the same cost
-the Python run pays per round, so
-this engine finds at the run's rate, not at LibAFL's usual thousands of
-execs per second. The architecture is right — coverage-driven selection,
-structured mutation, novelty-gated corpus — but throughput is bounded by the
-target, not by the framework.
+the Python run pays per round, so this engine finds at the run's rate, not at
+LibAFL's usual thousands of execs per second. The architecture is right —
+coverage-driven selection, structured mutation, novelty-gated corpus — but
+throughput is bounded by the target, not by the framework.
+
+The decomposition of those seconds exists now (`tools/exec_decomp.py`): cold
+boot to the guest's `[X0]` is ~4.6 s, the post-program teardown is 0.4-13.9 s
+depending on host co-tenancy, the minicov monitor readback 0.55 s, profdata
+0.28 s, the oracle bridge 0.05 s. So "resumable" alone buys less than the
+roadmap hoped, and the load-sensitive teardown is not removed by a snapshot.
+The measured plan — snapshot point, rollback proof obligations, and the
+priority order they imply — is `docs/SNAPSHOT_EXECUTOR.md`.
 
 Closing that gap needs the target to be resumable: either a QEMU fork-server
 (`libafl_qemu`'s snapshot support over QMP `snapshot-save`/`snapshot-load`), or
