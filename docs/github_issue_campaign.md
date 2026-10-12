@@ -1,9 +1,11 @@
 # asterfuzz on Asterinas: coverage-guided syscall fuzzing — campaign result
 
-> **Ready-to-paste**: this file is formatted as a GitHub issue body. The
-> curve image lives in this repository at `docs/img/campaign_best_curve.png`;
-> pasted cross-repository, use the raw URL:
+> **Ready-to-paste**: this file is formatted as a GitHub issue body. Both
+> curve images live in this repository under `docs/img/`; pasted
+> cross-repository, use the raw URLs
 > `https://raw.githubusercontent.com/1sh1ro/asterfuzz/main/docs/img/campaign_best_curve.png`
+> and
+> `https://raw.githubusercontent.com/1sh1ro/asterfuzz/main/docs/img/campaign_baseline_subtracted.png`.
 >
 > 中文版：[github_issue_campaign.zh-CN.md](github_issue_campaign.zh-CN.md)
 
@@ -45,6 +47,21 @@ program shapes, not of re-running known ones.
   construction (no exfat/overlayfs/virtiofs/devpts is ever mounted);
   line-level coverage of what *is* reachable sits at ~44%, and ~78% of
   ext2 proper — the filesystem under test.
+
+With the harness baseline subtracted, the same hour starts at zero and ends
+at **+858 functions / +2,512 features** — the quantity a Janus/Hydra-style
+curve is actually showing:
+
+![the same curve with the harness baseline subtracted](img/campaign_baseline_subtracted.png)
+
+Janus and Hydra start near zero because their measurement window excludes
+the kernel boot entirely: the kernel runs as a userspace library (LKL)
+behind an AFL forkserver, and Janus's target gates its counters with
+`__afl_in_trace` from `mount` to `umount` (`lkl/tools/lkl/combined.cpp`) —
+boot is never counted, and the image arrives by `userfaultfd` from AFL's
+shared buffer. Asterinas has no LKL mode — the target is a real kernel
+image that must boot — so the 4,656 floor is the price of the target, and
+it is subtracted rather than hidden.
 
 ## What the campaign found
 

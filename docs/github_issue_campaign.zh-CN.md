@@ -1,8 +1,10 @@
 # asterfuzz 模糊测试 Asterinas：覆盖率引导的 syscall fuzzing —— campaign 结果
 
-> **即贴即用**：本文件按 GitHub issue 正文格式撰写。曲线图在本仓库
-> `docs/img/campaign_best_curve_zh.png`；跨仓库粘贴请用 raw URL：
+> **即贴即用**：本文件按 GitHub issue 正文格式撰写。两张曲线图在本仓库
+> `docs/img/` 下；跨仓库粘贴请用 raw URL
 > `https://raw.githubusercontent.com/1sh1ro/asterfuzz/main/docs/img/campaign_best_curve_zh.png`
+> 与
+> `https://raw.githubusercontent.com/1sh1ro/asterfuzz/main/docs/img/campaign_baseline_subtracted_zh.png`。
 >
 > 英文版：[github_issue_campaign.md](github_issue_campaign.md)
 
@@ -37,6 +39,18 @@ flag 位的 `open`、越过直接块的读、xattr 读取器）——而台阶�
 - 剩余约 26% 的模块里，四分之一构造上不可达（从未挂载 exfat / overlayfs
   / virtiofs / devpts）；可达部分的行级覆盖约 44%，被测文件系统 ext2
   本体约 78%。
+
+把这份基线扣掉之后，同一个小时从 0 起步、终值 **+858 函数 / +2,512 特征**
+——这才是 Janus/Hydra 式曲线实际在画的量：
+
+![扣除 harness 基线后的同一条曲线](img/campaign_baseline_subtracted_zh.png)
+
+Janus/Hydra 从 0 附近起步，不是因为它们跑得多，而是因为它们的计数窗口
+根本不含内核启动：内核以用户态库（LKL）跑在 AFL forkserver 之后，Janus
+的目标代码用 `__afl_in_trace` 把计数卡在 `mount` 到 `umount` 之间
+（`lkl/tools/lkl/combined.cpp`），boot 从不计入，镜像经 `userfaultfd`
+从 AFL 共享内存送入。星绽 OS 没有 LKL 模式——目标是一枚必须真实启动的
+内核映像——4,656 的地板是这个目标的价格，我们扣掉它，而不是藏起它。
 
 ## campaign 找到了什么
 

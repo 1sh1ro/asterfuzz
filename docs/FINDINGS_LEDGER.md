@@ -698,7 +698,9 @@ load-sensitive; memsave 0.55 s with the single-connection monitor protocol) —
 `tools/exec_decomp.py`, written down in `docs/SNAPSHOT_EXECUTOR.md` §五.
 
 Artifacts: `/home/ubuntu/af14/fk10_{on,off}{1..10}/{log,mc,out}` (4,983 blobs,
-~71 GB), summarizer `tools/findkeep_campaign.sh summarize`.
+~71 GB), summarizer `tools/findkeep_campaign.sh summarize`; paired
+mean±min-max curves for both samples, functions and features:
+`docs/img/campaign_ab_samples.png`.
 
 ### The second sample: fk2, seeds 11-20 — the cost claim did not survive
 
