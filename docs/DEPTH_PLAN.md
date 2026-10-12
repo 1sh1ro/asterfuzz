@@ -407,3 +407,18 @@ setresgid:0:1（setres\* 缺陷族）、removexattr:13:95 等。
   稀疏 2GB 文件的 L3 重挂载/列举只走元数据，预期无影响但要实测（S0 探针
   1 的第 5 个 op 之后就看得到）。`2^62/2^63` 的量级可能被内核截为 EFBIG——
   S0 会给出答案，用 2^33 作为三间接试探。
+
+### VFS 层对账（2026-10-13，dep2_on7 全量合并报告 + 空程序地板对照）
+
+`fs/vfs/` 16 个文件、3,836 行、覆盖 **48.4%**（missed 1,980；空程序地板
+missed 2,511——一小时程序推掉 531 行，其中 dentry.rs 435→195 贡献最大）。
+缺口结构与 fs 模块同构，分三类：
+
+| 类别 | 行数 | 内容 |
+|---|---|---|
+| 零入口 | ~780 | inotify.rs 331 行 **0%**、range_lock 311 行 3.8%（无 `fcntl(F_SETLK)`）、notify/mod.rs 138 行——表里没有这些 syscall |
+| 无 mount 入口 | ~304 | path/mount.rs 197（现覆盖全是 boot 自挂载）、mount_namespace.rs 107——沙箱化后才可开 |
+| 核心深路径 | ~570 | path/mod.rs 239、resolver.rs 177、dentry.rs 195、fs_apis/inode.rs 151——symlink 长链、NAME_MAX 组件、跨挂载解析、dentry 重验证 |
+
+已写入 Roadmap（`DESIGN_AND_ROADMAP.md` §五）：P1 增"入口缺口五族 +
+VFS 深路径形状"，P2 增"mount 沙箱 + 伪 fs 暴露 + 覆盖积压归因"。
