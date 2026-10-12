@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 import re
 
 from . import ext2fmt
-from .program import LONG, STRING, PUCHAR, PVOID
+from .program import LONG, STRING, PUCHAR, PVOID, Arg
 
 # --- errno numbers, Linux's --------------------------------------------------
 E_OK = 0
@@ -47,6 +47,11 @@ AT_FDCWD = -100
 AT_SYMLINK_NOFOLLOW, AT_REMOVEDIR = 0x100, 0x200
 AT_EACCESS = 0x200                        # same value as AT_REMOVEDIR, other meaning
 AT_EMPTY_PATH = 0x1000
+AT_SYMLINK_FOLLOW = 0x400
+# linkat's flag word is a from_bits over two bits; anything else -- the run
+# reaches 0x800 by mutation -- is EINVAL before either path is looked at
+# (the live run's linkat:0:22 and linkat:2:22 were exactly that).
+LINKAT_FLAG_VALUES = frozenset({0, AT_SYMLINK_FOLLOW, AT_EMPTY_PATH})
 # The nsec sentinels utimensat recognises in place of a real nanosecond count.
 UTIME_NOW, UTIME_OMIT = (1 << 30) - 1, (1 << 30) - 2
 AT_NO_AUTOMOUNT = 0x800
@@ -328,18 +333,22 @@ class Tree:
 class Fd:
     """What the model believes about one live descriptor.
 
-    `kind` is "file" or "dir"; `path` is the object it names; `flags` is the
-    open mode, which decides EBADF-vs-EISDIR for a misplaced read or write.
-    `pos` is the file offset, so lseek changes what a later write does to the
-    size L3 compares.
+    `kind` is "file", "dir" or "char"; `path` is the object it names; `flags`
+    is the open mode, which decides EBADF-vs-EISDIR for a misplaced read or
+    write. `pos` is the file offset, so lseek changes what a later write does
+    to the size L3 compares. `num` is the kernel's descriptor number: the
+    guest inherits 0/1/2 for its console -- the live run's `close(0)`
+    succeeded where this model said EBADF -- and open(2) hands out the lowest
+    free number, which mutated programs then address by literal value.
     """
-    __slots__ = ("kind", "path", "flags", "pos")
+    __slots__ = ("kind", "path", "flags", "pos", "num")
 
-    def __init__(self, kind, path, flags=0, pos=0):
+    def __init__(self, kind, path, flags=0, pos=0, num=-1):
         self.kind = kind
         self.path = path
         self.flags = flags
         self.pos = pos
+        self.num = num
 
 
 @dataclass
@@ -353,6 +362,10 @@ class Replay:
     # The oracle needs this to know when a divergence has invalidated every
     # prediction after it. See SysReplay.fingerprint.
     stateful: list = field(default_factory=list)
+    # The tree the program started from. The oracle's shadow replay rebuilds
+    # from here when the replay itself desynced -- the final_tree past that
+    # point is fiction, but the base never is.
+    base: Tree | None = None
 
 
 class _FdFault(Exception):
@@ -373,15 +386,57 @@ class SysReplay:
 
     def __init__(self, prog, base: "Tree | None" = None):
         self.p = prog
+        # The untouched starting tree. The oracle's shadow replay needs it:
+        # after an L2 divergence the replayed tree (.t) is fiction, and the
+        # shadow rebuilds from here using the kernel's own answers.
+        self.base = base.copy() if base is not None else Tree()
         self.t = base.copy() if base is not None else Tree()
         # Variable index -> Fd. Only variables the program *opened* land here,
         # which is what lets the model say EBADF for a use-after-close.
         self.fds: dict[int, Fd] = {}
+        # Descriptor numbers -> Fd, mirroring the kernel's table: the guest
+        # inherits 0/1/2 for its console and open(2) allocates the lowest
+        # free number. A literal fd argument (`close(0)`, `ftruncate(0,
+        # 8192)`) resolves through here; before this table existed the model
+        # answered EBADF for every one of them while the kernel answered
+        # with the console's own behaviour.
+        con = lambda: Fd("char", None, 0, 0)
+        self.by_num: dict[int, Fd] = {0: con(), 1: con(), 2: con()}
         # (real, effective, saved). The guest starts as root, so (0,0,0).
         self.ids = (0, 0, 0)
         self.gids = (0, 0, 0)
         self.uid = 0
         self.notes: list[str] = []
+
+    def _alloc_fd(self, var_index: int | None, fd: Fd) -> None:
+        """Record a freshly opened descriptor under the kernel's number.
+
+        The kernel hands out the lowest free number, and the program's later
+        literal references have to land on the same descriptor the kernel
+        keeps, so the number is allocated here rather than assumed.
+        """
+        num = 0
+        while num in self.by_num:
+            num += 1
+        fd.num = num
+        self.by_num[num] = fd
+        if var_index is not None:
+            self.fds[var_index] = fd
+            # The guest's executor writes the returned number into the
+            # variable's slot -- that is how the program's later literal
+            # references reach the same descriptor. The model mirrors it, or
+            # its own literal lookups would see zero forever.
+            vs = self.p.variables
+            if 0 <= var_index < len(vs):
+                vs[var_index].value = num.to_bytes(8, "little")
+
+    def _drop_fd(self, fd: Fd) -> None:
+        for i, f in list(self.fds.items()):
+            if f is fd:
+                del self.fds[i]
+        for n, f in list(self.by_num.items()):
+            if f is fd:
+                del self.by_num[n]
 
     # --- uid / role ----------------------------------------------------------
     @property
@@ -389,7 +444,7 @@ class SysReplay:
         return self.ids[1]
 
     # --- argument resolution -------------------------------------------------
-    def _arg(self, a):
+    def _arg(self, a, fd=False):
         """Resolve one argument to (kind, payload).
 
         kind is "lit", "fd", "path" or "buf". A variable that the program has
@@ -405,7 +460,33 @@ class SysReplay:
         every sentinel and matches nothing. That failure is quiet: the call
         comes back EBADF and the program looks like it merely used bad
         descriptors.
+
+        `fd=True` marks a descriptor position: a literal there names the
+        kernel's descriptor table (stdio is 0-2, opens fill upward) and
+        resolves through it. Everywhere else a literal stays a literal --
+        `flags=0` is the number zero, not file descriptor zero, and letting
+        descriptor numbers answer integer positions is exactly what this
+        parameter exists to prevent.
         """
+        if fd:
+            if not a.is_variable:
+                f = self.by_num.get(_s64(a.value))
+                if f is not None:
+                    return ("fd", f)
+            else:
+                f = self.fds.get(a.index)
+                if f is not None:
+                    return ("fd", f)
+                # A mutated variable the program never opened is still an
+                # address: the executor hands the kernel the number in the
+                # variable's bytes, and the kernel answers for that
+                # descriptor (ftruncate:9:22, fsync:9:22 -- model EBADF,
+                # kernel EINVAL on a live descriptor). Resolve the number
+                # the same way or every such call is a manufactured EBADF.
+                if 0 <= a.index < len(self.p.variables):
+                    f = self.by_num.get(self._var_int(self.p.variables[a.index]))
+                    if f is not None:
+                        return ("fd", f)
         if not a.is_variable:
             return ("lit", _s64(a.value))
         i = a.index
@@ -493,7 +574,7 @@ class SysReplay:
         than folded into a lookup: a dirfd the model has no descriptor for is
         EBADF, and a descriptor onto a regular file is ENOTDIR.
         """
-        k, v = self._arg(a)
+        k, v = self._arg(a, fd=True)
         if k == "fd":
             return (None, E_NOTDIR) if v.kind != "dir" else (v.path, E_OK)
         if k == "lit" and v == AT_FDCWD:
@@ -517,6 +598,9 @@ class SysReplay:
         every such call came back ENOENT and the operand looked like a dead
         path rather than a stale descriptor.
         """
+        err = self._dotdot_errno(path)
+        if err:
+            raise _FdFault(err)
         if path.startswith("/"):
             # An absolute path is resolved from the mount root and the dirfd
             # is never consulted -- not even for validity.
@@ -527,6 +611,37 @@ class SysReplay:
         if base is None:
             return canon(path)
         return canon(base + "/" + path)
+
+    def _dotdot_errno(self, path: str) -> int:
+        """The errno a left-to-right walk of `path` produces at its '..'.
+
+        canon() collapses '..' lexically, but Linux resolves components in
+        order and every name before a '..' must exist and be a directory:
+        the depth campaign's live run threw mkdirat('d1/a/../b') at a tree
+        with no d1/a and the kernel answered ENOENT while the lexical
+        collapse created d1/b. A component that exists but is not a
+        directory is ENOTDIR, the same answer the walk itself would give.
+        Paths without '..' -- the common case -- are E_OK.
+        """
+        if ".." not in path.split("/"):
+            return E_OK
+        parts: list[str] = []
+        for part in norm(path).split("/"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not parts:
+                    continue          # '..' at the mount root stays at the root
+                cur = "/".join(parts)
+                node = self.t.nodes.get(cur)
+                if node is None:
+                    return E_NOENT
+                if node["type"] != "dir":
+                    return E_NOTDIR
+                parts.pop()
+            else:
+                parts.append(part)
+        return E_OK
 
     def _path_of(self, arg) -> str:
         """The path a non-`*at` syscall names, as an absolute tree key."""
@@ -664,6 +779,7 @@ class SysReplay:
                 self.notes.append(f"{sc.name}: model error {exc!r}")
             stateful.append(self.fingerprint() != before)
         return Replay(expects=expects, final_tree=self.t.nodes,
+                      base=self.base,
                       notes=self.notes, enabled=enabled, stateful=stateful)
 
     def _args(self, sc):
@@ -805,6 +921,9 @@ class SysReplay:
         return E_OK
 
     def sc_linkat(self, sc):
+        flags = self._int(self._a(sc, 4))
+        if flags not in LINKAT_FLAG_VALUES:
+            return E_INVAL
         old = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         new = self._abs(self._a(sc, 2), self._str(self._a(sc, 3)))
         snode, e = self.t.resolve(old, follow_final=False)
@@ -927,6 +1046,13 @@ class SysReplay:
             return self._create_for_open(sc, p, flags, mode)
         acc = flags & O_ACCMODE
         if node["type"] == "dir":
+            # O_CREAT naming an existing directory is EISDIR whatever the
+            # access mode -- Linux rejects the CREAT before it considers the
+            # read the rest of the flag word asks for. The live run's
+            # openat('many/n2/..', O_NONBLOCK|O_CREAT) answered 21 where the
+            # model opened the directory read-only and answered 0.
+            if flags & O_CREAT:
+                return E_ISDIR
             # With or without O_DIRECTORY, a directory opens read-only and
             # fails EISDIR for a writable access mode.
             if acc == O_WRONLY or acc == O_RDWR:
@@ -968,28 +1094,44 @@ class SysReplay:
 
     def _open_ret(self, sc, fd: Fd) -> int:
         if sc.ret_index >= 0:
-            self.fds[sc.ret_index] = fd
+            self._alloc_fd(sc.ret_index, fd)
+        else:
+            # No variable records it, but the kernel opened it all the same,
+            # and a later literal number can reach it.
+            self._alloc_fd(None, fd)
         return E_OK
 
     def sc_close(self, sc):
-        k, v = self._arg(self._a(sc, 0))
+        k, v = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
-        # Over a snapshot: the loop mutates self.fds, and dict views raise
-        # "dictionary changed size during iteration" rather than skipping.
-        for i, f in list(self.fds.items()):
-            if f is v:
-                del self.fds[i]
+        self._drop_fd(v)
         return E_OK
 
     # ---- data ---------------------------------------------------------------
     def _rw_common(self, sc, wr: bool):
-        k, fd = self._arg(self._a(sc, 0))
+        k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF, fd, 0
         count = self._int(self._a(sc, 2))
         if count < 0:
             return E_INVAL, fd, 0
+        if fd.kind == "char":
+            # The executor's stdio: a console. Writes go out the serial line
+            # and succeed; reads answer EOF; neither touches a tree, and the
+            # size arithmetic below must not see a None path.
+            return E_OK, fd, 0
+        # A buffer argument is mapped for exactly its declared size -- the
+        # executor maps each variable separately (a LONG var is 8 bytes, and
+        # utimensat reading its 32-byte pair out of one answers EFAULT), with
+        # buffer-typed variables rounded up to whole pages. A count past the
+        # mapping faults before any byte moves, which is the read:0:14 and
+        # write:0:14 family the depth campaign produced.
+        mapped = None
+        if count > 0 and sc.args[1].is_variable:
+            vs = self.p.variables[sc.args[1].index]
+            mapped = ((vs.size + 4095) // 4096 * 4096
+                      if vs.type in (PUCHAR, PVOID) else vs.size)
         # The scratch buffer is BUF_MAX bytes, so a larger request transfers
         # exactly BUF_MAX and still succeeds.
         eff = min(count, BUF_MAX)
@@ -1002,6 +1144,11 @@ class SysReplay:
             node = self.t.nodes.get(fd.path)
             if node is None:
                 return E_BADF, fd, 0
+            # The fault fires only after the descriptor checks: Linux answers
+            # EBADF for a bad fd or a read-only descriptor before it touches
+            # the buffer at all.
+            if mapped is not None and count > mapped:
+                return E_FAULT, fd, 0
             # No permission re-check here, and none anywhere a descriptor is
             # used rather than opened: access rights are fixed at open(2).
             # Neither setresuid nor a later chmod revokes them on a held fd.
@@ -1022,6 +1169,8 @@ class SysReplay:
         node = self.t.nodes.get(fd.path)
         if node is None:
             return E_BADF, fd, 0
+        if mapped is not None and count > mapped:
+            return E_FAULT, fd, 0
         # Same rule as the write side above: read access was settled at open.
         eff = min(eff, max(0, node["size"] - fd.pos))
         fd.pos += eff
@@ -1040,9 +1189,19 @@ class SysReplay:
         return self._rw_common(sc, True)[0]
 
     def sc_lseek(self, sc):
-        k, fd = self._arg(self._a(sc, 0))
+        k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
+        if fd.kind == "char":
+            return E_ESPIPE
+        node = self.t.nodes.get(fd.path)
+        if node is None:
+            return E_BADF
+        # Linux tests FMODE_LSEEK before it reads whence: a fifo, a socket or
+        # a directory is ESPIPE whatever the offset is. The fd-variant of this
+        # used to be invisible because every fifo fd was booked as "file".
+        if node["type"] != "file":
+            return E_ESPIPE
         off, whence = self._int(self._a(sc, 1)), self._int(self._a(sc, 2))
         if whence in (SEEK_DATA, SEEK_HOLE):
             # Neither is implemented by ext2; Linux answers ENXIO for a whole
@@ -1050,9 +1209,6 @@ class SysReplay:
             return E_NXIO
         if whence not in (0, 1, 2):
             return E_INVAL
-        node = self.t.nodes.get(fd.path)
-        if node is None:
-            return E_BADF
         size = node["size"]
         if whence == 0:
             pos = off
@@ -1066,9 +1222,11 @@ class SysReplay:
         return E_OK
 
     def sc_ftruncate(self, sc):
-        k, fd = self._arg(self._a(sc, 0))
+        k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
+        if fd.kind == "char":
+            return E_INVAL
         node = self.t.nodes.get(fd.path)
         if node is None:
             return E_BADF
@@ -1101,9 +1259,11 @@ class SysReplay:
         return E_OK
 
     def sc_fallocate(self, sc):
-        k, fd = self._arg(self._a(sc, 0))
+        k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
+        if fd.kind == "char":
+            return E_NODEV
         # fallocate(fd, mode, offset, len).  The argument order is not a
         # detail: it was wrong here for the whole run, with `mode` read
         # out of the fourth slot, and the guest probe that found it
@@ -1169,14 +1329,21 @@ class SysReplay:
         return E_OK                           # punch hole; size is unchanged
 
     def sc_fsync(self, sc):
-        k, fd = self._arg(self._a(sc, 0))
-        return E_OK if k == "fd" else E_BADF
+        k, fd = self._arg(self._a(sc, 0), fd=True)
+        if k != "fd":
+            return E_BADF
+        # fsync on the console (or any non-syncable object) is EINVAL, and
+        # mutations reach it by literal number: `fsync(0)` answered 22 where
+        # the model said EBADF.
+        if fd.kind == "char":
+            return E_INVAL
+        return E_OK
 
     sc_fdatasync = sc_fsync
 
     def sc_sendfile(self, sc):
-        ko, out = self._arg(self._a(sc, 0))
-        ki, inp = self._arg(self._a(sc, 1))
+        ko, out = self._arg(self._a(sc, 0), fd=True)
+        ki, inp = self._arg(self._a(sc, 1), fd=True)
         if ko != "fd" or ki != "fd":
             return E_BADF
         if inp.kind == "dir":
@@ -1199,7 +1366,7 @@ class SysReplay:
         return E_OK
 
     def sc_getdents64(self, sc):
-        k, fd = self._arg(self._a(sc, 0))
+        k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
         if fd.kind != "dir":
@@ -1223,9 +1390,13 @@ class SysReplay:
 
     # ---- metadata -----------------------------------------------------------
     def sc_fchmod(self, sc):
-        k, fd = self._arg(self._a(sc, 0))
+        k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
+        if fd.kind == "char":
+            # The console is root-owned: fchmod by root succeeds, by anyone
+            # else it is EPERM like any other chown-by-non-owner.
+            return E_OK if self.euid == 0 else E_PERM
         node = self.t.nodes.get(fd.path)
         if node is None:
             return E_BADF
@@ -1259,9 +1430,11 @@ class SysReplay:
         return E_OK
 
     def sc_fchown(self, sc):
-        k, fd = self._arg(self._a(sc, 0))
+        k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
+        if fd.kind == "char":
+            return E_OK if self.euid == 0 else E_PERM
         node = self.t.nodes.get(fd.path)
         if node is None:
             return E_BADF
@@ -1357,6 +1530,18 @@ class SysReplay:
         # asking. Every legal flag word behaves the same way here.
         if self._arg(self._a(sc, 1)) == ("lit", 0):
             return E_INVAL
+        # The kernel copies the timespec pair -- 32 bytes -- before it
+        # resolves the pathname, so a variable mapped for fewer bytes faults
+        # EFAULT here. The model used to read the pair out of zero-padded
+        # bytes and answer 0; mutations reach this call with arbitrary small
+        # variables as the times pointer.
+        t_arg = self._a(sc, 2)
+        if t_arg.is_variable and 0 <= t_arg.index < len(self.p.variables):
+            vs = self.p.variables[t_arg.index]
+            mapped = ((vs.size + 4095) // 4096 * 4096
+                      if vs.type in (PUCHAR, PVOID) else vs.size)
+            if 32 > mapped:
+                return E_FAULT
         path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         e = self._timespec_errno(self._a(sc, 2))
         if e:
@@ -1407,8 +1592,16 @@ class SysReplay:
         return E_OK
 
     def sc_statx(self, sc):
-        path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         flags = self._int(self._a(sc, 2))
+        # statx's flag word is validated before the path is looked at: the
+        # accepted bits are AT_SYMLINK_NOFOLLOW, AT_NO_AUTOMOUNT,
+        # AT_EMPTY_PATH and the AT_STATX_SYNC_TYPE pair. The run reaches
+        # 0x400 by mutation and the kernel answers EINVAL where the model,
+        # ignoring the word entirely, opened a lookup and answered 0.
+        if flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH
+                     | 0x6000):
+            return E_INVAL
+        path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         e, _, _ = self._lookup(path, not (flags & AT_SYMLINK_NOFOLLOW))
         return e
 
@@ -1435,7 +1628,7 @@ class SysReplay:
         return E_OK
 
     def sc_flock(self, sc):
-        k, fd = self._arg(self._a(sc, 0))
+        k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
         op = self._int(self._a(sc, 1))
@@ -1456,7 +1649,7 @@ class SysReplay:
     sc_lsetxattr = sc_setxattr
 
     def sc_fsetxattr(self, sc):
-        k, fd = self._arg(self._a(sc, 0))
+        k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
         node = self.t.nodes.get(fd.path)
@@ -1467,32 +1660,47 @@ class SysReplay:
     def _set_xattr(self, node, sc, name_i, val_i, flag_i=None, size_i=None):
         name = self._str(self._a(sc, name_i))
         val = self._bytes_of(self._a(sc, val_i))
-        e = xattr_name_errno(name)
-        if e:
-            return e
         if size_i is not None:
             size = self._int(self._a(sc, size_i))
             if size < 0:
                 return E_ERANGE
+            # Linux caps the declared size at the syscall's entry: E2BIG
+            # before the name is parsed, before the flags are validated, and
+            # before any byte is copied. The depth campaign's fsetxattr with
+            # a mutated size variable (the bytes of a path string read as an
+            # integer) answered E2BIG here while the model, checking the
+            # name first, answered EINVAL.
+            if size > xattr_max_value(name.split(".", 1)[0]):
+                return E_XATTR_E2BIG
             # Linux stores exactly `size` bytes.  Bytes past that were never
             # handed to the kernel and must not reappear in a later read.
             val = val[:size]
-        if len(val) > xattr_max_value(name.split(".", 1)[0]):
-            return E_XATTR_E2BIG
         flags = self._int(self._a(sc, flag_i)) if flag_i is not None else 0
+        if flags & ~0x3:
+            # XATTR_CREATE (1) and XATTR_REPLACE (2) are the whole
+            # vocabulary; a word carrying any other bit -- the run draws
+            # 8192 and 11 -- is EINVAL before either semantic below applies
+            # (the live run's fsetxattr(trusted.*, 4064, flags=11) answered
+            # 22 where the model reached the not-in-xattrs branch).
+            return E_INVAL
+        e = xattr_name_errno(name)
+        if e:
+            return e
+        # Writing system.* (the POSIX ACL names) or trusted.* needs
+        # CAP_SYS_ADMIN: as a non-root uid the kernel answers EACCES before
+        # the attribute is looked up -- the live run's fremovexattr of
+        # system.posix_acl_access answered 13 where the model reached the
+        # not-in-xattrs branch and answered ENODATA.
+        if name.startswith(("system.", "trusted.")) and self.euid != 0:
+            return E_ACCES
+        if not can(self.uid, node, "w"):
+            return E_ACCES
         xa = node.setdefault("xattrs", {})
         # XATTR_CREATE fails if present, XATTR_REPLACE fails if absent.
         if flags & 1 and name in xa:
             return E_EXIST
         if flags & 2 and name not in xa:
             return E_NODATA
-        # Writing an attribute needs write permission on the inode; the
-        # trusted namespace additionally needs CAP_SYS_ADMIN, which a guest
-        # running as root has and nothing else here does.
-        if not can(self.uid, node, "w"):
-            return E_ACCES
-        if name.startswith("trusted.") and self.euid != 0:
-            return E_ACCES
         xa[name] = val
         return E_OK
 
@@ -1513,25 +1721,27 @@ class SysReplay:
         e, node, _ = self._lookup(self._path_of(self._a(sc, 0)))
         if e:
             return e
-        name = self._str(self._a(sc, 1))
-        e = xattr_name_errno(name)
-        if e:
-            return e
-        xa = node.get("xattrs") or {}
-        if name not in xa:
-            return E_XATTR_NODATA
-        return self._ret_bytes(sc, len(xa[name]))
+        return self._get_xattr(node, sc, 1)
 
     sc_lgetxattr = sc_getxattr
 
     def sc_fgetxattr(self, sc):
-        k, fd = self._arg(self._a(sc, 0))
+        k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
         node = self.t.nodes.get(fd.path)
         if node is None:
             return E_BADF
-        name = self._str(self._a(sc, 1))
+        return self._get_xattr(node, sc, 1)
+
+    def _get_xattr(self, node, sc, name_i):
+        name = self._str(self._a(sc, name_i))
+        # Reading user.* requires read permission on the inode, and the
+        # kernel answers EACCES before it answers ENODATA: the depth
+        # campaign's fgetxattr(user.comment) on an unreadable file answered
+        # 13 where the model reached the not-in-xattrs branch.
+        if name.startswith("user.") and not can(self.euid, node, "r"):
+            return E_ACCES
         e = xattr_name_errno(name)
         if e:
             return e
@@ -1560,7 +1770,7 @@ class SysReplay:
     sc_llistxattr = sc_listxattr
 
     def sc_flistxattr(self, sc):
-        k, fd = self._arg(self._a(sc, 0))
+        k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
         node = self.t.nodes.get(fd.path)
@@ -1575,6 +1785,12 @@ class SysReplay:
         if e:
             return e
         name = self._str(self._a(sc, 1))
+        # system.* (the POSIX ACL names) and trusted.* need CAP_SYS_ADMIN to
+        # modify: as a non-root uid the kernel answers EACCES before the name
+        # is parsed. The check has to precede the ACL interception below --
+        # removing an ACL that was never set is root's E_OK, not everyone's.
+        if name.startswith(("system.", "trusted.")) and self.euid != 0:
+            return E_ACCES
         if name in POSIX_ACL_NAMES:
             # Linux intercepts the two ACL names before namespace dispatch.
             # "Make sure no ACL is set here" is already true, so removing one
@@ -1595,13 +1811,22 @@ class SysReplay:
     sc_lremovexattr = sc_removexattr
 
     def sc_fremovexattr(self, sc):
-        k, fd = self._arg(self._a(sc, 0))
+        k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
         node = self.t.nodes.get(fd.path)
         if node is None:
             return E_BADF
         name = self._str(self._a(sc, 1))
+        # Same CAP_SYS_ADMIN rule as the path variant, and the same order:
+        # the live run's fremovexattr(system.posix_acl_access) as a non-root
+        # uid answered EACCES where the model reached the not-in-xattrs
+        # branch.
+        if name.startswith(("system.", "trusted.")) and self.euid != 0:
+            return E_ACCES
+        if name in POSIX_ACL_NAMES:
+            node.get("xattrs", {}).pop(name, None)
+            return E_OK
         e = xattr_name_errno(name)
         if e:
             return e
@@ -1818,6 +2043,257 @@ def tree_from_image(img, max_nodes=4000, max_depth=12):
     if root["mode"] == 0o644:      # root inode unreadable; keep a sane default
         root.update(mode=0o755, nlink=2)
     return t
+
+
+def replay(prog, base: "Tree | None" = None) -> Replay:
+    return SysReplay(prog, base).replay()
+
+
+# --- shadow replay -----------------------------------------------------------
+class ShadowReplay:
+    """Rebuilds the filesystem tree from the kernel's own answers.
+
+    After an L2 divergence the model's tree is arithmetic on a fiction: every
+    prediction past the divergence describes a state the kernel never had,
+    which is why the model-derived L3 went silent there. This replay instead
+    consumes what the kernel reported -- errno and return value per op, the
+    parse_sx trace -- and applies only the effect each family can have on
+    what L3 compares: existence, type and size. Modes, owners, times and
+    xattrs are never compared by L3 and so are not tracked.
+
+    An effect is applied iff the kernel answered success. Paths resolve
+    lexically: a '..' whose intermediate is missing made the kernel answer an
+    error, and an error applies no effect. A descriptor opened with no
+    variable to receive it, an op whose path cannot be resolved, or any
+    situation where the tree would drift from the kernel marks the whole
+    replay unreliable and `shadow_tree` returns None -- the caller then keeps
+    L3 silent, exactly as before this existed.
+    """
+
+    def __init__(self, prog, base: "Tree"):
+        self.p = prog
+        self.t = base.copy()
+        # var index -> [path, flags, pos, kind]
+        self.fds: dict[int, list] = {}
+
+    def _a(self, sc, i):
+        """The raw argument at position i, or a benign literal 0 past the end."""
+        return sc.args[i] if i < len(sc.args) else Arg.lit(0)
+
+    def _s(self, a):
+        """A path-shaped argument's string, or None if it names no string."""
+        if a.is_variable and 0 <= a.index < len(self.p.variables):
+            v = self.p.variables[a.index]
+            if v.type == STRING:
+                return v.as_str() or ""
+            return None
+        return None
+
+    def _n(self, a):
+        if a.is_variable:
+            i = a.index
+            if i in self.fds:
+                return None                     # an fd, not a number
+            v = self.p.variables[i]
+            raw = bytes(v.value or b"")[:8]
+            return int.from_bytes(raw, "little", signed=True) if raw else 0
+        return _s64(a.value)
+
+    def _abs(self, dirfd_arg, path_arg):
+        path = self._s(path_arg)
+        if path is None:
+            return None
+        if path.startswith("/"):
+            return canon(path)
+        if dirfd_arg.is_variable and dirfd_arg.index in self.fds:
+            base = self.fds[dirfd_arg.index]
+            if base[3] != "dir":
+                return None
+            return canon(base[0] + "/" + path)
+        n = self._n(dirfd_arg)
+        if n == AT_FDCWD:
+            return canon(path)
+        return None                             # a descriptor we cannot name
+
+    def _fd(self, a):
+        """[path, flags, pos, kind] for an fd argument, or None.
+
+        A literal 0-2 is the executor's stdio (a console): writable, but
+        with no effect on the tree -- the handlers treat kind "char" as a
+        no-op rather than a drift.
+        """
+        if a.is_variable:
+            return self.fds.get(a.index)
+        n = _s64(a.value)
+        if n in (0, 1, 2):
+            return ["console", 0, 0, "char"]
+        return None
+
+    def op(self, sc, errno: int, ret: int) -> bool:
+        """Apply one observed op. False = this replay is no longer trustworthy."""
+        if errno != 0:
+            return True                         # a failed call has no effect
+        name = sc.name
+        if name in ("faccessat2", "statx", "getdents64",
+                    "getxattr", "lgetxattr", "fgetxattr", "listxattr",
+                    "llistxattr", "flistxattr", "fsync", "fdatasync",
+                    "flock", "setxattr", "lsetxattr", "fsetxattr",
+                    "removexattr", "lremovexattr", "fremovexattr",
+                    "utimensat", "fchmod", "fchmodat", "fchmodat2",
+                    "fchown", "fchownat", "chown", "chmod",
+                    "setresuid", "setresgid", "close", "lseek"):
+            if name == "close":
+                self.fds.pop(sc.args[0].index, None) if sc.args[0].is_variable else None
+            elif name == "lseek":
+                ent = self._fd(self._a(sc, 0))
+                if ent is None:
+                    return False
+                ent[2] = ret if ret >= 0 else ent[2]
+            elif name in ("read", "readv", "pread64", "preadv"):
+                ent = self._fd(self._a(sc, 0))
+                if ent is None:
+                    return False
+                ent[2] += max(0, ret)
+            return True
+        if name == "openat":
+            path = self._abs(self._a(sc, 0), self._a(sc, 1))
+            if path is None:
+                return False
+            flags = self._n(self._a(sc, 2)) or 0
+            node = self.t.nodes.get(path)
+            kind = "dir"
+            if node is None:
+                if not (flags & O_CREAT):
+                    # The kernel created something the base tree cannot name
+                    # (a mount-side artefact); the tree is no longer exact.
+                    return False
+                self.t.nodes[path] = self.t._node("file", size=0)
+                node = self.t.nodes[path]
+            kind = "dir" if node["type"] == "dir" else "file"
+            if sc.ret_index >= 0:
+                self.fds[sc.ret_index] = [path, flags, 0, kind]
+            return True
+        if name in ("write", "writev", "pwrite64", "pwritev"):
+            ent = self._fd(self._a(sc, 0))
+            if ent is None:
+                return False
+            if ent[3] == "char":
+                return True
+            node = self.t.nodes.get(ent[0])
+            if node is None:
+                return False
+            if ent[1] & O_APPEND:
+                ent[2] = node["size"]
+            node["size"] = max(node["size"], ent[2] + max(0, ret))
+            ent[2] += max(0, ret)
+            return True
+        if name in ("readv", "pread64", "preadv"):
+            ent = self._fd(self._a(sc, 0))
+            if ent is not None:
+                ent[2] += max(0, ret)
+            return True
+        if name == "ftruncate":
+            ent = self._fd(self._a(sc, 0))
+            length = self._n(self._a(sc, 1))
+            if ent is None or length is None:
+                return False
+            if ent[3] == "char":
+                return True
+            if ent[3] != "file":
+                return False
+            node = self.t.nodes.get(ent[0])
+            if node is None:
+                return False
+            node["size"] = length
+            return True
+        if name == "truncate":
+            path = self._s(self._a(sc, 0))
+            length = self._n(self._a(sc, 1))
+            if path is None or length is None:
+                return False
+            node = self.t.nodes.get(canon(path))
+            if node is None:
+                return False
+            node["size"] = length
+            return True
+        if name == "sendfile":
+            out = self._fd(self._a(sc, 0))
+            if out is None:
+                return False
+            if out[3] == "char":
+                return True
+            if out[3] != "file":
+                return False
+            node = self.t.nodes.get(out[0])
+            if node is None:
+                return False
+            node["size"] = max(node["size"], out[2] + max(0, ret))
+            out[2] += max(0, ret)
+            return True
+        if name == "mkdirat":
+            path = self._abs(self._a(sc, 0), self._a(sc, 1))
+            if path is None or path not in ("",) and path in self.t.nodes:
+                return False
+            self.t.nodes[path] = self.t._node("dir", nlink=2)
+            return True
+        if name == "unlinkat":
+            path = self._abs(self._a(sc, 0), self._a(sc, 1))
+            if path is None or path not in self.t.nodes:
+                return False
+            del self.t.nodes[path]
+            return True
+        if name == "renameat2":
+            old = self._abs(self._a(sc, 0), self._a(sc, 1))
+            new = self._abs(self._a(sc, 2), self._a(sc, 3))
+            if old is None or new is None or old not in self.t.nodes:
+                return False
+            self.t.nodes[new] = self.t.nodes.pop(old)
+            for k in [k for k in list(self.t.nodes)
+                      if k.startswith(old.rstrip("/") + "/")]:
+                self.t.nodes[new + k[len(old):]] = self.t.nodes.pop(k)
+            return True
+        if name == "linkat":
+            old = self._abs(self._a(sc, 0), self._a(sc, 1))
+            new = self._abs(self._a(sc, 2), self._a(sc, 3))
+            if old is None or new is None or old not in self.t.nodes:
+                return False
+            self.t.nodes[new] = self.t.nodes[old]
+            return True
+        if name == "symlinkat":
+            path = self._abs(self._a(sc, 1), self._a(sc, 2))
+            if path is None:
+                return False
+            self.t.nodes[path] = self.t._node("symlink")
+            return True
+        if name == "mknodat":
+            path = self._abs(self._a(sc, 0), self._a(sc, 1))
+            if path is None:
+                return False
+            self.t.nodes[path] = self.t._node("file")
+            return True
+        # Anything else in the vocabulary is a query with no effect on what
+        # L3 compares (stat/meta/xattr calls, role switches); treating it as
+        # transparent keeps the replay alive.
+        return True
+
+
+def shadow_tree(prog, base: "Tree", trace) -> "Tree | None":
+    """A filesystem tree rebuilt from the kernel's own answers, or None.
+
+    `trace` is parse_sx's output for the same program: one row per op in
+    order, each with the errno and return value the kernel actually
+    produced. The replay applies each op's effect iff the kernel answered
+    success, so the resulting tree tracks the kernel past the point where
+    the Linux-semantics replay desynced -- which is what lets the model-
+    derived L3 keep judging programs it used to go silent on.
+    """
+    sh = ShadowReplay(prog, base)
+    for i, sc in enumerate(prog.syscalls):
+        if i >= len(trace) or trace[i] is None:
+            return None          # the executor stopped; the rest is unknown
+        if not sh.op(sc, trace[i]["errno"], trace[i]["ret"]):
+            return None
+    return sh.t
 
 
 def replay(prog, base: "Tree | None" = None) -> Replay:

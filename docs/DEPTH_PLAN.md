@@ -355,6 +355,48 @@ guest 走满 boot_timeout，仍 <1%）。
 真正的"新 finding → 新 bug"判定仍需模型补齐新形状语义之后才能做——
 这是下一个自然任务。
 
+### 语义补全与 shadow replay（2026-10-12，完整实现）
+
+**模型语义修复**（`oracle/model.py`，每项都有单测，全套 302 通过）：
+
+1. **描述符编号镜像 + stdio**：Fd 带内核编号，0/1/2 是 console（char），
+   open 自低向空分配；fd 位置的字面量与"变量字节里的 fd 号"都经编号表
+   解析。消除 close:9:0 / lseek:9:29 / ftruncate:9:22 / fsync:9:22 /
+   fchmod:9:0 / fchown:9:0/9:22 / fchmodat:9:20 / readv:9:22 / write:9:0
+   / write:9:14 / readlinkat:9:20 / fchownat:20:22 等 EBADF 族。
+2. console 语义：write 成功、read EOF、lseek ESPIPE、ftruncate/fsync/
+   fallocate EINVAL、fchmod/fchown root 成功否则 EPERM。
+3. openat 对已存在目录带 O_CREAT → EISDIR（openat:0:21、openat:21:13）。
+4. lseek 对非 regular → ESPIPE（fifo 一直被记成 file）。
+5. linkat flags 词校验（0/AT_SYMLINK_FOLLOW/AT_EMPTY_PATH 之外 EINVAL）
+   （linkat:0:22/1:22/2:22）。
+6. statx flags 词校验（statx:0:22）。
+7. setxattr 族顺序：size<0 ERANGE → **size>65536 E2BIG** → flags 非法
+   EINVAL → 名字 → 权限（fsetxattr:22:7、fsetxattr:61:22、setxattr:0:22）。
+8. xattr 权限序：system./trusted. 写非 root → EACCES 先于名字查找
+   （fremovexattr:22:13）；user.* 读无权限 → EACCES 先于 ENODATA
+   （fgetxattr:61:13）。
+9. read/write 的 count 超出缓冲映射 → EFAULT（read:0:14、write:0:14、
+   write:9:14）；utimensat 的 32 字节 timespec 超出变量映射 → EFAULT
+   （utimensat:0:14）。
+10. mkdirat 的 '..' 改为**逐段解析**：中间段不存在 → ENOENT、是文件 →
+    ENOTDIR（mkdirat:0:2）。
+
+**shadow replay**（同文件 `ShadowReplay`/`shadow_tree` + `oracle.check`
+接线）：L2 失同步后，用内核自己的应答（parse_sx 的 errno/ret）从 base
+树重建"内核真实的最终状态"，L3 的模型比对改对 shadow 树进行——门控从
+"失同步即静默"变成"失同步但有 shadow 则继续判"。影子无法解释的程序
+（fd 不可归因、RENAME_WHITEOUT 等）保持静默。重判四个运行的全部程序：
+integrity finding 从"0（静默）"恢复为 **81 条 shadow 支持的可信记录**
+（21 个独立签名——这些现在是**真实的持久化分歧线索**，待归因）。
+
+**重判总账**（4 个运行的每一条 finding 重过）：unique L2 签名
+**61 → 53，消除 29**（全部是模型侧错账，清单见上）；保留 **53 个中的
+32 个旧签名 + 若干新签名作为内核分歧积压**，其中明确候选：
+lseek SEEK_DATA/SEEK_HOLE → EINVAL（Linux ENXIO）、mknodat S_IFLNK →
+EPERM（Linux EINVAL）、ftruncate:0:27（EFBIG 上限未定性）、
+setresgid:0:1（setres\* 缺陷族）、removexattr:13:95 等。
+
 ## 六、正交与风险
 
 - **快照/预算不换深度**：15× boot 只买 +2% 函数；深度靠形状。快照的收益

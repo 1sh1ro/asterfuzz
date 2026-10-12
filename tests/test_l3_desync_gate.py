@@ -21,10 +21,23 @@ def test_hung_or_crashed_never_reports():
     assert not _integrity_finding_due(False, True, -1, True, ["x"])
 
 
-def test_desync_never_reports():
+def test_desync_without_a_shadow_never_reports():
     # stop_at >= 0: the model moved onto a state the kernel never had.
     assert not _integrity_finding_due(False, False, 0, True, ["size /a: 1 != 2"])
     assert not _integrity_finding_due(False, False, 17, True, ["missing /a"])
+
+
+def test_desync_with_a_sound_shadow_reports():
+    """The shadow replay rebuilt the tree from the kernel's own answers --
+    the comparison is sound again, and a real persistence divergence gets
+    through (this is what arm E's post-desync programs were silently
+    losing)."""
+    assert _integrity_finding_due(False, False, 3, True, ["size /a: 1 != 2"],
+                                  shadowed=True)
+
+
+def test_desync_with_a_shadow_but_no_mismatches_is_clean():
+    assert not _integrity_finding_due(False, False, 3, True, [], shadowed=True)
 
 
 def test_perturbed_image_never_reports():

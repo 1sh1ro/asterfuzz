@@ -19,7 +19,7 @@ import re
 import hashlib
 
 from . import config
-from .model import E_NOSYS, E_PERM, STRING, canon
+from .model import E_NOSYS, E_PERM, STRING, canon, shadow_tree
 
 PANIC_SIGNS = ["Uncaught panic", "Kernel panic", "not yet implemented",
                "attempt to divide by zero", "Triple fault"]
@@ -51,22 +51,26 @@ def _digest(messages) -> str:
 
 
 def _integrity_finding_due(hung: bool, crashed: bool, stop_at: int,
-                           strict_image: bool, mism: list) -> bool:
+                           strict_image: bool, mism: list,
+                           shadowed: bool = False) -> bool:
     """Whether the model-derived L3 comparison may be reported as a finding.
 
     Three ways to be unsound, each with its own guard. A hung or crashed boot
     never reached umount/sync, so the remounted dump describes a dirty or
     absent filesystem. An L2 divergence (stop_at >= 0) moved the model onto a
-    state the kernel never had, so a model-vs-remount mismatch at this point
-    is our cascade and not the kernel's -- the depth campaign's first live
-    run emitted nine integrity findings in ten minutes, and re-judging every
-    one of its programs against its own console showed l2_desynced_at set
-    each time, with minimal repros of the flagged paths persisting correctly.
-    And a perturbed image leaves the model describing a different filesystem
-    from the one the guest mounted (the strict_image gate).
+    state the kernel never had -- the depth campaign's first live run emitted
+    nine integrity findings in ten minutes, and re-judging every one of its
+    programs against its own console showed l2_desynced_at set each time,
+    with minimal repros of the flagged paths persisting correctly. The shadow
+    replay is what lifts that guard: a tree rebuilt from the kernel's own
+    answers keeps the comparison sound past the divergence, and `shadowed`
+    says whether it managed. A perturbed image leaves the model describing a
+    different filesystem from the one the guest mounted.
     """
-    if hung or crashed or stop_at >= 0:
+    if hung or crashed:
         return False
+    if stop_at >= 0:
+        return bool(strict_image and shadowed and mism)
     return bool(strict_image and mism)
 
 # Calls whose effect is a persistent attribute of an inode rather than a
@@ -304,17 +308,33 @@ def check(console: str, ops, model_replay, strict_image: bool,
                        + "; ".join(lost[:6])
                        + ("; ..." if len(lost) > 6 else ""))})
 
-    # L3: persistence/integrity — compare remounted tree with model final
-    # tree. The model's tree is keyed *relative* to the mount point ("" is the
-    # mount point itself, which is how the generator and the image parser both
-    # speak about paths) while parse_ls keys from the ls listing root, so both
-    # sides are lifted to absolute before they are compared. Skipping this is
-    # not cosmetic: it reports every path in the image as missing and every
-    # path the guest listed as extra.
-    want_tree = {("/" + k if k else "/"): v
-                 for k, v in model_replay.final_tree.items()}
+    # L3: persistence/integrity — compare the remounted tree with the tree
+    # the program should have produced. Two sources for "should": the model's
+    # own replay when it never desynced from the kernel, and, past a
+    # divergence, the shadow replay -- a tree rebuilt from the kernel's own
+    # answers, which keeps the comparison sound where the model's would be
+    # fiction. When even the shadow cannot interpret the program the
+    # comparison stays silent. The model's tree is keyed *relative* to the
+    # mount point ("" is the mount point itself, which is how the generator
+    # and the image parser both speak about paths) while parse_ls keys from
+    # the ls listing root, so both sides are lifted to absolute before they
+    # are compared. Skipping this is not cosmetic: it reports every path in
+    # the image as missing and every path the guest listed as extra.
+    want_tree: dict | None
+    shadowed = False
+    if stop_at >= 0:
+        sh = shadow_tree(prog, model_replay.base, trace)
+        if sh is None:
+            want_tree = None
+        else:
+            want_tree = {("/" + k if k else "/"): v
+                         for k, v in sh.nodes.items()}
+            shadowed = True
+    else:
+        want_tree = {("/" + k if k else "/"): v
+                     for k, v in model_replay.final_tree.items()}
     mism = []
-    for p, node in want_tree.items():
+    for p, node in (want_tree or {}).items():
         if p == "/":
             continue
         if p not in real:
@@ -326,7 +346,8 @@ def check(console: str, ops, model_replay, strict_image: bool,
         elif node["type"] == "file" and abs(r["size"] - node["size"]) > L3_SIZE_TOLERANCE:
             mism.append(f"size {p}: {r['size']} != {node['size']}")
     for p in real:
-        if p not in want_tree and p not in ("/", "/lost+found", "/mnt", "/mnt/lost+found"):
+        if want_tree is not None and p not in want_tree \
+                and p not in ("/", "/lost+found", "/mnt", "/mnt/lost+found"):
             mism.append(f"extra {p}")
 
     # A hung or crashed boot never reached umount/sync, so the remounted dump
@@ -339,7 +360,8 @@ def check(console: str, ops, model_replay, strict_image: bool,
     l3_skipped = False
     if hung or crashed:
         l3_skipped = True
-    elif _integrity_finding_due(hung, crashed, stop_at, strict_image, mism):
+    elif _integrity_finding_due(hung, crashed, stop_at, strict_image, mism,
+                                shadowed):
         # No size gate here: a round that diverges on 40 paths is the most
         # interesting kind, not the kind to drop. Detail is truncated for
         # readability; the full count is kept.
@@ -347,7 +369,8 @@ def check(console: str, ops, model_replay, strict_image: bool,
                          "dedup": "integrity:" + _digest(mism),
                          "detail": (f"{len(mism)} mismatch(es): "
                                     + "; ".join(mism[:6])
-                                    + ("; ..." if len(mism) > 6 else ""))})
+                                    + ("; ..." if len(mism) > 6 else "")),
+                         "shadow": shadowed})
 
     return {"findings": findings, "matrix_divergences": n_matrix,
             "integrity_mismatches": len(mism),
