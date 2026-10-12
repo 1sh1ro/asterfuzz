@@ -4,6 +4,8 @@
 > curve image lives in this repository at `docs/img/campaign_best_curve.png`;
 > pasted cross-repository, use the raw URL:
 > `https://raw.githubusercontent.com/1sh1ro/asterfuzz/main/docs/img/campaign_best_curve.png`
+>
+> 中文版：[github_issue_campaign.zh-CN.md](github_issue_campaign.zh-CN.md)
 
 [asterfuzz](https://github.com/1sh1ro/asterfuzz) is a coverage-guided
 syscall-sequence fuzzer for the Asterinas kernel: a test case is an ext2
