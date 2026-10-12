@@ -268,7 +268,7 @@ ext2 累计边覆盖数 (cov_total)
 
 ### P1：中期计划（3~6 周）—— Diff 感知路由、快照加速与多文件系统扩展
 - [ ] **实现 `diff_router.py`（Git Diff 靶向模式）**：自动解析 `git diff` 改动符号，生成增量 `fs_ranges_diff.txt` 并自动调整维度 A / 维度 B 变异权重。
-- [ ] **接入 QEMU `savevm/loadvm` 快照执行器**：跳过 OVMF + GRUB + 内核冷启动，将单轮真机执行耗时从 ~26s 降至 ~3s。
+- [ ] **接入 QEMU `savevm/loadvm` 快照执行器**：跳过 OVMF + GRUB + 内核冷启动，将单轮真机执行耗时从 ~26s 降至 ~3s。**实施方案已定稿：`docs/SNAPSHOT_EXECUTOR.md`**（快照点选在 `[LS0_END]` 后、`dd` 前——解 vdb 页缓存陷阱；vda 靠 qcow2 内部快照整体回滚；串口偏移陷阱用 `[EXEC_START]` 标记切片；等价性四门 + canary 对账 + baseline 重铸是切换默认的前提；预估 6-8 s/exec，~3 s 对应 blind 臂）。
 - [ ] **将 `syz` 裸系统调用注入器合入 syscall 程序层（`oracle/generator.py` + `oracle/program.py`）**：新增 `syz_raw` 操作类型，使 Fuzzer 在变异 VFS 操作的同时能混合注入裸 syscall，统一覆盖 glibc 拦截层之下的内核入口。（原目标 `asterfuzz/ops.py` 是 verb/busybox 旧设计的遗留，已随该设计删除。）
 - [ ] **扩展 exFAT 与 OverlayFS 双维变异表**：在 `asterfuzz/fuzzer.py` 中接入 exFAT BootSector/FAT 链结构化算子（自动重算 Boot Checksum）及 OverlayFS 上下层切换算子。
 
