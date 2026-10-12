@@ -19,11 +19,11 @@ Hydra 的核心由三个解耦组件构成：
 
 | 对比维度 | Hydra (SOSP'19) | Janus (S&P'19) | LFUZZ / LibAFL 双维体系（含本项目 `asterfuzz`） |
 | :--- | :--- | :--- | :--- |
-| **反馈机制** | 纯黑盒结构变异（无覆盖率反馈） | 块覆盖率反馈（KCOV / LKL 插桩） | **实时边覆盖率引导（Edge Coverage Bitmap, 512KB 共享内存）** |
+| **反馈机制** | 纯黑盒结构变异（无覆盖率反馈） | 块覆盖率反馈（KCOV / LKL 插桩） | **minicov 特征级覆盖率引导（函数入口计数 + 区域计数器，AFL 分桶；2026-10 起弃用边位图口径）** |
 | **变异引擎** | 手写 Go 变异脚本 | 自定义 C 变异器 + Syscall 描述 | **LibAFL 标准算子库（`HavocScheduledMutator` + `Splice`）+ 结构化字典** |
 | **输入空间** | 侧重元数据变异 + 固定模板序列 | 镜像块级增量快照 + Syscall 协同变异 | **双维联合变异：Dimension A（镜像结构+Havoc）× Dimension B（多角色 Syscall + 裸调用 `syz`）** |
 | **权限维度** | 单一 `root (uid=0)` 视角 | 单一 `root (uid=0)` 视角 | **多角色切换状态机（`uid=0` vs `uid=1000`），可自动发现 LPE 越权漏洞** |
-| **执行底座** | Linux Kernel Library (LKL) | Linux Kernel Library (LKL) | **QEMU/OVMF 真实裸机内核 + TCG 符号过滤覆盖率插件** |
+| **执行底座** | Linux Kernel Library (LKL) | Linux Kernel Library (LKL) | **QEMU/OVMF 真实裸机内核（KVM）+ guest 端 minicov 源级插桩**（TCG 插件已移除，见 §2.2） |
 
 ### 1.3 为什么不能把 Hydra / Janus 直接搬到星绽 OS（Asterinas）？
 在将上述学术工作迁移到星绽 OS 时，面临四个核心工程壁垒：
@@ -44,12 +44,12 @@ Hydra 的核心由三个解耦组件构成：
 ```text
                   ┌──────────────────────────────────────────────┐
                   │           语料库队列 (Corpus Queue)           │
-                  │   保存触发新 TCG 边的 (ImageDelta, RoleOps)   │
+                  │ 保存触发新 minicov 特征的 (ImageDelta, RoleOps) │
                   └───────┬──────────────────────────────┬───────┘
                           │                              │
             ┌─────────────▼─────────────┐  ┌─────────────▼─────────────┐
             │   维度 A：磁盘镜像变异器    │  │  维度 B：多角色序列变异器  │
-            │  • LibAFL Havoc (>=0x2000) │  │  • 11 种 VFS 语义操作      │
+            │  • LibAFL Havoc (>=0x2000) │  │  • 36 种 VFS 语义操作      │
             │  • Struct Pokes (Inode/SB) │  │  • Role 翻转 (uid 0↔1000)  │
             │  • GD Alias / Xattr 注入   │  │  • 参数边界/Mode 特殊位变异│
             │  • Repair 魔数与校验修复    │  │  • Splice 跨语料序列拼接   │
@@ -57,8 +57,8 @@ Hydra 的核心由三个解耦组件构成：
                           └──────────────┬───────────────┘
                                          ▼
                           ┌──────────────────────────────┐
-                          │  QEMU + TCG 实时边覆盖率插件  │
-                          │  (/dev/shm/asterfuzz_cov)    │
+                          │  QEMU (KVM) + guest minicov  │
+                          │  插桩 → profdata → features  │
                           └──────────────┬───────────────┘
                                          ▼
                   ┌──────────────────────────────────────────────┐
@@ -72,8 +72,8 @@ Hydra 的核心由三个解耦组件构成：
    - **安全区 `havoc` 位翻转**：在偏移 `>= 0x2000`（跳过超级块与块组描述符表自毁区）执行随机位翻转、字节加减与特殊整数替换，兼顾高挂载存活率（>60%）与数据块/目录项畸形度。
 2. **维度 B（Role-Tagged Syscall 序列 + `syz` 裸调用变异）**：
    - **角色感知状态机**：每条操作绑定 `role ∈ {0 (root), 1000 (unprivileged)}`。执行器通过静态编译的 `/bin/dropexec 1000:1000` 实时降权执行非特权操作。
-   - **高命中路径采样 + Hydra 参数变异**：序列器维护符号树，使 `write/truncate/chmod/chown/unlink/utimensat/rmdir/rename/link` 以 **85% 概率靶向命中当前已存在的节点**，15% 概率探测负向路径（`ENOENT`）；支持操作删改、乱序交换、跨种子 `splice` 拼接、末尾追加长尾操作。
-   - **`syz` 裸系统调用扩展**：从 `syscall/arch/x86.rs` 自动提取 245 个系统调用号，支持向 1MB Scratch 内存池填入畸形结构体并通过 `syscall(nr, a0..a5)` 裸调直击内核。
+   - **高命中路径采样 + Hydra 参数变异**：序列器维护符号树，使 `write/truncate/chmod/chown/unlink/utimensat/rmdir/rename/link` 以 **80% 概率靶向命中当前已存在的节点**，20% 概率探测负向路径（`ENOENT`；代码常量 0.8，早期文档写 85% 不准确）；支持操作删改、乱序交换、跨种子 `splice` 拼接、末尾追加长尾操作。
+   - **`syz` 裸系统调用扩展**：从 `syscall/arch/x86.rs` 自动提取 235 个系统调用号（`ci/kernel_syscalls.json` 实测 235 条），支持向 1MB Scratch 内存池填入畸形结构体并通过 `syscall(nr, a0..a5)` 裸调直击内核。
 
 ### 2.2 能力二：零侵入、防崩溃丢失的 QEMU TCG 边覆盖率引导（**已移除**）
 
@@ -86,6 +86,12 @@ Hydra 的核心由三个解耦组件构成：
 - **`MAP_SHARED` 零拷贝实时落盘**：插件通过 `mmap(MAP_SHARED)` 直接更新宿主机 `/dev/shm/asterfuzz_cov`（512KB 位图：65536 条边 × 8 字节）。哪怕 Guest 内核瞬间触发 `unwrap()` Panic 或 Triple Fault，宿主机 Python 调度器也能在下一毫秒完整读出崩溃前最后一跳的新增边（`new_edges`）。
 
 ### 2.3 能力三：三层差分 Oracle（一次执行同时捕获 Crash、越权与静默数据损坏）
+
+> **机制已演进（2026-10）**：本节描述早期 Python 调度器的形态。现行引擎里
+> guest 以 `[SX i] name r= e=` ABI 逐 syscall 回传，L2 的预期由
+> `oracle/model.py` 的语义 replay 给出（含 shadow replay：模型失同步后用
+> 内核自身应答重建状态再比 L3，见 `docs/DEPTH_PLAN.md`）；三层结构不变。
+
 - **L1（Crash / Hang 检查器）**：扫描串口日志中的 `Uncaught panic`、`Kernel panic`、`not yet implemented`、`attempt to divide by zero`、`Triple fault`，配合 150s 超时看门狗捕获死循环与 SMP 死锁。
 - **L2（Linux 语义与特权边界矩阵检查器）**：Guest 中每条操作后紧跟 `echo "[RC{i}]=$?"`。宿主机端 `model.py` 按标准 Linux VFS 语义（含 Sticky bit 删除限制、`fs.protected_hardlinks=1`、非属主 `chmod/chown/utimensat` 必返 `EPERM`、只读文件打开限制）同步推演虚拟文件树，逐条比对 `[RC{i}]`。一旦发现 **“模型预期 `EPERM/EACCES`，但内核返回 `rc=0`”**，立即标记为高危越权（`matrix`）。
 - **L3（Remount 持久化完整性检查器）**：序列执行完毕后，执行 `umount /mnt && mount -t ext2 /dev/vda /mnt && ls -laR /mnt`，解析重挂载后的真实磁盘目录树（文件存在性、模式位、字节大小）并与 `model.final_tree` 差分，捕获缓存未刷盘或跨文件数据覆写。
@@ -93,6 +99,11 @@ Hydra 的核心由三个解耦组件构成：
 ---
 
 ## 三、 Demo 实测展示：覆盖率增长曲线、语料演化与漏洞实证
+
+> **口径说明（2026-10）**：本节的"边"与轮次耗时来自 **TCG 插件时代的
+> Python 调度器**实测（该插件已移除，见 §2.2；`cov_curve.csv` 属那一代
+> 工具链）。现行引擎的覆盖口径是 minicov 函数/特征/行级，实测数据见
+> `docs/FINDINGS_LEDGER.md` §1b–1h 与 `docs/DEPTH_PLAN.md`。数字保留为历史。
 
 ### 3.1 覆盖率增长曲线与 `queue/` 语料演化（实机实跑）
 在清理环境后，我们使用 `asterfuzz` 进行了两组完整的覆盖率引导测试：
@@ -206,6 +217,7 @@ ext2 累计边覆盖数 (cov_total)
 
 ### 4.1 为什么绝对不能“每次 Commit 都完整跑一次 Fuzzer”？
 在无嵌套虚拟化（无 KVM）的云端 CI 环境中，QEMU TCG 软件模拟引导一次 Asterinas 内核 + 挂载 + 执行序列 + 重挂载校验需要 **~26 秒**。
+> **基数已更新（2026-10）**：现行引擎默认 KVM，实测独占窗口 **7.8 s/exec**、共租窗口 12–14 s/exec（负载敏感，须附 loadavg）。本节及 §4.3 的耗时估算按 TCG 时代 26 s 写成，分层动机不变，绝对值以 KVM 实测为准。
 - 如果每次 `git commit` 或每个 PR 都从头跑 1,000 轮 Fuzz，单次耗时高达 **7.2 小时**，不仅拖垮开发迭代节奏，而且 **90% 的算力都浪费在重复探索未改动代码的旧路径上**。
 - 因此，工程上必须将 Fuzzer 从“暴力全量工具”改造为 **“Git Diff 驱动 + 黄金语料复用 + 四级漏斗分层”** 的增量体系。
 
@@ -253,6 +265,13 @@ ext2 累计边覆盖数 (cov_total)
 ---
 
 ### 4.4 方案三：QEMU VM 快照恢复（`savevm/loadvm` 整机 Fork-Server）
+
+> **收益已按实测修订（2026-10-12，`docs/SNAPSHOT_EXECUTOR.md` §五）**：
+> Phase 0 的时间分解推翻了本节的两处假设——"~18 秒 OVMF+GRUB+内核初始化"
+> 实测只有 **~4.6 s**（KVM）；teardown（sync/umount/remount/ls，0.4–13.9 s、
+> 强负载敏感）快照省不掉。**修正预估 ~6–8 s/exec（1.5–2×），不是 2~3 s
+> （8~10×）**；§4.3 Tier 2 的 "~6–8 分钟" 按 26 s/轮估算，同样随之缩短。
+> 下文保留原始设计假设，实施方案以 SNAPSHOT_EXECUTOR.md 为准。
 即便在 Tier 2 需要跑 20 轮 QEMU，当前每轮 26 秒中也有 **~18 秒消耗在 OVMF 固件自检 + GRUB 引导 + 内核初始化** 上，真正执行 `/mnt` 文件系统操作只有 4~6 秒。
 - **优化手段**：在 `/init` 刚完成基础环境初始化、尚未挂载 `/dev/vda` 和读取 `/dev/vdb` 脚本的那一拍，通过 QEMU Monitor 执行 `savevm pre_mount`。
 - **效果**：后续每一轮变异只需在宿主机更新镜像与脚本，然后执行 `loadvm pre_mount`，跳过全部 BIOS 与内核启动流程，将单轮整机 Fuzz 耗时从 **26 秒直接压缩至 2~3 秒（吞吐量提升 8~10 倍）**。
