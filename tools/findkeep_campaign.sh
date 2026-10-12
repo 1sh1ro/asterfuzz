@@ -17,7 +17,9 @@
 # read 1h before re-running this at the same budget.
 set -u
 AF=/home/ubuntu/af14
-POOL=$AF/fixpool
+# POOL defaults to the field-mutation pool of every campaign so far; the S2
+# depth pool (tools/mkdepth_pool.sh -> $AF/depthfx) overrides it.
+POOL="${POOL:-$AF/fixpool}"
 BUDGET="${2:-3600}"
 N="${3:-10}"
 # TAG names the run's directories (fk2_* for a second independent sample;

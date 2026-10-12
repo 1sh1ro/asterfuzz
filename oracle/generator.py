@@ -369,8 +369,18 @@ class Generator:
             for _ in range(8))
 
     def _xattr_value(self):
+        """Value sizes that reach the EA-storage boundaries.
+
+        The old set topped out at 64 bytes — inside every inline EA region
+        and every single-block EA area — so the writer never met the paths
+        that move a value into its own block or refuse an oversized one. S0
+        measured the cost of that absence: a five-value probe (8..4000 B)
+        took ext2's xattr.rs from 4.3% to 70.5% in one boot. 4064 is a
+        4096-byte block minus the EA header; 4096 is exactly one block.
+        """
         rng = self.rng
-        n = rng.choice([0, 1, 4, 8, 16, 64])
+        n = rng.choice([0, 1, 4, 8, 16, 64, 100, 200, 500, 1000, 2000,
+                        4000, 4064, 4096])
         return "".join(rng.choice("abcdefghijklmnopqrstuvwxyzABCDEF0123456789")
                        for _ in range(n))
 
@@ -429,12 +439,35 @@ class Generator:
             args.append(arg)
         if name == "openat":
             args = self._reconcile_openat(p, args)
+        if name in ("setxattr", "lsetxattr", "fsetxattr"):
+            args = self._reconcile_xattr(p, args)
         if spec.ret in ("fd_any", "fd_file", "fd_dir"):
             if ret_index < 0:
                 ret_index = p.new_long(0)
         sc = Syscall(spec.nr, name, args, ret_index)
         self.track(p, sc)
         return sc
+
+    def _reconcile_xattr(self, p: Program, args):
+        """Make the declared value size agree with the value it names.
+
+        Value and size are drawn independently -- the value is a string
+        variable whose length comes from `_xattr_value`, the size a separate
+        LEN draw -- and when they disagree the kernel stores `size` bytes
+        read past the end of the declared variable. Those bytes exist (the
+        executor backs every variable with a full page) but they are
+        allocator pattern, so the kernel and the model are judging different
+        values: the model only sees the declared bytes. Coupling them is
+        what makes a 4000-byte setxattr mean what it says, and the S0 xattr
+        probe (sizes 8..4000, one boot, xattr.rs 4.3% -> 70.5%) is the shape
+        this buys. Left alone when the size is already a variable, for the
+        same reason as openat's flags: that is mutation's doing, not ours.
+        """
+        val = args[2] if len(args) > 3 else None
+        if val is not None and val.is_variable and not args[3].is_variable:
+            size = p.variables[val.index].size
+            args[3] = Arg.lit(max(0, size - 1))     # the string's NUL is not value
+        return args
 
     def _reconcile_openat(self, p: Program, args):
         """Make openat's flags agree with which name it was handed.
