@@ -39,14 +39,20 @@ program shapes, not of re-running known ones.
 - 4,656 of every curve (23.3%) is the harness itself — mount, `ls -laR`,
   teardown — measured by booting the empty program and auto-subtracted
   (`fuzzer_added` = +858 for this instance).
+- The totals, for scale: the `aster_core::fs` module is **19,997 function
+  names / 23,069 instrumented lines**. Everything this configuration finds
+  above the floor — unioned over 16 instances and ~7,400 boots — is 5,665,
+  i.e. **+1,009**; the best single hour's +858 is ~85% of that entire
+  discoverable delta.
 - The upper dotted line is the previous 1 h record (5,553, ledger §1f arm
   A): single instances ceiling out in the mid-5,500s; what scales with
   instances is findings (319 distinct signatures at n=20 × 1 h, §1f), not
   coverage (15× boots bought +2%).
-- Of the remaining ~26% of the module, a quarter is unreachable by
-  construction (no exfat/overlayfs/virtiofs/devpts is ever mounted);
-  line-level coverage of what *is* reachable sits at ~44%, and ~78% of
-  ext2 proper — the filesystem under test.
+- The remainder splits cleanly: 5,977 lines (26% of the module) belong to
+  filesystems this harness never mounts (exfat, virtiofs, overlayfs,
+  devpts, pipe, rootfs, configfs). Of the reachable 17,092 lines the
+  campaign covers 47.3% (one 1 h run: 44.3%) — 78.5% of ext2 proper, the
+  filesystem under test.
 
 With the harness baseline subtracted, the same hour starts at zero and ends
 at **+858 functions / +2,512 features** — the quantity a Janus/Hydra-style
@@ -73,6 +79,19 @@ missing ownership gates across the setattr family (`chown`/`fchmodat`/
 `utimensat`), `removexattr` mishandling POSIX ACL names, and xattr
 name-before-path check ordering. Full accounting — including withdrawn and
 refuted claims — is in `docs/FINDINGS_LEDGER.md`.
+
+## What's next: depth
+
+The floor, the totals, and the plateau agree: coverage here counts
+*functions entered*, and one hour already enters ~85% of every function
+this configuration can enter at all — more boots cannot move that number
+(15× bought +2%). The headroom is inside the functions: 47.3% of reachable
+lines are covered, and ext2's uncovered 1,375 lines concentrate in
+indirect-block writes (`block_ptr_tree.rs`, 17% covered) and directory
+mutation (`dir/mod.rs`, 15%) — the data-consuming shapes the reader-seed
+arm already showed can be opened (78 functions nothing else reached,
++20-29% features per boot). The next runs push depth — deeper shapes, not
+bigger budgets.
 
 ## Reproducing
 
