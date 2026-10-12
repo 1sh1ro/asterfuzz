@@ -20,10 +20,17 @@ AF=/home/ubuntu/af14
 POOL=$AF/fixpool
 BUDGET="${2:-3600}"
 N="${3:-10}"
+# TAG names the run's directories (fk2_* for a second independent sample;
+# the default keeps the original fk10 layout for 1h's artifacts), SEEDBASE
+# offsets the per-pair seeds -- the engine is deterministic, so re-running
+# the same seeds measures nothing but determinism; a fresh sample wants a
+# fresh offset.
+TAG="${TAG:-fk}"
+SEEDBASE="${SEEDBASE:-0}"
 
 launch() {  # name rngseed keep
   local name=$1 rng=$2 keep=$3
-  local base=$AF/fk_${name}
+  local base=$AF/${TAG}_${name}
   rm -rf "$base"; mkdir -p "$base/work" "$base/out" "$base/mc"
   cp "$AF/basecase/work/asterfuzz.iso" "$AF/basecase/work/disk.img" \
      "$AF/basecase/work/ops.img" "$AF/basecase/work/seed_ext2.img" "$base/work/"
@@ -43,28 +50,28 @@ launch() {  # name rngseed keep
 case "${1:-}" in
 launch)
   for i in $(seq 1 "$N"); do
-    launch "on$i"  "$i" 1
-    launch "off$i" "$i" 0
+    launch "on$i"  "$((SEEDBASE + i))" 1
+    launch "off$i" "$((SEEDBASE + i))" 0
   done
   echo "ALL LAUNCHED $(date +%H:%M:%S)"
   ;;
 status)
-  for d in "$AF"/fk_on* "$AF"/fk_off*; do
+  for d in "$AF"/${TAG}_on* "$AF"/${TAG}_off*; do
     [ -f "$d/log" ] || continue
     printf "%-10s " "$(basename "$d")"
     grep -oE "\[ *[0-9]+/t[0-9]+s\]" "$d/log" | tail -1 || echo "(no iters yet)"
   done
   ;;
 summarize)
-  python3 - "$AF" <<'EOF'
+  python3 - "$AF" "$TAG" <<'EOF'
 import re, sys, statistics as st
 from pathlib import Path
-af = Path(sys.argv[1])
+af, tag = Path(sys.argv[1]), sys.argv[2]
 pairs = []
 for i in range(1, 11):
     row = {}
     for arm in ("on", "off"):
-        log = (af / f"fk_{arm}{i}" / "log").read_text()
+        log = (af / f"{tag}_{arm}{i}" / "log").read_text()
         m = re.search(r"done: boots=(\d+) corpus=(\d+) distinct_findings=(\d+) "
                       r"functions_covered=(\d+) fuzzer_added=(\d+) "
                       r"features_covered=(\d+) fuzzer_added_features=(\d+)", log)
