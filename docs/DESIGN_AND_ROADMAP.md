@@ -32,6 +32,8 @@ Hydra 的核心由三个解耦组件构成：
 3. **单 UID 盲区漏掉全部权限漏洞**：传统 FS Fuzzer 默认以 `root` 身份挂载并执行全部系统调用，永远不会触发 DAC 权限检查（`EPERM` / `EACCES`），无法发现新内核在 VFS 权限校验上的缺失。
 4. **C 库包装层（glibc/musl）拦截畸形参数**：诸如 `timer_create(SIGEV_THREAD)`、`set_tid_address` 等系统调用若通过标准 C 库调用，畸形参数会在用户态被拦截或改写，无法直达内核分发入口。
 
+**代码层面的核对**（2026-10-12，`sslab-gatech/janus` master 的 `lkl/tools/lkl/combined.cpp`；Hydra 沿用同一 libOS 底座，README 自述 "libOS-based executor"）给上面第 1、2 条补上了可直接引用的事实：执行从 `lkl_start_kernel(&lkl_host_ops, ...)` 开始——内核作为用户态库进程启动，不存在虚拟机；镜像经 `userfaultfd` 从 AFL 共享内存按页喂入，每个测试用例是 forkserver 的一次进程 fork；覆盖计数有显式窗口，`__afl_in_trace = 1` 在 boot 完成后才置位、`lkl_umount_dev` 之后归零，**内核启动全程不进入覆盖率**。这也解释了 asterfuzz 与它们的曲线不能比高度的原因：它们的窗口从 `mount` 起，我们的窗口从 OVMF 起；boot+harness 段只能靠空程序基线事后扣除（`fuzzer_added` 口径），或等快照执行器把计数器随 `loadvm` 一并回滚（`docs/SNAPSHOT_EXECUTOR.md` §六）。
+
 ---
 
 ## 二、 `asterfuzz` 模糊测试核心能力说明

@@ -106,6 +106,11 @@ minicov 的 monitor 流程天然契合：guest `poweroff -f` 后 halt 不退出
 覆盖计数器在 guest RAM 里，`loadvm` 把计数器一并回滚到快照点——即每次
 exec 的 blob 自动携带 mount+LS0 的已花费计数，**语义与现在的 baseline
 预扣完全一致**，且确定性保持（同一程序同一 fixture，计数器初态相同）。
+顺带一笔：Janus/Hydra 在进程内本来就靠门控做到这一点——Janus 的目标
+代码用 `__afl_in_trace` 把计数窗口显式卡在 `mount`→`umount` 之间
+（`lkl/tools/lkl/combined.cpp`），内核启动从不计入。它们靠门控，当前的
+冷启动引擎靠事后预扣基线，快照执行器的计数器回滚是同一语义的第三种
+实现——三条路通向同一个 `fuzzer_added` 口径。
 需要重做的：
 
 1. baseline 重铸：快照执行器下跑空程序 per fixture，替代冷启动铸的
