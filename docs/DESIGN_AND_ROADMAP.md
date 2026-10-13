@@ -8,34 +8,24 @@
 ### 1.1 Hydra（SOSP'19）：可扩展的多维变异 + 语义检查框架
 Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framework*, SOSP 2019）与 Janus 同组，在其 LKL/AFL 底座上把文件系统模糊测试从“找内存破坏”推广到“找语义漏洞”：输入维度可扩展（磁盘持久化元数据 + 运行时系统调用序列），检查器维度可插拔。核心组件（README 自述 building blocks：multi-dimensional input mutators / feedback engines / LibOS-based executor / bug reproducer）：
 
-1. **元数据变异器（文件系统特定）**：论文——"Hydra scans the image to locate all metadata blobs using a file system-specific parser"，元数据仅占镜像约 1%，输入空间被压缩为纯元数据缓冲区，在其上应用常规 AFL 式变异（位翻转/算术/havoc）；"If the metadata is protected by checksums, Hydra updates them accordingly"，校验和重算使变异镜像活过 `mount`。代码核对（`src/combined/afl-image-syscall/afl-fuzz.c`）：AFL 把“元数据 blob + syscall 日志”当作单个扁平 testcase 变异，执行前由 wrapper（`compress/decompress/sync_to_file`）解压回完整镜像。
-2. **类型感知的 syscall 变异器（无符号树）**：用文件系统工具（`istat`）离线解析当前镜像得到 FileObject 清单（路径/类型/xattr，见 `Image.cpp` 的 stat 格式），变异器据此取路径生成 image-aware 序列（`SyscallMutator.hpp`：`program->file_paths[program->get_random_fobj()]`）；论文称借助参数类型语义 "generate mostly valid syscalls"。注意：Hydra **不维护**跨调用的虚拟文件树状态机，open 的新建/存量路径也约各半（`rand32(0, 2) ? NULL : get_random_fobj()`），并非 80% 靶向——“符号树 + 0.8 靶向概率”是本项目 `asterfuzz` 序列器自己的设计（§2.1，代码常量 0.8），此前误记到了 Hydra 头上。
-3. **边覆盖率反馈引擎**：论文——"Hydra keeps track of the set of edges visited"、"By default, branch coverage forms the primary coverage metric"；代码——`afl-image-syscall/afl-fuzz.c` 完整保留 AFL 的 `has_new_bits()/save_if_interesting()/calibrate_case()` 反馈回路。
-4. **联合语义检查器（Multi-Oracles）**：突破传统 Fuzzer“只看内核是否 Crash”的局限，联合运行 Crash Checker、Error Code Checker（对比返回码与 POSIX 规范）以及 Mount Consistency Checker（重挂载后校验持久化状态）；另附自研崩溃一致性检查器 SymC3（README）。
+1. **元数据变异器**：元数据仅占镜像约 1%，输入空间被压缩为纯元数据缓冲区，在其上应用常规 AFL 式变异如位翻转、算术、havoc；校验和重算使变异镜像可以成功mount。AFL 把“元数据 blob + syscall 日志”当作单个扁平 testcase 变异，执行前由 wrapper（`compress/decompress/sync_to_file`）解压回完整镜像。
+2. **类型感知的 syscall 变异器**：用文件系统工具（`istat`）离线解析当前镜像得到 FileObject 清单如路径、类型、xattr等，变异器据此取路径生成 image-aware 序列；
+3. **边覆盖率反馈引擎**：完整保留 AFL 的反馈回路。
+4. **联合语义检查器**：突破传统 Fuzzer“只看内核是否 Crash”的局限，联合运行 Crash Checker、Error Code Checker，对比返回码与 POSIX 规范以及 Mount Consistency Checker，重挂载后校验持久化状态；另附自研崩溃一致性检查器 SymC3。
 
-### 1.2 谱系对照：Janus（S&P'19）→ Hydra（SOSP'19）→ LibAFL 时代
-这条谱系的时间线是 **Janus 在前、Hydra 在后**：Hydra 论文自述 "we incorporated our previous work, Janus"、"Janus is only a special instance of Hydra"；Janus 仓库 README 也写着 "The newer Hydra project contains its latest version"。Janus 开创镜像×syscall 双维**覆盖率引导**（针对内存破坏，~100 次崩溃、32 个 CVE），Hydra 在同一 LKL/AFL 底座上扩展出可插拔变异器与语义 oracle，再往后是 LibAFL（USENIX Security'23）时代的工程化重写（下称 **LFUZZ / LibAFL 双维体系**，含本项目 `asterfuzz`——走真机 + minicov 一支）：
 
-| 对比维度 | Hydra (SOSP'19) | Janus (S&P'19) | LFUZZ / LibAFL 双维体系（含本项目 `asterfuzz`） |
-| :--- | :--- | :--- | :--- |
-| **反馈机制** | 边覆盖率反馈（"branch coverage forms the primary coverage metric"；AFL `has_new_bits/save_if_interesting` 完整保留） | 边覆盖率反馈（LKL 插桩 + AFL 位图，`__afl_in_trace` 计数窗口 mount→umount） | **minicov 特征级覆盖率引导（函数入口计数 + 区域计数器，AFL 分桶；2026-10 起弃用边位图口径）** |
-| **变异引擎** | C++ 变异器（`MutationStage`/`SyscallMutator`）+ 定制 `afl-fuzz.c` | C/C++ 变异器，AFL 变体 + 打补丁的 GCC 插桩（`ff-gcc`） | **LibAFL 标准算子库（`HavocScheduledMutator` + `Splice`）+ 结构化字典** |
-| **输入空间** | 元数据 blob（约占镜像 1%）+ 类型感知 syscall 序列（`istat` 解析存量清单） | 镜像块级增量快照 + Syscall 协同变异 | **双维联合变异：Dimension A（镜像结构+Havoc）× Dimension B（多角色 Syscall + 裸调用 `syz`）** |
-| **权限维度** | 单一 `root (uid=0)` 视角 | 单一 `root (uid=0)` 视角 | **多角色切换状态机（`uid=0` vs `uid=1000`），可自动发现 LPE 越权漏洞** |
-| **执行底座** | Linux Kernel Library (LKL) | Linux Kernel Library (LKL) | **QEMU/OVMF 真实裸机内核（KVM）+ guest 端 minicov 源级插桩**（第一代 TCG 插件已删除，现行覆盖口径见 §3.1） |
-
-### 1.3 为什么不能把 Hydra / Janus 直接搬到星绽 OS？
-在将上述学术工作迁移到星绽 OS 时，面临四个核心工程壁垒：
+### 1.2 为什么不能把 Hydra / Janus 直接搬到星绽 OS？
+在将上述学术工作迁移到星绽 OS 时，面临四个核心问题：
 1. **无 LKL 用户态库**：Hydra 和 Janus 强依赖 LKL（将 Linux C 内核编译为用户态动态库以实现毫秒级进程内调用）。而 Asterinas 是用 Rust 编写的 **Framekernel（帧内核）**，强依赖硬件页表、中断与 `ostd` 底层抽象，只能在真实虚拟机（QEMU/OVMF）中引导运行。
-2. **无 `/sys/kernel/debug/kcov` 接口**：Linux Fuzzer（如 Syzkaller）通过 `ioctl(KCOV_ENABLE)` 采集单线程内核覆盖率（Janus/Hydra 走的是 LKL 插桩 + AFL 位图）；Asterinas 没有 `kcov` 子系统。虽然 `cargo osdk build --coverage` 支持 `minicov`，但 `minicov` 必须在内核**正常关机**时才能通过串口导出 `.profraw`——一旦测试用例触发内核 Panic 或死锁挂起，当轮覆盖率数据即刻丢失。
-3. **单 UID 盲区漏掉全部权限漏洞**：传统 FS Fuzzer 默认以 `root` 身份挂载并执行全部系统调用，永远不会触发 DAC 权限检查（`EPERM` / `EACCES`），无法发现新内核在 VFS 权限校验上的缺失。
-4. **C 库包装层（glibc/musl）拦截畸形参数**：诸如 `timer_create(SIGEV_THREAD)`、`set_tid_address` 等系统调用若通过标准 C 库调用，畸形参数会在用户态被拦截或改写，无法直达内核分发入口。
+2. **无 `/sys/kernel/debug/kcov` 接口**：Linux Fuzzer如 Syzkaller通过 `ioctl(KCOV_ENABLE)` 采集单线程内核覆盖率（Janus/Hydra 走的是 LKL 插桩 + AFL 位图）；Asterinas 没有 `kcov` 子系统。虽然 `cargo osdk build --coverage` 支持 `minicov`，但 `minicov` 必须在内核**正常关机**时才能通过串口导出 `.profraw`——一旦测试用例触发内核 Panic 或死锁挂起，当轮覆盖率数据即刻丢失。
+3. **rust os bug产出的类型和传统的linux 内核的bug不同**：和liunx不同的是，rust内核几乎没有内存安全的问题，使得在hydra上起作用的checker几乎失效
+
 
 ---
 
 ## 二、 `asterfuzz` 模糊测试核心能力说明
 
-针对上述痛点，我们为星绽 OS 从零设计并实现了 **`asterfuzz`**，具备以下两大核心能力：
+针对上述痛点，我为星绽 OS 从零设计并实现了 **`asterfuzz`**，具备以下两大核心能力：
 
 ### 2.1 能力一：双维协同变异能力（2D Input Mutation）
 ```text
@@ -75,10 +65,6 @@ Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framew
 
 ### 2.2 能力二：三层差分 Oracle
 
-> **机制已演进（2026-10）**：本节描述早期 Python 调度器的形态。现行引擎里
-> guest 以 `[SX i] name r= e=` ABI 逐 syscall 回传，L2 的预期由
-> `oracle/model.py` 的语义 replay 给出（含 shadow replay：模型失同步后用
-> 内核自身应答重建状态再比 L3，见 `docs/DEPTH_PLAN.md`）；三层结构不变。
 
 - **L1（Crash / Hang 检查器）**：扫描串口日志中的 `Uncaught panic`、`Kernel panic`、`not yet implemented`、`attempt to divide by zero`、`Triple fault`，配合 150s 超时看门狗捕获死循环与 SMP 死锁。
 - **L2（Linux 语义与特权边界矩阵检查器）**：Guest 中每条操作后紧跟 `echo "[RC{i}]=$?"`。宿主机端 `model.py` 按标准 Linux VFS 语义（含 Sticky bit 删除限制、`fs.protected_hardlinks=1`、非属主 `chmod/chown/utimensat` 必返 `EPERM`、只读文件打开限制）同步推演虚拟文件树，逐条比对 `[RC{i}]`。一旦发现 **“模型预期 `EPERM/EACCES`，但内核返回 `rc=0`”**，立即标记为高危越权（`matrix`）。
@@ -86,11 +72,11 @@ Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framew
 
 ---
 
-## 三、 Demo 实测展示：覆盖数据与漏洞实证
+## 三、 已经实现的demo
 
 ### 3.1 覆盖数据：口径与管线、深度专项轨迹、fs 模块三分与 dep3 首场验证
 
-**口径与管线**：覆盖率全部来自 guest 端 `minicov` 源级插桩（`cargo osdk build --coverage`）——QEMU monitor `memsave` 每轮把 guest 内存里的 profraw 计数器落成 blob，`llvm-profdata` 合并后按三个口径记账（`docs/FINDINGS_LEDGER.md` §1b）：
+**数据收集**：覆盖率全部来自 guest 端 `minicov` 源级插桩（`cargo osdk build --coverage`）——QEMU monitor `memsave` 每轮把 guest 内存里的 profraw 计数器落成 blob，`llvm-profdata` 合并后按三个口径记账（`docs/FINDINGS_LEDGER.md` §1b）：
 - **函数**：过滤器 `10aster_core2fs` 限定总盘 **19,997 个 fs 函数**；每个 fixture 先跑一次空程序 boot 预扣基线（auto-baseline），引擎只对增量（`fuzzer_added`）做 novelty 判定——“覆盖了多少”与“fuzzer 贡献了多少”分开记账。
 - **特征**：region 计数器按 AFL 分桶聚合为 `features_covered`/`fuzzer_added_features`，是语料 keep 与退场的实际反馈信号（比函数入口细、比行级便宜，每 boot 在线可得）。
 - **行级**：`llvm-cov report` + `tools/linecov.py` 离线归因（~1.8 s/profile），回答“哪个文件还剩多少行”。
@@ -147,8 +133,6 @@ integrity finding 合计 1,300 条 / **165 个独立签名**（20 实例并集�
 ---
 
 ### 3.2 缺陷清单
-
-（逐条复现状态与口径账以 `docs/FINDINGS_LEDGER.md` 为准；`timer_create`/`set_tid_address` 两项已由内核 HEAD `54f0ac2f` 修复。）
 
 #### 家族一：内核崩溃与拒绝服务家族
 1. **[已收录官方 Issue #3866] `ext2` 适配层 `root_inode().unwrap()` 内核 Panic**
