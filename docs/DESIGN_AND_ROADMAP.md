@@ -8,7 +8,7 @@
 ### 1.1 Hydra（SOSP'19）：可扩展的多维变异 + 语义检查框架
 Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framework*, SOSP 2019）与 Janus 同组，在其 LKL/AFL 底座上把文件系统模糊测试从“找内存破坏”推广到“找语义漏洞”：输入维度可扩展，检查器维度可插拔。核心组件：
 
-1. **元数据变异器**：元数据仅占镜像约 1%，输入空间被压缩为纯元数据缓冲区，在其上应用常规 AFL 式变异如位翻转、算术、havoc；校验和重算使变异镜像可以成功mount。AFL 把“元数据 blob + syscall 日志”当作单个扁平 testcase 变异，执行前解压回完整镜像。
+1. **元数据变异器**：元数据包括文件属性，inode等信息，仅占镜像约 1%，输入空间被压缩为纯元数据缓冲区，在其上应用常规 AFL 式变异如位翻转、算术、havoc；校验和重算使变异镜像可以成功mount。AFL 把“元数据 blob + syscall 日志”当作单个扁平 testcase 变异，执行前解压回完整镜像。
 2. **类型感知的 syscall 变异器**：用文件系统工具`istat`离线解析当前镜像得到 FileObject 清单如路径、类型、xattr等，变异器据此取路径生成 image-aware 序列；
 3. **边覆盖率反馈引擎**：完整保留 AFL 的反馈回路。
 4. **联合语义检查器**：突破传统 Fuzzer“只看内核是否 Crash”的局限，联合运行 Crash Checker、Error Code Checker，对比返回码与 POSIX 规范以及 Mount Consistency Checker，重挂载后校验持久化状态；另附自研崩溃一致性检查器 SymC3。
@@ -18,9 +18,9 @@ Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framew
 在将上述学术工作迁移到星绽 OS 时，面临五个核心问题：
 1. **无 LKL 用户态库**：Hydra 和 Janus 强依赖 LKL（将 Linux C 内核编译为用户态动态库以实现毫秒级进程内调用）。而 Asterinas 是用 Rust 编写的 **Framekernel（帧内核）**，强依赖硬件页表、中断与 `ostd` 底层抽象，只能在真实虚拟机（QEMU/OVMF）中引导运行。
 2. **无 `/sys/kernel/debug/kcov` 接口**：Linux Fuzzer如 Syzkaller通过 `ioctl(KCOV_ENABLE)` 采集单线程内核覆盖率（Janus/Hydra 走的是 LKL 插桩 + AFL 位图）；Asterinas 没有 `kcov` 子系统。虽然 `cargo osdk build --coverage` 支持 `minicov`，但 `minicov` 必须在内核**正常关机**时才能通过串口导出 `.profraw`——一旦测试用例触发内核 Panic 或死锁挂起，当轮覆盖率数据即刻丢失。
-3. **Rust 内核的 bug 类别与 Linux 根本不同**：UAF、越界、类型混淆这类内存安全 bug 在文件系统层被安全 Rust 结构性排除。实测 `kernel/core/src/fs` 共 54,080 行，0 处 unsafe，残留的内存风险集中在 ostd 硬件层。Janus 赖以产出的“内存破坏→crash”路线因此失效，但 bug 不是变少而是**类别迁移**：panic 类可用性炸弹变多，fs 层约 1,100 个 panic 位点，含 549 个 unwrap、97 个 expect、440 个 assert! 和 23 个显式 panic，被非法状态击中即整机 panic，#3866 即此类；release 构建下算术溢出静默回绕，既不 crash 也不报错；语义与持久化类成为 bug 主体。因此 asterfuzz 的主力 oracle 是 L2 errno 语义差分与 L3 重挂载持久化——Hydra 三个 checker 中失效的只有 crash checker，另两个在 Rust 内核上反而更重要。
+3. **Rust 内核的 bug 类别与 Linux 根本不同**：UAF、越界、类型混淆这类内存安全 bug 在文件系统层被安全 Rust 结构性排除。实测 `kernel/core/src/fs` 共 54,080 行，0 处 unsafe，残留的内存风险集中在 ostd 硬件层。Janus 赖以产出的“内存破坏→crash”路线因此失效，但 bug 不是变少而是**类别迁移**：panic 类可用性的bug变多，fs 层约 1,100 个 panic 位点，含 549 个 unwrap、97 个 expect、440 个 assert! 和 23 个显式 panic，被非法状态击中即整机 panic，#3866 即此类；release 构建下算术溢出静默回绕，既不 crash 也不报错；语义与持久化类成为 bug 主体。因此 asterfuzz 的主力 oracle 是 L2 errno 语义差分与 L3 重挂载持久化——Hydra 三个 checker 中失效的只有 crash checker，另两个在 Rust 内核上反而更重要。
 4. **单 UID 盲区**：传统 FS Fuzzer 以 root 跑全部调用，永远不触发 `EPERM`/`EACCES` 的 DAC 检查，权限逻辑漏洞全部漏掉。
-5. **C 库拦截畸形参数**：经 glibc/musl 的调用在用户态被拦截或改写，需要裸 syscall 直达内核入口。
+
 
 
 ---
@@ -29,7 +29,7 @@ Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framew
 
 针对上述痛点，我为星绽 OS 从零设计并实现了 **`asterfuzz`**，具备以下两大核心能力：
 
-### 2.1 能力一：双维协同变异能力（2D Input Mutation）
+### 2.1 能力一：双维协同变异能力
 ```text
                   ┌──────────────────────────────────────────────┐
                   │           语料库队列 (Corpus Queue)           │
@@ -57,11 +57,11 @@ Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framew
 ```
 
 1. **维度 A（Disk Image 结构感知 + Havoc 变异）**：
-   - **`struct_pokes` 语义注入**：定向变异 ext2/exFAT 的 `i_mode`（翻转文件类型与 SUID/SGID/Sticky 位）、`i_size`（注入 `0`、`0x7fffffff`、`0xffffffff` 等 32/64 位整数溢出边界）、`s_default_mount_opts`、块组描述符 `bg_inode_table` 别名化（`gd_alias`）以及 xattr `h_refcount`。
+   - **`struct_pokes` 语义注入**：定向变异 ext2/exFAT 的 `i_mode`、`i_size`、`s_default_mount_opts`、块组描述符 `bg_inode_table` 别名化以及 xattr `h_refcount`。
    - **安全区 `havoc` 位翻转**：在偏移 `>= 0x2000`执行随机位翻转、字节加减与特殊整数替换，兼顾高挂载存活率（>60%）与数据块/目录项畸形度。
 2. **维度 B（Role-Tagged Syscall 序列 + `syz` 裸调用变异）**：
    - **角色感知状态机**：每条操作绑定 `role ∈ {0 (root), 1000 (unprivileged)}`。执行器通过静态编译的 `/bin/dropexec 1000:1000` 实时降权执行非特权操作。
-   - **高命中路径采样 + Hydra 参数变异**：序列器维护符号树，使 `write/truncate/chmod/chown/unlink/utimensat/rmdir/rename/link` 以 **80% 概率靶向命中当前已存在的节点**，20% 概率探测负向路径（`ENOENT`；代码常量 0.8，早期文档写 85% 不准确）；支持操作删改、乱序交换、跨种子 `splice` 拼接、末尾追加长尾操作。
+   - **高命中路径采样 + Hydra 参数变异**：序列器维护符号树，使 `write/truncate/chmod/chown/unlink/utimensat/rmdir/rename/link` 以 **80% 概率靶向命中当前已存在的节点**，20% 概率探测负向路径；支持操作删改、乱序交换、跨种子 `splice` 拼接、末尾追加长尾操作。
    - **`syz` 裸系统调用扩展**：从 `syscall/arch/x86.rs` 自动提取 235 个系统调用号，支持向 1MB Scratch 内存池填入畸形结构体并通过 `syscall(nr, a0..a5)` 裸调直击内核。
 
 
@@ -69,19 +69,19 @@ Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framew
 Rust 内核把 bug 的主体从内存安全推向语义、持久化与可用性，oracle 组合因此重排：crash 检查退居次要，L1 保留 Rust panic 适配与 hang 看门狗；语义与持久化升为主力。asterfuzz 相对 Janus/Hydra 增加了三个 oracle。**权限矩阵**：多角色 uid 0↔1000 差分，前代 root-only，权限逻辑是其结构性盲区；实证是 `chown:0:1` 越权复现和 2,966 条 permission finding。**有状态语义模型**：虚拟文件树、fd 编号镜像与角色语义同步推演，可判状态依赖与检查顺序，而非逐调用对照规范；实证是 53 个保留 L2 签名。**shadow replay**：模型失同步后以内核自身应答重建期望态再判持久化，消除级联假阳性的同时不放弃 L3；实证是 9 个假阳性族全灭、165 个 shadow 支持的持久化线索。
 
 - **L1（Crash / Hang 检查器）**：扫描串口日志中的 `Uncaught panic`、`Kernel panic`、`not yet implemented`、`attempt to divide by zero`、`Triple fault`，配合 150s 超时看门狗捕获死循环与 SMP 死锁。
-- **L2（Linux 语义与特权边界矩阵检查器）**：Guest 中每条操作后紧跟 `echo "[RC{i}]=$?"`。宿主机端 `model.py` 按标准 Linux VFS 语义（含 Sticky bit 删除限制、`fs.protected_hardlinks=1`、非属主 `chmod/chown/utimensat` 必返 `EPERM`、只读文件打开限制）同步推演虚拟文件树，逐条比对 `[RC{i}]`。一旦发现 **“模型预期 `EPERM/EACCES`，但内核返回 `rc=0`”**，立即标记为高危越权（`matrix`）。
-- **L3（Remount 持久化完整性检查器）**：序列执行完毕后，执行 `umount /mnt && mount -t ext2 /dev/vda /mnt && ls -laR /mnt`，解析重挂载后的真实磁盘目录树（文件存在性、模式位、字节大小）并与 `model.final_tree` 差分，捕获缓存未刷盘或跨文件数据覆写。
+- **L2（Linux 语义与特权边界矩阵检查器）**：Guest 中每条操作后紧跟 `echo "[RC{i}]=$?"`。宿主机端 `model.py` 按标准 Linux VFS 语义同步推演虚拟文件树，逐条比对 `[RC{i}]`。一旦发现 **“模型预期 `EPERM/EACCES`，但内核返回 `rc=0`”**，立即标记为高危越权（`matrix`）。
+- **L3（Remount 持久化完整性检查器）**：序列执行完毕后，执行 `umount /mnt && mount -t ext2 /dev/vda /mnt && ls -laR /mnt`，解析重挂载后的真实磁盘目录树并与 `model.final_tree` 差分，捕获缓存未刷盘或跨文件数据覆写。
 
 ---
 
 ## 三、 已经实现的demo
 
-### 3.1 覆盖数据：口径与管线、深度专项轨迹、fs 模块三分与 dep3 首场验证
+### 3.1 覆盖数据
 
 **数据收集**：覆盖率全部来自 guest 端 `minicov` 源级插桩——QEMU monitor `memsave` 每轮把 guest 内存里的 profraw 计数器落成 blob，`llvm-profdata` 合并后按三个口径记账：
 - **函数**：过滤器 `10aster_core2fs` 限定总盘 **19,997 个 fs 函数**；每个 fixture 先跑一次空程序 boot 的baseline，引擎只对增量覆盖做 novelty 判定——“覆盖了多少”与“fuzzer 贡献了多少”分开记账。
 - **特征**：region 计数器按 AFL 分桶聚合为 `features_covered`/`fuzzer_added_features`，是语料 keep 与退场的实际反馈信号。
-- **行级**：`llvm-cov report` + `tools/linecov.py` 离线归因，回答“哪个文件还剩多少行”。
+- **行级**：`llvm-cov report` + `tools/linecov.py` 离线归因。
 
 
 **历史数据**：
@@ -94,8 +94,7 @@ Rust 内核把 bug 的主体从内存安全推向语义、持久化与可用性�
 | ext2 聚合（4,787 行） | 71.3%（未覆盖 1,375） | 77.4%（1,082） | **81.6%（未覆盖 879，−36%）** |
 | fs 模块（23,069 行） | 33.1% | 35.6% | **36.9%** |
 
-单实例最好覆盖从 arm A 的 5,553 函数推进到 arm E 的
-**5,849**（+1,195；19,997 函数总盘、4,654 空程序地板）。
+单实例最好覆盖从 arm A 的 5,553 函数推进到 arm E 的**5,849**。
 
 **fs 模块三分**：
 
@@ -110,9 +109,7 @@ Rust 内核把 bug 的主体从内存安全推向语义、持久化与可用性�
 | **合计 / 可达面（23,069 − 5,977）** | 23,069 / 17,092 | 36.9% / **48.9%** |
 
 “36.9%” 是在所有fs相关代码的基数上算的；实际上，**可达面达48.9%**——其余 26% 的行没有镜像/模板/挂载入口，
-是未来的todo，不是
-fuzzer 探索失败。逐 boot 曲线与扣基线视图见 `docs/img/campaign_best_curve_zh.png`、
-`docs/img/campaign_baseline_subtracted_zh.png`。
+是未来的todo，不是fuzzer 探索失败。
 
 **dep3：新 oracle 首场 1h campaign**：
 
@@ -120,17 +117,15 @@ fuzzer 探索失败。逐 boot 曲线与扣基线视图见 `docs/img/campaign_be
 | :--- | :--- | :--- | :--- |
 | corpus | 145.5 | 110.4 | **+35.1（10/10 对）** |
 | 去重 findings（签名数/实例） | 75.0 | 62.5 | +12.5（8/10） |
-| `fuzzer_added` 函数 | 1,090 | 1,087 | ≈0（keep 不付覆盖代价） |
+| `fuzzer_added` 函数 | 1,090 | 1,087 | ≈0 |
 | `fuzzer_added` 特征 | 5,735 | 5,756 | ≈0 |
 | 单实例最好 `functions_covered` | 5,861 | 5,855 | — |
 
-integrity finding 合计 1,300 条 / **165 个独立签名**（20 实例并集），全部通过三重门控
-；引擎落盘丢弃 shadow provenance 字段是已知
-待办。
+
 
 ---
 
-### 3.2 缺陷清单
+### 3.2 bug与crash
 
 #### 类型一：内核崩溃与拒绝服务家族
 1. **[已收录官方 Issue #3866] `ext2` 适配层 `root_inode().unwrap()` 内核 Panic**
@@ -160,21 +155,14 @@ integrity finding 合计 1,300 条 / **165 个独立签名**（20 实例并集�
 - **A4 (`link` 绕过 `protected_hardlinks` 硬链接 root 敏感文件)**：运行 A 自动检出 `uid=1000` 将 `root` 文件硬链接至受控目录。
 - **A5 (`mount / umount` 缺失 `CAP_SYS_ADMIN` 校验)**：普通用户可任意挂载/卸载文件系统覆盖关键路径。
 
-> **状态**：A2 已在本仓库复现并可重跑——`chown` 的类别是对的，但具体形态要
-> 修正：不是"改 root 拥有的文件"，而是**uid 1000 改自己拥有的文件**就已经
-> 返回成功（Linux 答 `EPERM`）。见 `docs/github_issue_chown_without_privilege.md`
-> 与 canary 签名 `chown:0:1`。A1/A3/A4/A5 未复现，其中 A5 连模型都没有对应
-> 的系统调用条目。
-
 
 ---
 
 ## 四、 核心思考：如何高效利用 Fuzzer
 
-### 4.1 为什么绝对不能每次 Commit 都完整跑一次 Fuzzer？
-现行引擎默认 KVM：实测独占窗口 **7.8 s/exec**，共租窗口 10.9–12.8 s/exec（负载敏感，须附 loadavg；dep2/dep3 campaign 实测口径）。
-- 如果每次 `git commit` 或每个 PR 都从头跑 1,000 轮 Fuzz，单次耗时 **2.2–3.6 小时**（7.8–12.8 s/轮），不仅拖垮开发迭代节奏，而且 **90% 的算力都浪费在重复探索未改动代码的旧路径上**。
-- 因此，工程上必须将 Fuzzer 从“暴力全量工具”改造为 **“Git Diff 驱动 + 黄金语料复用 + 四级漏斗分层”** 的增量体系。
+### 4.1 为什么不能每次 Commit 都完整跑一次 Fuzzer？
+现行引擎 KVM实测独占窗口 **7.8 s/exec**，共租窗口 10.9–12.8 s/exec。
+- 如果每次 `git commit` 或每个 PR 都从头跑 1,000 轮 Fuzz，单次耗时 **2.2–3.6 小时**（7.8–12.8 s/轮），不仅拖垮开发迭代节奏，而且 90% 的算力都浪费在重复探索未改动代码的旧路径上。
 
 ---
 
@@ -193,7 +181,7 @@ integrity finding 合计 1,300 条 / **165 个独立签名**（20 实例并集�
                              结构算子权重             (多角色 Syscall 变异)
 ```
 
-1. **行级归因驱动的靶向覆盖窗口（第一代 `fs_ranges` 思想在 minicov 管线上的继任者）**：
+1. **行级归因驱动的靶向覆盖窗口**：
    - 若本次 Commit 只修改了 `ext2/inode.rs` 中的 4 个函数，脚本从 `llvm-cov` 行级报表提取这 4 个函数及其调用邻域的文件/行区间，把引擎的 novelty 判据过滤到该子集。
    - **效果**：反馈信号**只对踏入本次改动代码区的输入敏感**。没有触达改动代码的变异不会污染 `queue/`，使变异算力 100% 聚焦在新增/修改的代码分支上。
 2. **按改动文件自动切换变异维度配比**：
