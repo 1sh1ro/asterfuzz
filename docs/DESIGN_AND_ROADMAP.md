@@ -16,7 +16,7 @@ Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framew
 
 ### 1.2 为什么不能把 Hydra / Janus 直接搬到星绽 OS？
 在将上述学术工作迁移到星绽 OS 时，面临五个核心问题：
-1. **无 LKL 用户态库**：Hydra 和 Janus 强依赖 LKL（将 Linux C 内核编译为用户态动态库以实现毫秒级进程内调用）。而 Asterinas 是用 Rust 编写的 **Framekernel（帧内核）**，强依赖硬件页表、中断与 `ostd` 底层抽象，只能在真实虚拟机（QEMU/OVMF）中引导运行。
+1. **无 LKL 用户态库**：Hydra 和 Janus 强依赖 LKL，将 Linux C 内核编译为用户态动态库以实现毫秒级进程内调用。而 Asterinas 是用 Rust 编写的 **Framekernel（帧内核）**，强依赖硬件页表、中断与 `ostd` 底层抽象，只能在真实虚拟机（QEMU/OVMF）中引导运行。
 2. **无 `/sys/kernel/debug/kcov` 接口**：Linux Fuzzer如 Syzkaller通过 `ioctl(KCOV_ENABLE)` 采集单线程内核覆盖率（Janus/Hydra 走的是 LKL 插桩 + AFL 位图）；Asterinas 没有 `kcov` 子系统。虽然 `cargo osdk build --coverage` 支持 `minicov`，但 `minicov` 必须在内核**正常关机**时才能通过串口导出 `.profraw`——一旦测试用例触发内核 Panic 或死锁挂起，当轮覆盖率数据即刻丢失。
 3. **Rust 内核的 bug 类别与 Linux 根本不同**：UAF、越界、类型混淆这类内存安全 bug 在文件系统层被安全 Rust 结构性排除。实测 `kernel/core/src/fs` 共 54,080 行，0 处 unsafe，残留的内存风险集中在 ostd 硬件层。Janus 赖以产出的“内存破坏→crash”路线因此失效，但 bug 不是变少而是**类别迁移**：panic 类可用性的bug变多，fs 层约 1,100 个 panic 位点，含 549 个 unwrap、97 个 expect、440 个 assert! 和 23 个显式 panic，被非法状态击中即整机 panic，#3866 即此类；release 构建下算术溢出静默回绕，既不 crash 也不报错；语义与持久化类成为 bug 主体。因此 asterfuzz 的主力 oracle 是 L2 errno 语义差分与 L3 重挂载持久化——Hydra 三个 checker 中失效的只有 crash checker，另两个在 Rust 内核上反而更重要。
 4. **单 UID 盲区**：传统 FS Fuzzer 以 root 跑全部调用，永远不触发 `EPERM`/`EACCES` 的 DAC 检查，权限逻辑漏洞全部漏掉。
