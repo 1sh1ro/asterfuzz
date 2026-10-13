@@ -6,7 +6,7 @@
 ## 一、 Hydra 与 LFUZZ 技术整理
 
 ### 1.1 Hydra（SOSP'19）：可扩展的多维变异 + 语义检查框架
-Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framework*, SOSP 2019）与 Janus 同组，在其 LKL/AFL 底座上把文件系统模糊测试从“找内存破坏”推广到“找语义漏洞”：输入维度可扩展（磁盘持久化元数据 + 运行时系统调用序列），检查器维度可插拔。核心组件（README 自述 building blocks：multi-dimensional input mutators / feedback engines / LibOS-based executor / bug reproducer）：
+Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framework*, SOSP 2019）与 Janus 同组，在其 LKL/AFL 底座上把文件系统模糊测试从“找内存破坏”推广到“找语义漏洞”：输入维度可扩展，检查器维度可插拔。核心组件：
 
 1. **元数据变异器**：元数据仅占镜像约 1%，输入空间被压缩为纯元数据缓冲区，在其上应用常规 AFL 式变异如位翻转、算术、havoc；校验和重算使变异镜像可以成功mount。AFL 把“元数据 blob + syscall 日志”当作单个扁平 testcase 变异，执行前解压回完整镜像。
 2. **类型感知的 syscall 变异器**：用文件系统工具`istat`离线解析当前镜像得到 FileObject 清单如路径、类型、xattr等，变异器据此取路径生成 image-aware 序列；
@@ -126,7 +126,7 @@ fuzzer 探索失败。逐 boot 曲线与扣基线视图见 `docs/img/campaign_be
 
 integrity finding 合计 1,300 条 / **165 个独立签名**（20 实例并集），全部通过三重门控
 ；引擎落盘丢弃 shadow provenance 字段是已知
-待办。签名积压的逐条归因队列见 §五 P2。
+待办。
 
 ---
 
@@ -194,8 +194,8 @@ integrity finding 合计 1,300 条 / **165 个独立签名**（20 实例并集�
 ```
 
 1. **行级归因驱动的靶向覆盖窗口（第一代 `fs_ranges` 思想在 minicov 管线上的继任者）**：
-   - 若本次 Commit 只修改了 `ext2/inode.rs` 中的 4 个函数，脚本从 `llvm-cov` 行级报表（`tools/linecov.py`，§3.1）提取这 4 个函数及其调用邻域的文件/行区间，把引擎的 novelty 判据（`fuzzer_added` 函数/特征增量）过滤到该子集。
-   - **效果**：反馈信号**只对踏入本次改动代码区的输入敏感**。没有触达改动代码的变异不会污染 `queue/`，使变异算力 100% 聚焦在新增/修改的代码分支上。（TCG 插件的 `fs_ranges.txt`/`fs_ranges_diff.txt` 已随插件删除。）
+   - 若本次 Commit 只修改了 `ext2/inode.rs` 中的 4 个函数，脚本从 `llvm-cov` 行级报表提取这 4 个函数及其调用邻域的文件/行区间，把引擎的 novelty 判据过滤到该子集。
+   - **效果**：反馈信号**只对踏入本次改动代码区的输入敏感**。没有触达改动代码的变异不会污染 `queue/`，使变异算力 100% 聚焦在新增/修改的代码分支上。
 2. **按改动文件自动切换变异维度配比**：
    - 修改 `super_block.rs / block_group.rs / indirect.rs` → 开启 **Image-Heavy 模式**（80% 镜像 `struct_pokes` + 固定轻量挂载读写脚本）；
    - 修改 `vfs/path.rs / inode.rs / permission` → 开启 **Syscall-Only 模式**（镜像固定为干净 `seed_ext2.img`，100% 变异多角色 Syscall 序列，省去镜像拷贝与挂载失败损耗）；
@@ -203,8 +203,8 @@ integrity finding 合计 1,300 条 / **165 个独立签名**（20 实例并集�
 
 ---
 
-### 4.3 方案二：四级漏斗式执行金字塔
-将模糊测试拆解为四个时间尺度完全不同的层级，让“确定性回归”守住每次 Commit，让“随机探索”留给夜间闲时：
+### 4.3 方案二：分层探索
+
 
 | 层级 | 触发时机 | 执行内容 | QEMU 启动次数 | 总耗时 | 解决什么问题 |
 | :--- | :--- | :--- | :---: | :---: | :--- |
@@ -214,35 +214,32 @@ integrity finding 合计 1,300 条 / **165 个独立签名**（20 实例并集�
 | **Tier 3：Nightly 长跑 + 语料蒸馏** | **每日凌晨定时或闲时算力** | 全量双维变异长跑 4~8 小时；跑完后使用**集合覆盖算法（Set Cover / `cmin`）**对 `queue/` 去重蒸馏，将新增有效种子提交回仓库黄金语料库 | **500~1000 次** | **4~8 小时（异步）** | 深度挖掘复杂多步漏洞，并持续为 Tier 0/Tier 2 输送高浓缩种子 |
 
 > **语料库蒸馏**：
-> Nightly 任务每天自动运行一次最小覆盖集贪心筛选，从数百条规模的 `queue/`中蒸馏出能保住历史覆盖的精选种子，打包成 Tier 0 的单次启动批处理脚本——这就是为什么每次 Commit 只需要**一次 QEMU 引导**就能享受到几百小时 Fuzz 积累的覆盖率红利。
+> Nightly 任务每天自动运行一次最小覆盖集贪心筛选，从数百条规模的 `queue/`中蒸馏出能保住历史覆盖的精选种子，打包成 Tier 0 的单次启动批处理脚本。
 
 ---
 
 ## 五、 阶段性计划与工程 Todo List
 
 ### P0：近期计划（1~2 周）—— 增量回归闭环与存量漏洞收口
-- [x] 完成 `asterfuzz` 双维输入（Disk Image + 多角色 Syscall）与 minicov 特征级覆盖闭环（19,997 fs 函数过滤盘、AFL 分桶 novelty、auto-baseline 基线扣除，§3.1）。（第一代 TCG 边位图闭环 `queue=1->11`、`edges=2,678` 已随插件删除。）
-- [x] 深度专项闭环（`docs/DEPTH_PLAN.md`）：四墙诊断 → S1 修复 → xattr 补齐 + 深度镜像池 → arm E 实测 ext2 未覆盖 1,375→879（−36%）、xattr.rs 87.7%、单实例最好 5,849 函数；语义模型补全 + shadow replay（302 测试），dep3 首场 1h 验证（§3.1）。
-- [x] 修复 L2/L3 Oracle 误报（`/tmp` 缺失、`[RC{i}]` 采集、软链接解析），实现基线轮 0 误报并自动检出 `chown/chmod/utimensat/link` 越权。
-- [ ] **实现 Tier 0 黄金语料打包器 (`asterfuzz pack-replay`)**：将蒸馏后的 `queue/` 精选种子合并为单次 QEMU 启动的批处理回归脚本（每个种子在独立子目录或重格盘后执行），把整库覆盖率回归压缩到一分钟内完成。
+- [x] 完成 `asterfuzz` 双维输入。
+- [x] 深度专项闭环：四墙诊断 → S1 修复 → xattr 补齐 + 深度镜像池 → arm E 实测 ext2 未覆盖 1,375→879（−36%）、xattr.rs 87.7%、单实例最好 5,849 函数；语义模型补全 + shadow replay，dep3 首场 1h 验证。
+- [x] 修复 L2/L3 Oracle 误报，实现基线轮 0 误报并自动检出 `chown/chmod/utimensat/link` 越权。
+- [ ] **实现 Tier 0 黄金语料打包器**：将蒸馏后的 `queue/` 精选种子合并为单次 QEMU 启动的批处理回归脚本，把整库覆盖率回归压缩到一分钟内完成。
 - [ ] **实现语料库最小化工具 (`asterfuzz cmin`)**：记录每个 `queue/` 种子命中的函数/特征集合，按贪心集合覆盖自动剔除冗余种子。
 - [ ] **提交存量漏洞修复 PR**：优先推动已整理的 VFS 权限检查缺失（`chmod/chown/utimensat` 属主校验）与 `ext2/exFAT` Panic 修复 PR。
 
 ### P1：中期计划（3~6 周）—— Diff 感知路由、快照加速与多文件系统扩展
 - [ ] **实现 `diff_router.py`（Git Diff 靶向模式）**：自动解析 `git diff` 改动符号，按行级归因生成靶向覆盖窗口（§4.2）并自动调整维度 A / 维度 B 变异权重。
-- [ ] **接入 QEMU `savevm/loadvm` 快照执行器**：跳过 OVMF + GRUB + 内核冷启动（冷启动实测 ~4.6 s，KVM；旧口径 "~26s→~3s、8–10×" 系 TCG 时代估计，已废弃）。**实施方案已定稿：`docs/SNAPSHOT_EXECUTOR.md`**（快照点选在 `[LS0_END]` 后、`dd` 前——解 vdb 页缓存陷阱；vda 靠 qcow2 内部快照整体回滚；串口偏移陷阱用 `[EXEC_START]` 标记切片；等价性四门 + canary 对账 + baseline 重铸是切换默认的前提；预估 6–8 s/exec，1.5–2×）。
-- [ ] **将 `syz` 裸系统调用注入器合入 syscall 程序层（`oracle/generator.py` + `oracle/program.py`）**：新增 `syz_raw` 操作类型，使 Fuzzer 在变异 VFS 操作的同时能混合注入裸 syscall，统一覆盖 glibc 拦截层之下的内核入口。（原目标 `asterfuzz/ops.py` 是 verb/busybox 旧设计的遗留，已随该设计删除。）
+- [ ] **接入 QEMU `savevm/loadvm` 快照执行器**：跳过 OVMF + GRUB + 内核冷启动。
+- [ ] **将 `syz` 裸系统调用注入器合入 syscall 程序层（`oracle/generator.py` + `oracle/program.py`）**：新增 `syz_raw` 操作类型，使 Fuzzer 在变异 VFS 操作的同时能混合注入裸 syscall，统一覆盖 glibc 拦截层之下的内核入口。
 - [ ] **扩展 exFAT 与 OverlayFS 双维变异表**：在 `asterfuzz/fuzzer.py` 中接入 exFAT BootSector/FAT 链结构化算子（自动重算 Boot Checksum）及 OverlayFS 上下层切换算子。
-- [ ] **补齐 syscall 入口缺口五族（2026-10-13 VFS 对账的新增项）**：模板表 + 模型语义，套路同深度专项（`docs/DEPTH_PLAN.md` S1）。依据：`fs/vfs/` 层 3,836 行仅覆盖 48.4%，其中 **inotify.rs 331 行 0%**（无 inotify_init/add_watch 模板）、**range_lock 311 行 3.8%**（无 `fcntl(F_SETLK)` 模板）、**notify/mod.rs 138 行**（fsnotify 后端钩子，同族）——合计 ~780 行属”零入口、零覆盖”，每族都是从 0 起步的现成矿。
-- [ ] **VFS 核心深路径形状强化**：`path/mod.rs` 剩 239 行、`path/resolver.rs` 177 行、`path/dentry.rs` 195 行、`fs_apis/inode.rs` 151 行未覆盖——需要更刁的形状：40 跳上限的 symlink 链、超长组件名（NAME_MAX 边界）、跨挂载点解析、dentry 重验证路径。此方向已被验证有效：arm E 的小时里 dentry.rs 的 missed 从 435 推到 195，是 VFS 层程序贡献最大的文件。
+- [ ] **补齐 syscall 入口缺口五族**：模板表 + 模型语义，套路同深度专项（`docs/DEPTH_PLAN.md` S1）。依据：`fs/vfs/` 层 3,836 行仅覆盖 48.4%，其中 **inotify.rs 331 行 0%**（无 inotify_init/add_watch 模板）、**range_lock 311 行 3.8%**（无 `fcntl(F_SETLK)` 模板）、**notify/mod.rs 138 行**（fsnotify 后端钩子，同族）——合计 ~780 行属”零入口、零覆盖”，每族都是从 0 起步的现成矿。
+- [ ] **VFS 核心深路径形状强化**：`path/mod.rs` 剩 239 行、`path/resolver.rs` 177 行、`path/dentry.rs` 195 行、`fs_apis/inode.rs` 151 行未覆盖——需要更刁的形状：40 跳上限的 symlink 链、超长组件名、跨挂载点解析、dentry 重验证路径。
 - [ ] **L3 read-back 内容对账**：L3 现在只对账 `ls -laR` 能给的存在性、模式位和大小，文件内容不对账，“写进错的块但大小正常”的静默数据损坏不可见。补法：remount 后读取全部文件内容与模型比对，程序写入的字节是自构造的，模型知道正确答案。
-- [ ] **L4 资源账 oracle**：RAII 消灭了机械内存泄漏，但错误路径的逻辑泄漏——块或 inode 只增不减——仍在且无任何记账。补法：重挂载后读镜像超级块的 free blocks/free inodes 与模型对账。
-- [ ] **fuzz 构建开 overflow-checks**：现行内核按 `--release --coverage` 构建，Cargo release 默认关闭 overflow-checks，算术溢出静默回绕，既不 crash 也不报错，整类不可见；OSDK 默认 profile 是 dev，`--coverage` 不切 profile。给 fuzz 构建加 `-C overflow-checks` 后溢出变 panic 由 L1 直接捕获，89 个 debug_assert 一并生效，需一次性能实测。
+- [ ] **L4 资源 oracle**：RAII 消灭了机械内存泄漏，但错误路径的逻辑泄漏——块或 inode 只增不减——仍在且无任何记账。补法：重挂载后读镜像超级块的 free blocks/free inodes 与模型对账。
 
-### P2：远期计划（7~12 周）—— 新驱动（EROFS）护航与 CI/CD 门禁落地
-- [ ] **EROFS 只读文件系统 Fuzz-First 开发**：在编写 EROFS 驱动（Superblock、Flat/Compressed Inode、LZ4 解压）的同时同步编写 `ErofsMutator`，以”畸形镜像 0 Panic、全返回 `Errno`”作为每个模块的合并标准。
+### P2：远期计划（7~12 周）—— CI/CD 落地
 - [ ] **构建内核内 `#[ktest]` + Mock BlockDevice 极速 Fuzz 层（Tier 1）**：实现不启动 QEMU 的亚毫秒级文件系统解析器 Fuzz。
-- [ ] **对接 GitHub Actions 分层流水线**：落地 Commit 级 Tier 0（<1 分钟黄金语料回放）、PR 级 Tier 2（Diff 靶向热启动短跑）与每日定时 Tier 3（Nightly 长跑 + 自动蒸馏入库）。
-- [ ] **mount 族模板（沙箱形态）与伪 fs 暴露（2026-10-13 VFS 对账的新增项）**：`path/mount.rs` 剩 197 行、`path/mount_namespace.rs` 剩 107 行——现覆盖全部来自 boot 自挂载，无 mount/umount/remount 模板；被测程序 mount 会破坏判定链，必须沙箱化（仅允许对临时目录挂 ramfs 等）。同族还有 chroot 墙外的伪 fs：procfs/cgroupfs/nsfs/ramfs 合计 ~2,600 行覆盖 ≤43%（`fs_config_file.rs` 168 行 0%、`memfd.rs` 163 行 5.8% 同族，需 `memfd_create` 模板）——让 SYSEXEC 能寻址第二个挂载（如 /proc）或将其纳入可达面。
-- [ ] **覆盖积压的逐签名归因**：深度专项（`docs/DEPTH_PLAN.md`）重判遗留 32 个保留 L2 签名 + 21 个 shadow 支持的 integrity 签名，dep3 又新增 165 个 shadow 签名（§3.1），明确候选含 `lseek SEEK_DATA/SEEK_HOLE` 应答 EINVAL（Linux 为 ENXIO）、`mknodat S_IFLNK` 应答 EPERM（Linux 为 EINVAL）、`ftruncate` 大长度的 EFBIG 上限未定性，以及 §3.5 的 `setresuid` 模型缺陷。
-- [ ] **crash consistency 断电口径，远期**：现 harness 是 sync→umount→remount，从不模拟掉电；ext2 无日志，掉电一致性是独立的一类，Hydra 的 SymC3 专做此口径。需要写序列加模拟 power-cut 的镜像快照，工程量最大，排 P2。
+- [ ] **对接 GitHub Actions 分层流水线**：落地 Commit 级 Tier 0（<1 分钟语料回放）、PR 级 Tier 2（Diff 靶向热启动短跑）与每日定时 Tier 3（Nightly 长跑 + 自动蒸馏入库）。
+- [ ] **覆盖积压的逐签名归因**：遗留 32 个保留 L2 签名 + 21 个 shadow 支持的 integrity 签名，dep3 又新增 165 个 shadow 签名（§3.1），明确候选含 `lseek SEEK_DATA/SEEK_HOLE` 应答 EINVAL（Linux 为 ENXIO）、`mknodat S_IFLNK` 应答 EPERM（Linux 为 EINVAL）、`ftruncate` 大长度的 EFBIG 上限未定性，以及  `setresuid` 模型缺陷。
+- [ ] **crash consistency 断电**：现 harness 是 sync→umount→remount，从不模拟掉电；ext2 无日志，掉电一致性是独立的一类，Hydra 的 SymC3 专做此口径。需要写序列加模拟 power-cut 的镜像快照，工程量最大，排 P2。
