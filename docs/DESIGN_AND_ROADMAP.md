@@ -15,10 +15,12 @@ Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framew
 
 
 ### 1.2 为什么不能把 Hydra / Janus 直接搬到星绽 OS？
-在将上述学术工作迁移到星绽 OS 时，面临四个核心问题：
+在将上述学术工作迁移到星绽 OS 时，面临五个核心问题：
 1. **无 LKL 用户态库**：Hydra 和 Janus 强依赖 LKL（将 Linux C 内核编译为用户态动态库以实现毫秒级进程内调用）。而 Asterinas 是用 Rust 编写的 **Framekernel（帧内核）**，强依赖硬件页表、中断与 `ostd` 底层抽象，只能在真实虚拟机（QEMU/OVMF）中引导运行。
 2. **无 `/sys/kernel/debug/kcov` 接口**：Linux Fuzzer如 Syzkaller通过 `ioctl(KCOV_ENABLE)` 采集单线程内核覆盖率（Janus/Hydra 走的是 LKL 插桩 + AFL 位图）；Asterinas 没有 `kcov` 子系统。虽然 `cargo osdk build --coverage` 支持 `minicov`，但 `minicov` 必须在内核**正常关机**时才能通过串口导出 `.profraw`——一旦测试用例触发内核 Panic 或死锁挂起，当轮覆盖率数据即刻丢失。
-3. **rust os bug产出的类型和传统的linux 内核的bug不同**：和liunx不同的是，rust内核几乎没有内存安全的问题，使得在hydra上起作用的checker几乎失效
+3. **Rust 内核的 bug 类别与 Linux 根本不同**：内存安全类（UAF/越界/类型混淆）在文件系统层被安全 Rust 结构性排除（实测 `kernel/core/src/fs` 54,080 行 **0 处 unsafe**；残留内存风险集中在 ostd 硬件层），对 Linux 有效的“内存破坏→crash”检查路线（Janus 的主战场）产出消失。但 bug 不是变少而是**类别迁移**：① panic 类可用性炸弹变多——fs 层约 1,100 个 panic 位点（549 unwrap + 97 expect + 440 assert! + 23 显式），被非法状态击中即整机 panic（#3866 即此类）；② release 构建下算术溢出静默回绕，既不 crash 也不报错；③ 语义/持久化类成为 bug 主体。因此 asterfuzz 的主力 oracle 是 L2 errno 语义差分与 L3 重挂载持久化——Hydra 三 checker 中失效的只有 crash checker，另两个在 Rust 内核上反而更重要。
+4. **单 UID 盲区**：传统 FS Fuzzer 以 root 跑全部调用，永远不触发 DAC 检查（`EPERM`/`EACCES`），权限逻辑漏洞全部漏掉。
+5. **C 库拦截畸形参数**：经 glibc/musl 的调用在用户态被拦截或改写，需要裸 syscall 直达内核入口。
 
 
 ---
@@ -64,7 +66,7 @@ Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framew
 
 
 ### 2.2 能力二：三层差分 Oracle
-
+Rust 内核把 bug 的主体从内存安全推向语义、持久化与可用性，oracle 组合因此重排：crash 检查退居次要（L1 保留 Rust panic 适配与 hang 看门狗），语义与持久化升为主力。asterfuzz 相对 Janus/Hydra 增加了三个 oracle：**权限矩阵**（多角色 uid 0↔1000 差分——前代 root-only，权限逻辑是其结构性盲区；实证：`chown:0:1` 越权复现 + 2,966 条 permission finding）、**有状态语义模型**（虚拟文件树 + fd 编号镜像 + 角色语义同步推演，可判状态依赖与检查顺序，而非逐调用对照规范；实证：53 个保留 L2 签名）、**shadow replay**（模型失同步后以内核自身应答重建期望态再判持久化，消除级联假阳性的同时不放弃 L3；实证：9 个假阳性族全灭、165 个 shadow 支持的持久化线索）。
 
 - **L1（Crash / Hang 检查器）**：扫描串口日志中的 `Uncaught panic`、`Kernel panic`、`not yet implemented`、`attempt to divide by zero`、`Triple fault`，配合 150s 超时看门狗捕获死循环与 SMP 死锁。
 - **L2（Linux 语义与特权边界矩阵检查器）**：Guest 中每条操作后紧跟 `echo "[RC{i}]=$?"`。宿主机端 `model.py` 按标准 Linux VFS 语义（含 Sticky bit 删除限制、`fs.protected_hardlinks=1`、非属主 `chmod/chown/utimensat` 必返 `EPERM`、只读文件打开限制）同步推演虚拟文件树，逐条比对 `[RC{i}]`。一旦发现 **“模型预期 `EPERM/EACCES`，但内核返回 `rc=0`”**，立即标记为高危越权（`matrix`）。
@@ -233,6 +235,9 @@ integrity finding 合计 1,300 条 / **165 个独立签名**（20 实例并集�
 - [ ] **扩展 exFAT 与 OverlayFS 双维变异表**：在 `asterfuzz/fuzzer.py` 中接入 exFAT BootSector/FAT 链结构化算子（自动重算 Boot Checksum）及 OverlayFS 上下层切换算子。
 - [ ] **补齐 syscall 入口缺口五族（2026-10-13 VFS 对账的新增项）**：模板表 + 模型语义，套路同深度专项（`docs/DEPTH_PLAN.md` S1）。依据：`fs/vfs/` 层 3,836 行仅覆盖 48.4%，其中 **inotify.rs 331 行 0%**（无 inotify_init/add_watch 模板）、**range_lock 311 行 3.8%**（无 `fcntl(F_SETLK)` 模板）、**notify/mod.rs 138 行**（fsnotify 后端钩子，同族）——合计 ~780 行属”零入口、零覆盖”，每族都是从 0 起步的现成矿。
 - [ ] **VFS 核心深路径形状强化**：`path/mod.rs` 剩 239 行、`path/resolver.rs` 177 行、`path/dentry.rs` 195 行、`fs_apis/inode.rs` 151 行未覆盖——需要更刁的形状：40 跳上限的 symlink 链、超长组件名（NAME_MAX 边界）、跨挂载点解析、dentry 重验证路径。此方向已被验证有效：arm E 的小时里 dentry.rs 的 missed 从 435 推到 195，是 VFS 层程序贡献最大的文件。
+- [ ] **L3 read-back 内容对账（2026-10-13 新增）**：L3 现在只对账 `ls -laR` 能给的（存在性/模式位/大小），**文件内容不对账**——“写进错的块但大小正常”的静默数据损坏不可见。补法：remount 后读取全部文件内容，与模型比对（程序写入的字节是自构造的，模型知道正确答案）。
+- [ ] **L4 资源账 oracle（2026-10-13 新增）**：RAII 消灭了机械内存泄漏，但错误路径的逻辑泄漏（块/inode 只增不减）仍在且无任何记账。补法：重挂载后读镜像超级块的 free blocks/free inodes 与模型对账。
+- [ ] **fuzz 构建开 overflow-checks（2026-10-13 新增）**：现行内核按 `--release --coverage` 构建，Cargo release 默认 overflow-checks=off——算术溢出静默回绕，既不 crash 也不报错，整类不可见（OSDK 默认 profile 是 dev，`--coverage` 不切 profile）。给 fuzz 构建加 `-C overflow-checks` 后溢出变 panic 由 L1 直接捕获（89 个 debug_assert 一并生效），需一次性能实测。
 
 ### P2：远期计划（7~12 周）—— 新驱动（EROFS）护航与 CI/CD 门禁落地
 - [ ] **EROFS 只读文件系统 Fuzz-First 开发**：在编写 EROFS 驱动（Superblock、Flat/Compressed Inode、LZ4 解压）的同时同步编写 `ErofsMutator`，以”畸形镜像 0 Panic、全返回 `Errno`”作为每个模块的合并标准。
@@ -240,3 +245,4 @@ integrity finding 合计 1,300 条 / **165 个独立签名**（20 实例并集�
 - [ ] **对接 GitHub Actions 分层流水线**：落地 Commit 级 Tier 0（<1 分钟黄金语料回放）、PR 级 Tier 2（Diff 靶向热启动短跑）与每日定时 Tier 3（Nightly 长跑 + 自动蒸馏入库）。
 - [ ] **mount 族模板（沙箱形态）与伪 fs 暴露（2026-10-13 VFS 对账的新增项）**：`path/mount.rs` 剩 197 行、`path/mount_namespace.rs` 剩 107 行——现覆盖全部来自 boot 自挂载，无 mount/umount/remount 模板；被测程序 mount 会破坏判定链，必须沙箱化（仅允许对临时目录挂 ramfs 等）。同族还有 chroot 墙外的伪 fs：procfs/cgroupfs/nsfs/ramfs 合计 ~2,600 行覆盖 ≤43%（`fs_config_file.rs` 168 行 0%、`memfd.rs` 163 行 5.8% 同族，需 `memfd_create` 模板）——让 SYSEXEC 能寻址第二个挂载（如 /proc）或将其纳入可达面。
 - [ ] **覆盖积压的逐签名归因**：深度专项（`docs/DEPTH_PLAN.md`）重判遗留 32 个保留 L2 签名 + 21 个 shadow 支持的 integrity 签名，dep3 又新增 165 个 shadow 签名（§3.1），明确候选含 `lseek SEEK_DATA/SEEK_HOLE` 应答 EINVAL（Linux 为 ENXIO）、`mknodat S_IFLNK` 应答 EPERM（Linux 为 EINVAL）、`ftruncate` 大长度的 EFBIG 上限未定性，以及 §3.5 的 `setresuid` 模型缺陷。
+- [ ] **crash consistency（断电口径，远期）**：现 harness 是 sync→umount→remount，从不模拟掉电；ext2 无日志，掉电一致性是独立的一类（Hydra 的 SymC3 专做此口径）。需要写序列 + 模拟 power-cut 的镜像快照，工程量最大，排 P2。
