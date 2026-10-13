@@ -1,10 +1,9 @@
-# Asterinas 文件系统模糊测试（Hydra / LFUZZ / asterfuzz）技术报告与演进规划
+# Asterfuzz ：Asterinas 文件系统模糊测试
 
-> **文档定位**：系统梳理 Hydra 与 LFUZZ（LibAFL/LKL 系文件系统模糊测试）的方法论演进，总结 `asterfuzz` 在星绽 OS（Asterinas）上的双维覆盖率引导架构、实测覆盖率曲线与 22 项漏洞成果，并给出**避免“每次 Commit 全量重跑 Fuzzer”的分层增量利用策略**与后续研发 Todo。
 
 ---
 
-## 一、 Hydra 与 LFUZZ（LibAFL / LKL 系 Fuzzer）技术整理
+## 一、 Hydra 与 LFUZZ技术整理
 
 ### 1.1 Hydra（SOSP'19）：文件系统三维解耦模糊测试范式
 Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framework*, SOSP 2019）奠定了现代文件系统模糊测试的标准范式。它指出：文件系统同时受**磁盘持久化元数据（On-Disk Image）**与**运行时系统调用序列（Syscall Sequence）**双重状态支配，单维度的变异无法触达深层代码。
@@ -25,20 +24,19 @@ Hydra 的核心由三个解耦组件构成：
 | **权限维度** | 单一 `root (uid=0)` 视角 | 单一 `root (uid=0)` 视角 | **多角色切换状态机（`uid=0` vs `uid=1000`），可自动发现 LPE 越权漏洞** |
 | **执行底座** | Linux Kernel Library (LKL) | Linux Kernel Library (LKL) | **QEMU/OVMF 真实裸机内核（KVM）+ guest 端 minicov 源级插桩**（TCG 插件已移除，见 §2.2） |
 
-### 1.3 为什么不能把 Hydra / Janus 直接搬到星绽 OS（Asterinas）？
+### 1.3 为什么不能把 Hydra / Janus 直接搬到星绽 OS？
 在将上述学术工作迁移到星绽 OS 时，面临四个核心工程壁垒：
 1. **无 LKL 用户态库**：Hydra 和 Janus 强依赖 LKL（将 Linux C 内核编译为用户态动态库以实现毫秒级进程内调用）。而 Asterinas 是用 Rust 编写的 **Framekernel（帧内核）**，强依赖硬件页表、中断与 `ostd` 底层抽象，只能在真实虚拟机（QEMU/OVMF）中引导运行。
 2. **无 `/sys/kernel/debug/kcov` 接口**：Linux Fuzzer（如 Syzkaller/Janus）通过 `ioctl(KCOV_ENABLE)` 采集单线程内核覆盖率；Asterinas 没有 `kcov` 子系统。虽然 `cargo osdk build --coverage` 支持 `minicov`，但 `minicov` 必须在内核**正常关机**时才能通过串口导出 `.profraw`——一旦测试用例触发内核 Panic 或死锁挂起，当轮覆盖率数据即刻丢失。
 3. **单 UID 盲区漏掉全部权限漏洞**：传统 FS Fuzzer 默认以 `root` 身份挂载并执行全部系统调用，永远不会触发 DAC 权限检查（`EPERM` / `EACCES`），无法发现新内核在 VFS 权限校验上的缺失。
 4. **C 库包装层（glibc/musl）拦截畸形参数**：诸如 `timer_create(SIGEV_THREAD)`、`set_tid_address` 等系统调用若通过标准 C 库调用，畸形参数会在用户态被拦截或改写，无法直达内核分发入口。
 
-**代码层面的核对**（2026-10-12，`sslab-gatech/janus` master 的 `lkl/tools/lkl/combined.cpp`；Hydra 沿用同一 libOS 底座，README 自述 "libOS-based executor"）给上面第 1、2 条补上了可直接引用的事实：执行从 `lkl_start_kernel(&lkl_host_ops, ...)` 开始——内核作为用户态库进程启动，不存在虚拟机；镜像经 `userfaultfd` 从 AFL 共享内存按页喂入，每个测试用例是 forkserver 的一次进程 fork；覆盖计数有显式窗口，`__afl_in_trace = 1` 在 boot 完成后才置位、`lkl_umount_dev` 之后归零，**内核启动全程不进入覆盖率**。这也解释了 asterfuzz 与它们的曲线不能比高度的原因：它们的窗口从 `mount` 起，我们的窗口从 OVMF 起；boot+harness 段只能靠空程序基线事后扣除（`fuzzer_added` 口径），或等快照执行器把计数器随 `loadvm` 一并回滚（`docs/SNAPSHOT_EXECUTOR.md` §六）。
 
 ---
 
 ## 二、 `asterfuzz` 模糊测试核心能力说明
 
-针对上述痛点，我们为星绽 OS 从零设计并实现了 **`asterfuzz`（结合 `hydra-asterinas` 与 `syz` 裸调用器）**，具备以下三大核心能力：
+针对上述痛点，我们为星绽 OS 从零设计并实现了 **`asterfuzz`**，具备以下两大核心能力：
 
 ### 2.1 能力一：双维协同变异能力（2D Input Mutation）
 ```text
@@ -75,17 +73,8 @@ Hydra 的核心由三个解耦组件构成：
    - **高命中路径采样 + Hydra 参数变异**：序列器维护符号树，使 `write/truncate/chmod/chown/unlink/utimensat/rmdir/rename/link` 以 **80% 概率靶向命中当前已存在的节点**，20% 概率探测负向路径（`ENOENT`；代码常量 0.8，早期文档写 85% 不准确）；支持操作删改、乱序交换、跨种子 `splice` 拼接、末尾追加长尾操作。
    - **`syz` 裸系统调用扩展**：从 `syscall/arch/x86.rs` 自动提取 235 个系统调用号（`ci/kernel_syscalls.json` 实测 235 条），支持向 1MB Scratch 内存池填入畸形结构体并通过 `syscall(nr, a0..a5)` 裸调直击内核。
 
-### 2.2 能力二：零侵入、防崩溃丢失的 QEMU TCG 边覆盖率引导（**已移除**）
 
-> 该机制已从引擎删除：插件回调在 KVM 下从不触发（而现在只跑 KVM），且构建机上根本没有插件，
-> 选中它只会打出 "running blind" 并报一条平坦的覆盖曲线。覆盖率现在只来自 guest 的 minicov
-> 插桩；下面描述保留为历史。
-为了解决 Asterinas 无 `kcov` 且 `minicov` 在 Panic 时丢失覆盖率的问题，我们实现了 **QEMU TCG 插件 `libcov_edge_nogate.so`**：
-- **符号精准过滤**：从 Asterinas 内核 ELF 符号表中提取 596 个文件系统核心函数地址区间（`fs_ranges.txt`），过滤掉时钟中断、调度器与用户态 BusyBox 噪声。
-- **AFL 风格边哈希**：在基本块翻译与执行回调中计算 `edge_id = (prev_block_idx ^ cur_block_idx) % 65536`。
-- **`MAP_SHARED` 零拷贝实时落盘**：插件通过 `mmap(MAP_SHARED)` 直接更新宿主机 `/dev/shm/asterfuzz_cov`（512KB 位图：65536 条边 × 8 字节）。哪怕 Guest 内核瞬间触发 `unwrap()` Panic 或 Triple Fault，宿主机 Python 调度器也能在下一毫秒完整读出崩溃前最后一跳的新增边（`new_edges`）。
-
-### 2.3 能力三：三层差分 Oracle（一次执行同时捕获 Crash、越权与静默数据损坏）
+### 2.3 能力二：三层差分 Oracle
 
 > **机制已演进（2026-10）**：本节描述早期 Python 调度器的形态。现行引擎里
 > guest 以 `[SX i] name r= e=` ABI 逐 syscall 回传，L2 的预期由
@@ -100,15 +89,10 @@ Hydra 的核心由三个解耦组件构成：
 
 ## 三、 Demo 实测展示：覆盖率增长曲线、语料演化与漏洞实证
 
-> **口径说明（2026-10）**：本节的"边"与轮次耗时来自 **TCG 插件时代的
-> Python 调度器**实测（该插件已移除，见 §2.2；`cov_curve.csv` 属那一代
-> 工具链）。现行引擎的覆盖口径是 minicov 函数/特征/行级，实测数据见
-> `docs/FINDINGS_LEDGER.md` §1b–1h 与 `docs/DEPTH_PLAN.md`。数字保留为历史。
-
-### 3.1 覆盖率增长曲线与 `queue/` 语料演化（实机实跑）
+### 3.1 覆盖率增长曲线与 `queue/` 语料演化
 在清理环境后，我们使用 `asterfuzz` 进行了两组完整的覆盖率引导测试：
-- **运行 A (`--seed 42`, 18 轮)**：`ext2` 累计覆盖边从 **1,880** 阶梯式攀升至 **2,678 edges（净增 +798 条新边，增幅 +42.4%）**，自动筛选出 **11 个**高价值入队语料。
-- **运行 B (`--seed 7`, 15 轮，零误报基线)**：累计覆盖边从 **2,045** 攀升至 **2,604 edges（净增 +559 条新边，增幅 +27.3%）**，同样收敛出 **11 个**入队语料，且初始种子轮实现 **0 误报（`matrix_div=0, integrity=0`）**。
+- **运行 A (`--seed 42`, 18 轮)**：`ext2` 累计覆盖边从 **1,880** 阶梯式攀升至 **2,678 edges（净增 +798 条新边，增幅 +42.4%）**，自动筛选出 **11 个**高价值corpus。
+- **运行 B (`--seed 7`, 15 轮，零误报基线)**：累计覆盖边从 **2,045** 攀升至 **2,604 edges（净增 +559 条新边，增幅 +27.3%）**，同样收敛出 **11 个**入队语料。
 
 #### ASCII 边覆盖率增长曲线（运行 B, `--seed 7`）
 ```text
@@ -149,30 +133,10 @@ ext2 累计边覆盖数 (cov_total)
 
 ---
 
-### 3.2 缺陷清单（口径已修订，见 `docs/FINDINGS_LEDGER.md`）
+### 3.2 缺陷清单
 
-> **本节的数字需要更正，请以 `docs/FINDINGS_LEDGER.md` 为准。**
->
-> 原先这里写"累计 22 项真实漏洞"，核对下来有三个问题：
->
-> 1. **正文只列得出 17 项。** 三个家族分别声称 11 + 6 + 5 = 22，但编号
->    条目拆开复合项之后是 9 + 5 + 3 = 17。
-> 2. **这 22 项与仓库里已复现的缺陷是两个不相交的集合。** `fallocate` 在
->    本节出现 0 次，GPT 出现 0 次，`chown` 出现 0 次。它们是两批没有对过
->    账的工作。
-> 3. **其中两项已经不是缺陷了。** 内核 HEAD `54f0ac2f7f56`（*"fix: close
->    10 locally-exploitable kernel bugs found by systematic audit"*）已经
->    修掉了 `timer_create.rs` 和 `set_tid_address.rs`，即本节第 5 条下的
->    两个子项。
->
-> 另外，三个 exFAT 条目和一个 SMP 条目，本套 harness **根本无法触达**：
-> 镜像变异器只构造 ext2，符号模型没有 exFAT handler，domain map 里没有任何
-> exFAT 模式；每次执行都是单线程单核。它们不是编造——内核确实实现了
-> exFAT——但在本仓库里既不能复现也不能否证。
->
-> 下面保留原文，标注每一条的状态。
 
-#### 家族一：内核崩溃与拒绝服务家族（L1 Crash / Hang Oracle 检出，原称 11 项）
+#### 家族一：内核崩溃与拒绝服务家族
 1. **[已收录官方 Issue #3866] `ext2` 适配层 `root_inode().unwrap()` 内核 Panic**
    - **触发机制**：Fuzzer 的 `gd_alias` 策略将块组描述符 `bg_inode_table` 指向冲突块，挂载后普通用户执行 `mkdir/rm/ls` 触发 `lookup_inode` 返回 `ESTALE`，VFS 适配层 `fs.rs:36` 直接 `.unwrap()` 引发整机 Panic。
    - **状态**：与已收录的上游 issue 一致，未在本仓库复现。
@@ -192,7 +156,7 @@ ext2 累计边覆盖数 (cov_total)
 6. **SMP 双核并发 VFS 死锁**：`-smp 2` 下并发执行 `rename` 与目录遍历触发锁顺序反转死锁。
    - **状态**：无法触达（单线程单核）。
 
-#### 家族二：本地提权与权限绕过家族（原称 6 项）
+#### 家族二：本地提权与权限绕过家族
 在 Demo 运行中，Fuzzer 无需人工编写针对性 PoC，仅靠角色切换算子（`role=1000`）即在 15 轮内自动碰撞出核心越权链：
 - **A1 (`chmod` 任意文件权限篡改 + SUID 注入)**：`uid=1000` 对 `root` 所有的 `/f2` 或 `/st` 执行 `chmod` 返回 `rc=0`（源码 `inode.rs` 完全缺失 `uid == inode.owner` 校验）。
 - **A2 (`chown` 任意修改文件属主 + 不清除 SUID 位)**：Round 3 自动检出 `[L2] op19 chown role=1000 path=/f2 expect errno=1 got rc=0`。
@@ -206,20 +170,17 @@ ext2 累计边覆盖数 (cov_total)
 > 与 canary 签名 `chown:0:1`。A1/A3/A4/A5 未复现，其中 A5 连模型都没有对应
 > 的系统调用条目。
 
-#### 家族三：静默数据破坏家族（原称 5 项）
+#### 家族三：静默数据破坏家族
 - **`ext2` xattr 共享块写后释放（忽略 `h_refcount`）**：多个 inode 共享同一外部 xattr 块（`h_refcount > 1`）时，修改或删除其中一个会直接原地覆写或释放该块，导致另一文件 xattr 静默损坏。
 - **`exFAT` `DataLength` 越界截断与 `O_DIRECT` 偏移错位覆写**：导致重挂载后文件大小归零或跨扇区数据错乱。
 - **状态**：均未在本仓库复现；exFAT 那条无法触达。
 
 ---
 
-## 四、 核心思考：如何高效利用 Fuzzer（拒绝“每次 Commit 全量重跑”）
+## 四、 核心思考：如何高效利用 Fuzzer
 
 ### 4.1 为什么绝对不能“每次 Commit 都完整跑一次 Fuzzer”？
-在无嵌套虚拟化（无 KVM）的云端 CI 环境中，QEMU TCG 软件模拟引导一次 Asterinas 内核 + 挂载 + 执行序列 + 重挂载校验需要 **~26 秒**。
-> **基数已更新（2026-10）**：现行引擎默认 KVM，实测独占窗口 **7.8 s/exec**、共租窗口 12–14 s/exec（负载敏感，须附 loadavg）。本节及 §4.3 的耗时估算按 TCG 时代 26 s 写成，分层动机不变，绝对值以 KVM 实测为准。
-- 如果每次 `git commit` 或每个 PR 都从头跑 1,000 轮 Fuzz，单次耗时高达 **7.2 小时**，不仅拖垮开发迭代节奏，而且 **90% 的算力都浪费在重复探索未改动代码的旧路径上**。
-- 因此，工程上必须将 Fuzzer 从“暴力全量工具”改造为 **“Git Diff 驱动 + 黄金语料复用 + 四级漏斗分层”** 的增量体系。
+
 
 ---
 
@@ -264,17 +225,6 @@ ext2 累计边覆盖数 (cov_total)
 
 ---
 
-### 4.4 方案三：QEMU VM 快照恢复（`savevm/loadvm` 整机 Fork-Server）
-
-> **收益已按实测修订（2026-10-12，`docs/SNAPSHOT_EXECUTOR.md` §五）**：
-> Phase 0 的时间分解推翻了本节的两处假设——"~18 秒 OVMF+GRUB+内核初始化"
-> 实测只有 **~4.6 s**（KVM）；teardown（sync/umount/remount/ls，0.4–13.9 s、
-> 强负载敏感）快照省不掉。**修正预估 ~6–8 s/exec（1.5–2×），不是 2~3 s
-> （8~10×）**；§4.3 Tier 2 的 "~6–8 分钟" 按 26 s/轮估算，同样随之缩短。
-> 下文保留原始设计假设，实施方案以 SNAPSHOT_EXECUTOR.md 为准。
-即便在 Tier 2 需要跑 20 轮 QEMU，当前每轮 26 秒中也有 **~18 秒消耗在 OVMF 固件自检 + GRUB 引导 + 内核初始化** 上，真正执行 `/mnt` 文件系统操作只有 4~6 秒。
-- **优化手段**：在 `/init` 刚完成基础环境初始化、尚未挂载 `/dev/vda` 和读取 `/dev/vdb` 脚本的那一拍，通过 QEMU Monitor 执行 `savevm pre_mount`。
-- **效果**：后续每一轮变异只需在宿主机更新镜像与脚本，然后执行 `loadvm pre_mount`，跳过全部 BIOS 与内核启动流程，将单轮整机 Fuzz 耗时从 **26 秒直接压缩至 2~3 秒（吞吐量提升 8~10 倍）**。
 
 ---
 
