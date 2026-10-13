@@ -8,8 +8,8 @@
 ### 1.1 Hydra（SOSP'19）：可扩展的多维变异 + 语义检查框架
 Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framework*, SOSP 2019）与 Janus 同组，在其 LKL/AFL 底座上把文件系统模糊测试从“找内存破坏”推广到“找语义漏洞”：输入维度可扩展（磁盘持久化元数据 + 运行时系统调用序列），检查器维度可插拔。核心组件（README 自述 building blocks：multi-dimensional input mutators / feedback engines / LibOS-based executor / bug reproducer）：
 
-1. **元数据变异器**：元数据仅占镜像约 1%，输入空间被压缩为纯元数据缓冲区，在其上应用常规 AFL 式变异如位翻转、算术、havoc；校验和重算使变异镜像可以成功mount。AFL 把“元数据 blob + syscall 日志”当作单个扁平 testcase 变异，执行前由 wrapper（`compress/decompress/sync_to_file`）解压回完整镜像。
-2. **类型感知的 syscall 变异器**：用文件系统工具（`istat`）离线解析当前镜像得到 FileObject 清单如路径、类型、xattr等，变异器据此取路径生成 image-aware 序列；
+1. **元数据变异器**：元数据仅占镜像约 1%，输入空间被压缩为纯元数据缓冲区，在其上应用常规 AFL 式变异如位翻转、算术、havoc；校验和重算使变异镜像可以成功mount。AFL 把“元数据 blob + syscall 日志”当作单个扁平 testcase 变异，执行前解压回完整镜像。
+2. **类型感知的 syscall 变异器**：用文件系统工具`istat`离线解析当前镜像得到 FileObject 清单如路径、类型、xattr等，变异器据此取路径生成 image-aware 序列；
 3. **边覆盖率反馈引擎**：完整保留 AFL 的反馈回路。
 4. **联合语义检查器**：突破传统 Fuzzer“只看内核是否 Crash”的局限，联合运行 Crash Checker、Error Code Checker，对比返回码与 POSIX 规范以及 Mount Consistency Checker，重挂载后校验持久化状态；另附自研崩溃一致性检查器 SymC3。
 
@@ -56,11 +56,11 @@ Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framew
 
 1. **维度 A（Disk Image 结构感知 + Havoc 变异）**：
    - **`struct_pokes` 语义注入**：定向变异 ext2/exFAT 的 `i_mode`（翻转文件类型与 SUID/SGID/Sticky 位）、`i_size`（注入 `0`、`0x7fffffff`、`0xffffffff` 等 32/64 位整数溢出边界）、`s_default_mount_opts`、块组描述符 `bg_inode_table` 别名化（`gd_alias`）以及 xattr `h_refcount`。
-   - **安全区 `havoc` 位翻转**：在偏移 `>= 0x2000`（跳过超级块与块组描述符表自毁区）执行随机位翻转、字节加减与特殊整数替换，兼顾高挂载存活率（>60%）与数据块/目录项畸形度。
+   - **安全区 `havoc` 位翻转**：在偏移 `>= 0x2000`执行随机位翻转、字节加减与特殊整数替换，兼顾高挂载存活率（>60%）与数据块/目录项畸形度。
 2. **维度 B（Role-Tagged Syscall 序列 + `syz` 裸调用变异）**：
    - **角色感知状态机**：每条操作绑定 `role ∈ {0 (root), 1000 (unprivileged)}`。执行器通过静态编译的 `/bin/dropexec 1000:1000` 实时降权执行非特权操作。
    - **高命中路径采样 + Hydra 参数变异**：序列器维护符号树，使 `write/truncate/chmod/chown/unlink/utimensat/rmdir/rename/link` 以 **80% 概率靶向命中当前已存在的节点**，20% 概率探测负向路径（`ENOENT`；代码常量 0.8，早期文档写 85% 不准确）；支持操作删改、乱序交换、跨种子 `splice` 拼接、末尾追加长尾操作。
-   - **`syz` 裸系统调用扩展**：从 `syscall/arch/x86.rs` 自动提取 235 个系统调用号（`ci/kernel_syscalls.json` 实测 235 条），支持向 1MB Scratch 内存池填入畸形结构体并通过 `syscall(nr, a0..a5)` 裸调直击内核。
+   - **`syz` 裸系统调用扩展**：从 `syscall/arch/x86.rs` 自动提取 235 个系统调用号，支持向 1MB Scratch 内存池填入畸形结构体并通过 `syscall(nr, a0..a5)` 裸调直击内核。
 
 
 ### 2.2 能力二：三层差分 Oracle
@@ -76,14 +76,13 @@ Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framew
 
 ### 3.1 覆盖数据：口径与管线、深度专项轨迹、fs 模块三分与 dep3 首场验证
 
-**数据收集**：覆盖率全部来自 guest 端 `minicov` 源级插桩（`cargo osdk build --coverage`）——QEMU monitor `memsave` 每轮把 guest 内存里的 profraw 计数器落成 blob，`llvm-profdata` 合并后按三个口径记账（`docs/FINDINGS_LEDGER.md` §1b）：
-- **函数**：过滤器 `10aster_core2fs` 限定总盘 **19,997 个 fs 函数**；每个 fixture 先跑一次空程序 boot 预扣基线（auto-baseline），引擎只对增量（`fuzzer_added`）做 novelty 判定——“覆盖了多少”与“fuzzer 贡献了多少”分开记账。
-- **特征**：region 计数器按 AFL 分桶聚合为 `features_covered`/`fuzzer_added_features`，是语料 keep 与退场的实际反馈信号（比函数入口细、比行级便宜，每 boot 在线可得）。
-- **行级**：`llvm-cov report` + `tools/linecov.py` 离线归因（~1.8 s/profile），回答“哪个文件还剩多少行”。
+**数据收集**：覆盖率全部来自 guest 端 `minicov` 源级插桩——QEMU monitor `memsave` 每轮把 guest 内存里的 profraw 计数器落成 blob，`llvm-profdata` 合并后按三个口径记账：
+- **函数**：过滤器 `10aster_core2fs` 限定总盘 **19,997 个 fs 函数**；每个 fixture 先跑一次空程序 boot 的baseline，引擎只对增量覆盖做 novelty 判定——“覆盖了多少”与“fuzzer 贡献了多少”分开记账。
+- **特征**：region 计数器按 AFL 分桶聚合为 `features_covered`/`fuzzer_added_features`，是语料 keep 与退场的实际反馈信号。
+- **行级**：`llvm-cov report` + `tools/linecov.py` 离线归因，回答“哪个文件还剩多少行”。
 
-hang/panic 的 boot 拿不到 dump，引擎按 `coverage_dumps=271/275` 形式如实上报缺口。计数从 OVMF 引导起累积，与 Janus/Hydra 的 mount→umount 窗口不可直接比高度（§1.2）。第一代 TCG 插件的“边”口径（旧 demo：2,678/2,604 edges、26 s/轮）已随插件删除，旧数据见 git 历史。
 
-**深度专项轨迹**（10 对 × 3600 s 配对 campaign；行覆盖为全量 blob 合并，arm E 取最好实例 `dep2_on7`）：
+**历史数据**：
 
 | 指标（llvm-cov 行覆盖） | arm A（1h 基线） | arm D（+S1 修复） | arm E（+S1+xattr+镜像池） |
 | :--- | :--- | :--- | :--- |
@@ -93,11 +92,10 @@ hang/panic 的 boot 拿不到 dump，引擎按 `coverage_dumps=271/275` 形式�
 | ext2 聚合（4,787 行） | 71.3%（未覆盖 1,375） | 77.4%（1,082） | **81.6%（未覆盖 879，−36%）** |
 | fs 模块（23,069 行） | 33.1% | 35.6% | **36.9%** |
 
-四堵墙（lseek 三重门、整数字典 4KB 天花板、生长到不了双间接、getdents64 缺 count）的诊断
-与修复全记录见 `docs/DEPTH_PLAN.md`。单实例最好覆盖从 arm A 的 5,553 函数推进到 arm E 的
+单实例最好覆盖从 arm A 的 5,553 函数推进到 arm E 的
 **5,849**（+1,195；19,997 函数总盘、4,654 空程序地板）。
 
-**fs 模块三分**（arm E 最好实例 `dep2_on7`，`tools/linecov.py`）：
+**fs 模块三分**：
 
 | 子系统 | 行数 | 行覆盖 |
 | :--- | ---: | ---: |
@@ -109,14 +107,12 @@ hang/panic 的 boot 拿不到 dump，引擎按 `coverage_dumps=271/275` 形式�
 | 结构性不可达（exfat/virtiofs/overlayfs/devpts/pipe/rootfs/configfs——无挂载、无模板） | 5,977 | 2.8% |
 | **合计 / 可达面（23,069 − 5,977）** | 23,069 / 17,092 | 36.9% / **48.9%** |
 
-“36.9%” 是全模块口径；诚实读数是**可达面 48.9%**——其余 26% 的行没有镜像/模板/挂载入口，
-属 §五 P1/P2 的施工对象（inotify/range_lock/mount/pipe/memfd 五族 + VFS 深路径），不是
+“36.9%” 是在所有fs相关代码的基数上算的；实际上，**可达面达48.9%**——其余 26% 的行没有镜像/模板/挂载入口，
+是未来的todo，不是
 fuzzer 探索失败。逐 boot 曲线与扣基线视图见 `docs/img/campaign_best_curve_zh.png`、
-`docs/img/campaign_baseline_subtracted_zh.png`（fk2 时代最好实例 5,514；深度专项后单实例
-已到 5,849/5,861）。
+`docs/img/campaign_baseline_subtracted_zh.png`。
 
-**dep3：新 oracle 首场 1h campaign**（2026-10-13，语义补全 + shadow replay 上线后；
-10 对 × 3600 s、20 实例、5,665 boots、12.6–12.8 s/exec）：
+**dep3：新 oracle 首场 1h campaign**：
 
 | 口径 | keep on（10 实例均值） | keep off（10 实例均值） | 配对差 |
 | :--- | :--- | :--- | :--- |
@@ -127,14 +123,14 @@ fuzzer 探索失败。逐 boot 曲线与扣基线视图见 `docs/img/campaign_be
 | 单实例最好 `functions_covered` | 5,861 | 5,855 | — |
 
 integrity finding 合计 1,300 条 / **165 个独立签名**（20 实例并集），全部通过三重门控
-（hang/crash、L2 失同步+shadow、扰动镜像）；引擎落盘丢弃 shadow provenance 字段是已知
-待办（FINDINGS_LEDGER §1f）。签名积压的逐条归因队列见 §五 P2。
+；引擎落盘丢弃 shadow provenance 字段是已知
+待办。签名积压的逐条归因队列见 §五 P2。
 
 ---
 
 ### 3.2 缺陷清单
 
-#### 家族一：内核崩溃与拒绝服务家族
+#### 类型一：内核崩溃与拒绝服务家族
 1. **[已收录官方 Issue #3866] `ext2` 适配层 `root_inode().unwrap()` 内核 Panic**
    - **触发机制**：Fuzzer 的 `gd_alias` 策略将块组描述符 `bg_inode_table` 指向冲突块，挂载后普通用户执行 `mkdir/rm/ls` 触发 `lookup_inode` 返回 `ESTALE`，VFS 适配层 `fs.rs:36` 直接 `.unwrap()` 引发整机 Panic。
    - **状态**：与已收录的上游 issue 一致，未在本仓库复现。
@@ -154,7 +150,7 @@ integrity finding 合计 1,300 条 / **165 个独立签名**（20 实例并集�
 6. **SMP 双核并发 VFS 死锁**：`-smp 2` 下并发执行 `rename` 与目录遍历触发锁顺序反转死锁。
    - **状态**：无法触达（单线程单核）。
 
-#### 家族二：本地提权与权限绕过家族
+#### 类型二：本地提权与权限绕过家族
 在 Demo 运行中，Fuzzer 无需人工编写针对性 PoC，仅靠角色切换算子（`role=1000`）即在 15 轮内自动碰撞出核心越权链：
 - **A1 (`chmod` 任意文件权限篡改 + SUID 注入)**：`uid=1000` 对 `root` 所有的 `/f2` 或 `/st` 执行 `chmod` 返回 `rc=0`（源码 `inode.rs` 完全缺失 `uid == inode.owner` 校验）。
 - **A2 (`chown` 任意修改文件属主 + 不清除 SUID 位)**：Round 3 自动检出 `[L2] op19 chown role=1000 path=/f2 expect errno=1 got rc=0`。
@@ -168,23 +164,19 @@ integrity finding 合计 1,300 条 / **165 个独立签名**（20 实例并集�
 > 与 canary 签名 `chown:0:1`。A1/A3/A4/A5 未复现，其中 A5 连模型都没有对应
 > 的系统调用条目。
 
-#### 家族三：静默数据破坏家族
-- **`ext2` xattr 共享块写后释放（忽略 `h_refcount`）**：多个 inode 共享同一外部 xattr 块（`h_refcount > 1`）时，修改或删除其中一个会直接原地覆写或释放该块，导致另一文件 xattr 静默损坏。
-- **`exFAT` `DataLength` 越界截断与 `O_DIRECT` 偏移错位覆写**：导致重挂载后文件大小归零或跨扇区数据错乱。
-- **状态**：均未在本仓库复现；exFAT 那条无法触达。
 
 ---
 
 ## 四、 核心思考：如何高效利用 Fuzzer
 
-### 4.1 为什么绝对不能“每次 Commit 都完整跑一次 Fuzzer”？
+### 4.1 为什么绝对不能每次 Commit 都完整跑一次 Fuzzer？
 现行引擎默认 KVM：实测独占窗口 **7.8 s/exec**，共租窗口 10.9–12.8 s/exec（负载敏感，须附 loadavg；dep2/dep3 campaign 实测口径）。
 - 如果每次 `git commit` 或每个 PR 都从头跑 1,000 轮 Fuzz，单次耗时 **2.2–3.6 小时**（7.8–12.8 s/轮），不仅拖垮开发迭代节奏，而且 **90% 的算力都浪费在重复探索未改动代码的旧路径上**。
 - 因此，工程上必须将 Fuzzer 从“暴力全量工具”改造为 **“Git Diff 驱动 + 黄金语料复用 + 四级漏斗分层”** 的增量体系。
 
 ---
 
-### 4.2 方案一：Git Diff 驱动的靶向路由（Diff-Aware Targeted Fuzzing）
+### 4.2 方案一：Git Diff 驱动的靶向路由
 每次 Commit/PR 触发时，先运行轻量级脚本解析 `git diff --name-only` 与改动的函数名，按改动位置做**三维精准裁剪**：
 
 ```text
@@ -209,22 +201,22 @@ integrity finding 合计 1,300 条 / **165 个独立签名**（20 实例并集�
 
 ---
 
-### 4.3 方案二：四级漏斗式执行金字塔（Tiered Execution Funnel）
+### 4.3 方案二：四级漏斗式执行金字塔
 将模糊测试拆解为四个时间尺度完全不同的层级，让“确定性回归”守住每次 Commit，让“随机探索”留给夜间闲时：
 
 | 层级 | 触发时机 | 执行内容 | QEMU 启动次数 | 总耗时 | 解决什么问题 |
 | :--- | :--- | :--- | :---: | :---: | :--- |
-| **Tier 0：黄金语料打包回放** | **每次 `git commit` / Push** | 不做随机变异！将历史积累并蒸馏后的 `queue/` 精选种子（合并进**同一次** QEMU 引导中顺序执行）+ 已知 Crash/LPE 最小化 PoC 一次性跑完 | **仅 1~2 次** | **< 45 秒** | 用不到 1 分钟的时间瞬间复现历史最高覆盖（~5,800+ fs 函数 / 12,600+ 特征）并拦截全部已知漏洞回退 |
+| **Tier 0：黄金语料打包回放** | **每次 `git commit` / Push** | 不做随机变异！将历史积累并蒸馏后的 `queue/` 精选种子+ 已知 Crash/LPE 最小化 PoC 一次性跑完 | **仅 1~2 次** | **< 45 秒** | 用不到 1 分钟的时间瞬间复现历史最高覆盖（~5,800+ fs 函数 / 12,600+ 特征）并拦截全部已知漏洞回退 |
 | **Tier 1：宿主机/内核内极速 Fuzz** | **PR 涉及解析器逻辑时** | 绕过 QEMU 引导，在宿主机 Rust 测试桩或 `#[ktest]` 内存盘（`Ext2MemoryDisk`）上直接调用挂载/解析函数 | **0 次 (进程内)** | **1 分钟 (跑 10 万次)** | 以 **500K/s** 速度瞬间筛出浅层 `unwrap()`、算术溢出与切片越界 |
-| **Tier 2：热启动增量短跑** | **PR 合并前门禁（命中 `fs/`）** | **绝不从 `seed_0` 重跑！** 直接加载主干持久化的 `queue/` 语料库热启动，結合行级靶向窗口（§4.2）定向跑 15~20 轮变异 | **15~20 次** | **~2–4 分钟（7.8–12.8 s/轮）** | 在已有 ~5,700 函数地板的基础上专门探测 PR 新增分支的语义/权限偏离 |
-| **Tier 3：Nightly 长跑 + 语料蒸馏** | **每日凌晨定时 / 闲时算力** | 全量双维变异长跑 4~8 小时；跑完后使用**集合覆盖算法（Set Cover / `cmin`）**对 `queue/` 去重蒸馏，将新增有效种子提交回仓库黄金语料库 | **500~1000 次** | **4~8 小时（异步）** | 深度挖掘复杂多步漏洞，并持续为 Tier 0/Tier 2 输送高浓缩种子 |
+| **Tier 2：热启动增量短跑** | **PR 合并前门禁** | **绝不从 `seed_0` 重跑！** 直接加载主干持久化的 `queue/` 语料库热启动，結合行级靶向窗口（§4.2）定向跑 15~20 轮变异 | **15~20 次** | **~2–4 分钟（7.8–12.8 s/轮）** | 在已有 ~5,700 函数地板的基础上专门探测 PR 新增分支的语义/权限偏离 |
+| **Tier 3：Nightly 长跑 + 语料蒸馏** | **每日凌晨定时或闲时算力** | 全量双维变异长跑 4~8 小时；跑完后使用**集合覆盖算法（Set Cover / `cmin`）**对 `queue/` 去重蒸馏，将新增有效种子提交回仓库黄金语料库 | **500~1000 次** | **4~8 小时（异步）** | 深度挖掘复杂多步漏洞，并持续为 Tier 0/Tier 2 输送高浓缩种子 |
 
-> **关键增效机制——语料库蒸馏（Corpus Distillation）**：
-> Nightly 任务每天自动运行一次最小覆盖集贪心筛选（Greedy Set Cover），从数百条规模的 `queue/`（dep3 单实例 corpus 均值 145）中蒸馏出能保住历史覆盖的精选种子，打包成 Tier 0 的单次启动批处理脚本——这就是为什么每次 Commit 只需要**一次 QEMU 引导**就能享受到几百小时 Fuzz 积累的覆盖率红利。
+> **语料库蒸馏**：
+> Nightly 任务每天自动运行一次最小覆盖集贪心筛选，从数百条规模的 `queue/`中蒸馏出能保住历史覆盖的精选种子，打包成 Tier 0 的单次启动批处理脚本——这就是为什么每次 Commit 只需要**一次 QEMU 引导**就能享受到几百小时 Fuzz 积累的覆盖率红利。
 
 ---
 
-## 五、 阶段性计划与工程 Todo List（Roadmap）
+## 五、 阶段性计划与工程 Todo List
 
 ### P0：近期计划（1~2 周）—— 增量回归闭环与存量漏洞收口
 - [x] 完成 `asterfuzz` 双维输入（Disk Image + 多角色 Syscall）与 minicov 特征级覆盖闭环（19,997 fs 函数过滤盘、AFL 分桶 novelty、auto-baseline 基线扣除，§3.1）。（第一代 TCG 边位图闭环 `queue=1->11`、`edges=2,678` 已随插件删除。）
