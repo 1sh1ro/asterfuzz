@@ -75,7 +75,7 @@ silently accepted.
 
 ## How this was found
 
-Coverage-guided syscall-sequence fuzzing (LibAFL + a QEMU TCG plugin) against a
+Coverage-guided syscall-sequence fuzzing (LibAFL + guest minicov under KVM) against a
 mounted ext2 image, with a Python model predicting each return value, kept
 honest by a canary of hand-written regression cases.
 

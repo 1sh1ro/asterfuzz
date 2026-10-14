@@ -49,8 +49,8 @@ each read `unwrap()`ed.
 ## Reproduction
 
 Four 8 MiB images, LBA 0 all zero (so `mbr.check_signature()` is false and the
-`parse_gpt` arm is taken), and a `GptHeader` at LBA 1. Booted under QEMU with
-the coverage plugin attached; the guest's answer is the serial log and the
+`parse_gpt` arm is taken), and a `GptHeader` at LBA 1. Booted under QEMU/KVM;
+the guest's answer is the serial log and the
 `isa-debug-exit` status. A clean shutdown is `33` (`ExitCode::Success`,
 `0x10 << 1 | 1`); the panic path is `65` (`ExitCode::Failure`, `0x20 << 1 | 1`).
 
@@ -152,10 +152,9 @@ image, a cable — is fatal instead of recoverable.
 
 ## Notes
 
-Reproduced against the coverage-instrumented Asterinas build the fuzzer drives
-(`-plugin libcov_edge_nogate.so`). The panic is in partition parsing, which runs
-during device init, so it is independent of the coverage plugin and of any
-syscall the fuzzer issues.
+Reproduced against the Asterinas build under QEMU/KVM.
+The panic is in partition parsing, which runs during device init, so it is
+independent of any syscall the fuzzer issues.
 
 The four images and the boot harness are reproducible from this repository; the
 generator writes a `GptHeader` at offset 512 of an otherwise zeroed 8 MiB file.

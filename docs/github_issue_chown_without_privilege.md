@@ -60,7 +60,7 @@ rather than before, a rejected call will still have cleared it.
 
 ## How this was found
 
-Coverage-guided syscall-sequence fuzzing (LibAFL + a QEMU TCG plugin) against a
+Coverage-guided syscall-sequence fuzzing (LibAFL + guest minicov under KVM) against a
 mounted ext2 image, with a Python model predicting each return value. The
 model predicts `EPERM` for an unprivileged `chown`, the guest answered `0`,
 and the difference is recorded under the signature `chown:0:1` in

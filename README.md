@@ -2,7 +2,7 @@
 
 Coverage-guided syscall-sequence fuzzing for the [Asterinas](https://github.com/asterinas/asterinas) kernel.
 
-A test case here is **a syscall, not a byte blob**. A complete seed is an ext2
+A test case here is **a syscall sequence, not a byte blob**. A complete seed is an ext2
 image, mounted, then a sequence of raw syscalls executed against it. The fuzzer
 mutates both dimensions and judges the result on a real QEMU boot.
 
@@ -36,8 +36,12 @@ on top of it.
 
 ## Judgement
 
-Coverage comes from a QEMU TCG plugin writing a 512 KiB edge bitmap to shared
-memory. On top of that, three oracles judge what the kernel *did*, not just
+Coverage comes from guest-internal source-based instrumentation (`minicov`):
+the kernel is built with `--coverage` and prints the coverage buffer pointer
+on normal exit or panic; the engine exports the raw profile via QEMU HMP
+Monitor `memsave` and extracts function and region features using
+`llvm-profdata` (replacing the earlier TCG plugin that never fired under KVM).
+On top of that, three oracles judge what the kernel *did*, not just
 which branches it took:
 
 | Layer | Question | Signal |
@@ -139,8 +143,7 @@ kept in sync by hand.
 
 ## Running it
 
-The engine needs a built Asterinas image, an initramfs carrying `sysexec`, and
-the coverage plugin:
+The engine needs a coverage-instrumented Asterinas image (`--coverage`), an initramfs carrying `sysexec`, and host `llvm-profdata`:
 
 ```sh
 cd engine

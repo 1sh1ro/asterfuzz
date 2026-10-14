@@ -2,7 +2,7 @@
 
 面向 [Asterinas](https://github.com/asterinas/asterinas) 内核的覆盖率引导系统调用序列模糊测试工具。
 
-这里的测试用例是**一个系统调用，而不是一坨字节**。一个完整的种子 = 一个 ext2 镜像，挂载起来，然后对它执行一串系统调用。模糊测试器同时变异这两个维度，并在真实的 QEMU 启动上判定结果。
+这里的测试用例是**一个系统调用序列，而不是一坨字节**。一个完整的种子 = 一个 ext2 镜像，挂载起来，然后对它执行一串系统调用。模糊测试器同时变异这两个维度，并在真实的 QEMU 启动上判定结果。
 
 > 英文版见 [README.md](README.md)
 
@@ -23,7 +23,7 @@ docs/     设计理由、测试实测数据、演进路线图。
 
 ## 判定
 
-覆盖率来自一个 QEMU TCG 插件，它把 512 KiB 的边位图写进共享内存。在这之上，三个 oracle 判定内核*做了什么*，而不只是走了哪些分支：
+覆盖率来自内核原生源级插桩（`minicov`）：内核以 `--coverage` 构建，在正常关机或崩溃退出前向控制台打印覆盖率缓冲区指针；引擎通过 QEMU HMP Monitor 的 `memsave` 导出 profraw blob，并使用 `llvm-profdata` 解码出函数入口与 region 分桶特征（彻底替代了早期无法在 KVM 下运行的 QEMU TCG 插件）。在这之上，三个 oracle 判定内核*做了什么*，而不只是走了哪些分支：
 
 | 层 | 问题 | 信号 |
 |---|---|---|
@@ -78,7 +78,7 @@ L2 是让这个工具不止于"找崩溃"的关键。内核在 Linux 返回 `EPE
 
 ## 运行
 
-引擎需要一份构建好的 Asterinas 镜像、一个携带 `sysexec` 的 initramfs，以及覆盖率插件：
+引擎需要一份以 `--coverage` 插桩构建的 Asterinas 镜像、一个携带 `sysexec` 的 initramfs，以及宿主机上的 `llvm-profdata` 工具：
 
 ```sh
 cd engine

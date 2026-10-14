@@ -17,18 +17,18 @@ Rust 语言原生提供的 **panic 可恢复性（`catch_unwind`）** 是 C 内�
 ```mermaid
 flowchart TB
     subgraph ENGINE["asterafl 引擎 (Rust, LibAFL 0.13)"]
-        SEED[("Hydra 式<br/>路径感知种子")] --> POOL[("语料池<br/>按新边留取")]
+        SEED[("Hydra 式<br/>路径感知种子")] --> POOL[("语料池<br/>按新特征留取")]
         POOL -->|"父本选择（随机）"| MUT["变异器 mutator.rs<br/>程序: 换参/换路径/splice/增删 op<br/>镜像: ext2 字节变异"]
         MUT --> RECON["确定性对账<br/>O_CREAT/O_EXCL 按路径存在性<br/>每个 open 强制 O_NONBLOCK"]
         RECON --> WL["ops.img 负载<br/>≥4 KiB 扇区对齐"]
         MUT -.->|"img=N"| DISK["disk.img 镜像维度"]
     end
 
-    subgraph GUEST["QEMU TCG 全量启动 ~22 s"]
+    subgraph GUEST["QEMU/KVM 启动 (7-12 s)"]
         WL -->|"virtio-blk"| BOOT["Asterinas 内核<br/>[SXBOOT] 后执行 /bin/sysexec"]
         DISK --> BOOT
         BOOT --> CONSOLE["console: [SX n] name r= e=<br/>逐调用返回值"]
-        BOOT -.->|"TCG 插桩"| COV["cov_edge 插件<br/>512 KiB 边表"]
+        BOOT -.->|"minicov 导出"| COV["profraw memsave<br/>llvm-profdata 特征"]
     end
 
     subgraph ORACLE["asterfuzz 判定 (Python)"]
@@ -47,7 +47,7 @@ flowchart TB
         end
     end
 
-    COV -->|"新边 &gt; 0 才留取（确定性）"| POOL
+    COV -->|"新特征 &gt; 0 才留取（确定性）"| POOL
     L1 & L2 & L3 --> FINDINGS[("findings.json<br/>dedup 去重")]
 ```
 
@@ -58,7 +58,7 @@ flowchart TB
 | 父本选择 / 变异算子 / 变异步数 / splice 供体 | 随机（`-seed` 固定，可复现） |
 | 路径名来源 | **确定**——路径池读镜像真实内容（照 Hydra） |
 | `O_CREAT`/`O_EXCL`/`O_NONBLOCK` 对账 | **确定** |
-| 语料留取（`+edges > 0`） | **确定** |
+| 语料留取（`+features > 0`） | **确定** |
 | L2 预期 / L3 比对 | **确定**（`model.py` 逐 op 重放） |
 
 注意 `ops.img` 补齐到 4 KiB 与 `[SXBOOT]` 前 panic 记为启动失败这两处，

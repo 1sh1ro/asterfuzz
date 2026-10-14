@@ -91,7 +91,7 @@ allocate blocks, and mode `3` must actually punch them.
 
 ## How this was found, and a correction
 
-Coverage-guided syscall-sequence fuzzing (LibAFL + a QEMU TCG plugin) against a
+Coverage-guided syscall-sequence fuzzing (LibAFL + guest minicov under KVM) against a
 mounted ext2 image, with a Python model predicting each return value and the
 image remounted afterwards for an integrity comparison. The finding arrived as
 `fallocate:0:22` — the model expected `0` where the guest returned `EINVAL`.
