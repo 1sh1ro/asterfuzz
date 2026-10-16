@@ -111,15 +111,6 @@ Rust 内核把 bug 的主体从内存安全推向语义、持久化与可用性�
 “36.9%” 是在所有fs相关代码的基数上算的；实际上，**可达面达48.9%**——其余 26% 的行没有镜像/模板/挂载入口，
 是未来的todo，不是fuzzer 探索失败。
 
-**dep3：新 oracle 首场 1h campaign**：
-
-| 口径 | keep on（10 实例均值） | keep off（10 实例均值） | 配对差 |
-| :--- | :--- | :--- | :--- |
-| corpus | 145.5 | 110.4 | **+35.1（10/10 对）** |
-| 去重 findings（签名数/实例） | 75.0 | 62.5 | +12.5（8/10） |
-| `fuzzer_added` 函数 | 1,090 | 1,087 | ≈0 |
-| `fuzzer_added` 特征 | 5,735 | 5,756 | ≈0 |
-| 单实例最好 `functions_covered` | 5,861 | 5,855 | — |
 
 
 
@@ -197,7 +188,7 @@ Rust 内核把 bug 的主体从内存安全推向语义、持久化与可用性�
 | 层级 | 触发时机 | 执行内容 | QEMU 启动次数 | 总耗时 | 解决什么问题 |
 | :--- | :--- | :--- | :---: | :---: | :--- |
 | **Tier 0：黄金语料打包回放** | **每次 `git commit` / Push** | 不做随机变异！将历史积累并蒸馏后的 `queue/` 精选种子+ 已知 Crash/LPE 最小化 PoC 一次性跑完 | **仅 1~2 次** | **< 45 秒** | 用不到 1 分钟的时间瞬间复现历史最高覆盖（~5,800+ fs 函数 / 12,600+ 特征）并拦截全部已知漏洞回退 |
-| **Tier 1：宿主机/内核内极速 Fuzz** | **PR 涉及解析器逻辑时** | 绕过 QEMU 引导，在宿主机 Rust 测试桩或 `#[ktest]` 内存盘（`Ext2MemoryDisk`）上直接调用挂载/解析函数 | **0 次 (进程内)** | **1 分钟 (跑 10 万次)** | 以 **500K/s** 速度瞬间筛出浅层 `unwrap()`、算术溢出与切片越界 |
+| **Tier 1：宿主机/内核内极速 Fuzz** | **PR 涉及解析器逻辑时** | 绕过 QEMU 引导，在宿主机 Rust 测试桩或 `#[ktest]` 内存盘上直接调用挂载/解析函数 | **0 次 (进程内)** | **1 分钟 (跑 10 万次)** | 以 **500K/s** 速度瞬间筛出浅层 `unwrap()`、算术溢出与切片越界 |
 | **Tier 2：热启动增量短跑** | **PR 合并前门禁** | **绝不从 `seed_0` 重跑！** 直接加载主干持久化的 `queue/` 语料库热启动，結合行级靶向窗口（§4.2）定向跑 15~20 轮变异 | **15~20 次** | **~2–4 分钟（7.8–12.8 s/轮）** | 在已有 ~5,700 函数地板的基础上专门探测 PR 新增分支的语义/权限偏离 |
 | **Tier 3：Nightly 长跑 + 语料蒸馏** | **每日凌晨定时或闲时算力** | 全量双维变异长跑 4~8 小时；跑完后使用**集合覆盖算法（Set Cover / `cmin`）**对 `queue/` 去重蒸馏，将新增有效种子提交回仓库黄金语料库 | **500~1000 次** | **4~8 小时（异步）** | 深度挖掘复杂多步漏洞，并持续为 Tier 0/Tier 2 输送高浓缩种子 |
 
@@ -213,21 +204,18 @@ Rust 内核把 bug 的主体从内存安全推向语义、持久化与可用性�
 - [x] 深度专项闭环：四墙诊断 → S1 修复 → xattr 补齐 + 深度镜像池 → arm E 实测 ext2 未覆盖 1,375→879（−36%）、xattr.rs 87.7%、单实例最好 5,849 函数；语义模型补全 + shadow replay，dep3 首场 1h 验证。
 - [x] 修复 L2/L3 Oracle 误报，实现基线轮 0 误报并自动检出 `chown/chmod/utimensat/link` 越权。
 - [ ] **实现 Tier 0 黄金语料打包器**：将蒸馏后的 `queue/` 精选种子合并为单次 QEMU 启动的批处理回归脚本，把整库覆盖率回归压缩到一分钟内完成。
-- [ ] **实现语料库最小化工具 (`asterfuzz cmin`)**：记录每个 `queue/` 种子命中的函数/特征集合，按贪心集合覆盖自动剔除冗余种子。
-- [ ] **提交存量漏洞修复 PR**：优先推动已整理的 VFS 权限检查缺失（`chmod/chown/utimensat` 属主校验）与 `ext2/exFAT` Panic 修复 PR。
+- [ ] **实现语料库最小化工具**：记录每个 `queue/` 种子命中的函数/特征集合，按贪心集合覆盖自动剔除冗余种子。
+- [ ] **提交存量漏洞修复 PR**：优先推动已整理的 VFS 权限检查缺失与 `ext2/exFAT` Panic 修复 PR。
 
 ### P1：中期计划（3~6 周）—— Diff 感知路由、快照加速与多文件系统扩展
-- [ ] **实现 `diff_router.py`（Git Diff 靶向模式）**：自动解析 `git diff` 改动符号，按行级归因生成靶向覆盖窗口（§4.2）并自动调整维度 A / 维度 B 变异权重。
-- [ ] **接入 QEMU `savevm/loadvm` 快照执行器**：跳过 OVMF + GRUB + 内核冷启动。
-- [ ] **将 `syz` 裸系统调用注入器合入 syscall 程序层（`oracle/generator.py` + `oracle/program.py`）**：新增 `syz_raw` 操作类型，使 Fuzzer 在变异 VFS 操作的同时能混合注入裸 syscall，统一覆盖 glibc 拦截层之下的内核入口。
-- [ ] **扩展 exFAT 与 OverlayFS 双维变异表**：在 `asterfuzz/fuzzer.py` 中接入 exFAT BootSector/FAT 链结构化算子（自动重算 Boot Checksum）及 OverlayFS 上下层切换算子。
-- [ ] **补齐 syscall 入口缺口五族**：模板表 + 模型语义，套路同深度专项（`docs/DEPTH_PLAN.md` S1）。依据：`fs/vfs/` 层 3,836 行仅覆盖 48.4%，其中 **inotify.rs 331 行 0%**（无 inotify_init/add_watch 模板）、**range_lock 311 行 3.8%**（无 `fcntl(F_SETLK)` 模板）、**notify/mod.rs 138 行**（fsnotify 后端钩子，同族）——合计 ~780 行属”零入口、零覆盖”，每族都是从 0 起步的现成矿。
+- [ ] **实现 `diff_router.py`**：自动解析 `git diff` 改动符号，按行级归因生成靶向覆盖窗口（§4.2）并自动调整维度 A / 维度 B 变异权重。
+- [ ] **将 `syz` 裸系统调用注入器合入 syscall 程序层**：新增 `syz_raw` 操作类型，使 Fuzzer 在变异 VFS 操作的同时能混合注入裸 syscall，统一覆盖 glibc 拦截层之下的内核入口。
+- [ ] **扩展 exFAT 与 OverlayFS 双维变异表**：在 `asterfuzz/fuzzer.py` 中接入 exFAT BootSector/FAT 链结构化算子及 OverlayFS 上下层切换算子。
+- [ ] **补齐 syscall 入口缺口**：模板表 + 模型语义，套路同深度专项。依据：`fs/vfs/` 层 3,836 行仅覆盖 48.4%，其中 **inotify.rs 331 行 0%**（无 inotify_init/add_watch 模板）、**range_lock 311 行 3.8%**、**notify/mod.rs 138 行**——合计 ~780 行属”零入口、零覆盖”，每族都是从 0 起步的现成矿。
 - [ ] **VFS 核心深路径形状强化**：`path/mod.rs` 剩 239 行、`path/resolver.rs` 177 行、`path/dentry.rs` 195 行、`fs_apis/inode.rs` 151 行未覆盖——需要更刁的形状：40 跳上限的 symlink 链、超长组件名、跨挂载点解析、dentry 重验证路径。
-- [ ] **L3 read-back 内容对账**：L3 现在只对账 `ls -laR` 能给的存在性、模式位和大小，文件内容不对账，“写进错的块但大小正常”的静默数据损坏不可见。补法：remount 后读取全部文件内容与模型比对，程序写入的字节是自构造的，模型知道正确答案。
-- [ ] **L4 资源 oracle**：RAII 消灭了机械内存泄漏，但错误路径的逻辑泄漏——块或 inode 只增不减——仍在且无任何记账。补法：重挂载后读镜像超级块的 free blocks/free inodes 与模型对账。
+- [ ] **补充资源 oracle**：RAII 消灭了机械内存泄漏，但错误路径的逻辑泄漏——块或 inode 只增不减——仍在且无任何记账。需要重挂载后读镜像超级块的 free blocks/free inodes 与模型对账。
 
 ### P2：远期计划（7~12 周）—— CI/CD 落地
 - [ ] **构建内核内 `#[ktest]` + Mock BlockDevice 极速 Fuzz 层（Tier 1）**：实现不启动 QEMU 的亚毫秒级文件系统解析器 Fuzz。
 - [ ] **对接 GitHub Actions 分层流水线**：落地 Commit 级 Tier 0（<1 分钟语料回放）、PR 级 Tier 2（Diff 靶向热启动短跑）与每日定时 Tier 3（Nightly 长跑 + 自动蒸馏入库）。
-- [ ] **覆盖积压的逐签名归因**：遗留 32 个保留 L2 签名 + 21 个 shadow 支持的 integrity 签名，dep3 又新增 165 个 shadow 签名（§3.1），明确候选含 `lseek SEEK_DATA/SEEK_HOLE` 应答 EINVAL（Linux 为 ENXIO）、`mknodat S_IFLNK` 应答 EPERM（Linux 为 EINVAL）、`ftruncate` 大长度的 EFBIG 上限未定性，以及  `setresuid` 模型缺陷。
 - [ ] **crash consistency 断电**：现 harness 是 sync→umount→remount，从不模拟掉电；ext2 无日志，掉电一致性是独立的一类，Hydra 的 SymC3 专做此口径。需要写序列加模拟 power-cut 的镜像快照，工程量最大，排 P2。
