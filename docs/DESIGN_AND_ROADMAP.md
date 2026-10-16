@@ -8,17 +8,17 @@
 ### 1.1 Hydra（SOSP'19）：可扩展的多维变异 + 语义检查框架
 Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framework*, SOSP 2019）与 Janus 同组，在其 LKL/AFL 底座上把文件系统模糊测试从“找内存破坏”推广到“找语义漏洞”：输入维度可扩展，检查器维度可插拔。核心组件：
 
-1. **元数据变异器**：元数据包括文件属性，inode等信息，仅占镜像约 1%，输入空间被压缩为纯元数据缓冲区，在其上应用常规 AFL 式变异如位翻转、算术、havoc；校验和重算使变异镜像可以成功mount。AFL 把“元数据 blob + syscall 日志”当作单个扁平 testcase 变异，执行前解压回完整镜像。
+1. **元数据变异器**：元数据包括文件属性，inode等信息，仅占镜像约 1%，输入空间被压缩为纯元数据缓冲区，在其上应用常规 AFL 式变异如位翻转、算术、havoc；校验和重算使变异镜像可以成功mount。AFL 把“元数据 blob + syscall 日志”当作单个扁平 testcase 变异，执行前展开或重建为完整磁盘镜像。
 2. **类型感知的 syscall 变异器**：用文件系统工具`istat`离线解析当前镜像得到 FileObject 清单如路径、类型、xattr等，变异器据此取路径生成 image-aware 序列；
 3. **边覆盖率反馈引擎**：完整保留 AFL 的反馈回路。
 4. **联合语义检查器**：突破传统 Fuzzer“只看内核是否 Crash”的局限，联合运行 Crash Checker、Error Code Checker，对比返回码与 POSIX 规范以及 Mount Consistency Checker，重挂载后校验持久化状态；另附自研崩溃一致性检查器 SymC3。
 
 
 ### 1.2 为什么不能把 Hydra / Janus 直接搬到星绽 OS？
-在将上述学术工作迁移到星绽 OS 时，面临五个核心问题：
+在将上述学术工作迁移到星绽 OS 时，面临四个核心挑战：
 1. **无 LKL 用户态库**：Hydra 和 Janus 强依赖 LKL，将 Linux C 内核编译为用户态动态库以实现毫秒级进程内调用。而 Asterinas 是用 Rust 编写的 **Framekernel（帧内核）**，强依赖硬件页表、中断与 `ostd` 底层抽象，只能在真实虚拟机（QEMU/OVMF）中引导运行。
 2. **无 `/sys/kernel/debug/kcov` 接口**：Linux Fuzzer如 Syzkaller通过 `ioctl(KCOV_ENABLE)` 采集单线程内核覆盖率（Janus/Hydra 走的是 LKL 插桩 + AFL 位图）；Asterinas 没有 `kcov` 子系统。虽然 `cargo osdk build --coverage` 支持 `minicov`，但 `minicov` 必须在内核**正常关机**时才能通过串口导出 `.profraw`——一旦测试用例触发内核 Panic 或死锁挂起，当轮覆盖率数据即刻丢失。
-3. **Rust 内核的 bug 类别与 Linux 根本不同**：UAF、越界、类型混淆这类内存安全 bug 在文件系统层被安全 Rust 结构性排除。实测 `kernel/core/src/fs` 共 54,080 行，0 处 unsafe，残留的内存风险集中在 ostd 硬件层。Janus 赖以产出的“内存破坏→crash”路线因此失效，但 bug 不是变少而是**类别迁移**：panic 类可用性的bug变多，fs 层约 1,100 个 panic 位点，含 549 个 unwrap、97 个 expect、440 个 assert! 和 23 个显式 panic，被非法状态击中即整机 panic，#3866 即此类；release 构建下算术溢出静默回绕，既不 crash 也不报错；语义与持久化类成为 bug 主体。因此 asterfuzz 的主力 oracle 是 L2 errno 语义差分与 L3 重挂载持久化——Hydra 三个 checker 中失效的只有 crash checker，另两个在 Rust 内核上反而更重要。
+3. **Rust 内核的 bug 类别与 Linux 根本不同**：UAF、越界、类型混淆这类内存安全 bug 在文件系统层被安全 Rust 结构性排除。实测 `kernel/core/src/fs` 共 54,080 行，0 处 unsafe，残留的内存风险集中在 ostd 硬件层。Janus 赖以产出的“内存破坏→crash”路线因此失效，但 bug 不是变少而是**类别迁移**：panic 类可用性的bug变多，fs 层约 1,100 个 panic 位点，含 549 个 unwrap、97 个 expect、440 个 assert! 和 23 个显式 panic，被非法状态击中即整机 panic，#3866 即此类；release 构建下算术溢出静默回绕，既不 crash 也不报错；语义与持久化类成为 bug 主体。因此 asterfuzz 的主力 oracle 是 L2 errno 语义差分与 L3 重挂载持久化——Crash Checker 的传统作用有所弱化，但仍负责检测 panic 和 hang；另两个 checker 在 Rust 内核上反而更重要。
 4. **单 UID 盲区**：传统 FS Fuzzer 以 root 跑全部调用，永远不触发 `EPERM`/`EACCES` 的 DAC 检查，权限逻辑漏洞全部漏掉。
 
 
@@ -125,7 +125,7 @@ Rust 内核把 bug 的主体从内存安全推向语义、持久化与可用性�
 2. **`ext2` 块分配器 `alloc_blocks` 超级块与块组数量失配 `unwrap()` Panic**
    - **触发机制**：畸形镜像篡改 `s_blocks_count` 与块组描述符边界，写入文件分配新块时触发越界 `unwrap()`。
    - **状态**：未在本仓库复现。
-3. **`exFAT` FAT 簇链环路导致 100% CPU 永久死锁（Hang）**
+3. **`exFAT` FAT 簇链环路导致持续性挂起（Hang）或死循环，CPU 占用率达 100%**
    - **触发机制**：磁盘 FAT 表存在 `Cluster A -> Cluster B -> Cluster A` 环路时，`count_clusters` 无最大簇数上限校验，挂载或遍历时内核陷入死循环无法响应中断。
    - **状态**：本 harness 无法触达（仅构造 ext2 镜像，模型无 exFAT handler）。
 4. **`exFAT` 零簇目录链 `unwrap()` Panic** 与 **卸载脏簇刷回 Panic**。
@@ -158,7 +158,7 @@ Rust 内核把 bug 的主体从内存安全推向语义、持久化与可用性�
 ---
 
 ### 4.2 方案一：Git Diff 驱动的靶向路由
-每次 Commit/PR 触发时，先运行轻量级脚本解析 `git diff --name-only` 与改动的函数名，按改动位置做**三维精准裁剪**：
+每次 Commit/PR 触发时，先运行轻量级脚本解析 `git diff --name-only` 与改动的函数名，按改动位置划分**三类靶向测试策略**：
 
 ```text
                         git commit / PR Diff
@@ -174,7 +174,7 @@ Rust 内核把 bug 的主体从内存安全推向语义、持久化与可用性�
 
 1. **行级归因驱动的靶向覆盖窗口**：
    - 若本次 Commit 只修改了 `ext2/inode.rs` 中的 4 个函数，脚本从 `llvm-cov` 行级报表提取这 4 个函数及其调用邻域的文件/行区间，把引擎的 novelty 判据过滤到该子集。
-   - **效果**：反馈信号**只对踏入本次改动代码区的输入敏感**。没有触达改动代码的变异不会污染 `queue/`，使变异算力 100% 聚焦在新增/修改的代码分支上。
+   - **效果**：以变更代码区域的增量覆盖作为 novelty 判据，使语料保留与反馈重点聚焦于变更代码。未触达该区域的变异不会因区域外的新覆盖而进入 `queue/`。
 2. **按改动文件自动切换变异维度配比**：
    - 修改 `super_block.rs / block_group.rs / indirect.rs` → 开启 **Image-Heavy 模式**（80% 镜像 `struct_pokes` + 固定轻量挂载读写脚本）；
    - 修改 `vfs/path.rs / inode.rs / permission` → 开启 **Syscall-Only 模式**（镜像固定为干净 `seed_ext2.img`，100% 变异多角色 Syscall 序列，省去镜像拷贝与挂载失败损耗）；
@@ -211,7 +211,7 @@ Rust 内核把 bug 的主体从内存安全推向语义、持久化与可用性�
 - [ ] **实现 `diff_router.py`**：自动解析 `git diff` 改动符号，按行级归因生成靶向覆盖窗口（§4.2）并自动调整维度 A / 维度 B 变异权重。
 - [ ] **将 `syz` 裸系统调用注入器合入 syscall 程序层**：新增 `syz_raw` 操作类型，使 Fuzzer 在变异 VFS 操作的同时能混合注入裸 syscall，统一覆盖 glibc 拦截层之下的内核入口。
 - [ ] **扩展 exFAT 与 OverlayFS 双维变异表**：在 `asterfuzz/fuzzer.py` 中接入 exFAT BootSector/FAT 链结构化算子及 OverlayFS 上下层切换算子。
-- [ ] **补齐 syscall 入口缺口**：模板表 + 模型语义，套路同深度专项。依据：`fs/vfs/` 层 3,836 行仅覆盖 48.4%，其中 **inotify.rs 331 行 0%**（无 inotify_init/add_watch 模板）、**range_lock 311 行 3.8%**、**notify/mod.rs 138 行**——合计 ~780 行属”零入口、零覆盖”，每族都是从 0 起步的现成矿。
+- [ ] **补齐 syscall 入口缺口**：模板表 + 模型语义，套路同深度专项。依据：`fs/vfs/` 层 3,836 行仅覆盖 48.4%，其中 **inotify.rs 331 行 0%**（无 inotify_init/add_watch 模板）、**range_lock 311 行 3.8%**、**notify/mod.rs 138 行**——合计约 780 行属于缺乏充分测试入口、覆盖率极低的代码区域，是后续补充模板与模型语义的重点。
 - [ ] **VFS 核心深路径形状强化**：`path/mod.rs` 剩 239 行、`path/resolver.rs` 177 行、`path/dentry.rs` 195 行、`fs_apis/inode.rs` 151 行未覆盖——需要更刁的形状：40 跳上限的 symlink 链、超长组件名、跨挂载点解析、dentry 重验证路径。
 - [ ] **补充资源 oracle**：RAII 消灭了机械内存泄漏，但错误路径的逻辑泄漏——块或 inode 只增不减——仍在且无任何记账。需要重挂载后读镜像超级块的 free blocks/free inodes 与模型对账。
 
