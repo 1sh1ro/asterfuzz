@@ -154,9 +154,36 @@ def parse_ls(console: str, begin: str = "[LS_START]", end: str = "[LS_END]") -> 
 L3_SIZE_TOLERANCE = 512  # one block; anything larger hides wrong-length writes
 
 
+def parse_md5(console: str, begin: str, end: str) -> dict:
+    """Parse `md5sum` output between two markers into {abs_path: hex}.
+
+    `find -exec md5sum` prints one line per regular file,
+        <32 hex>  /mnt/d1/x
+    with two spaces separating the digest from a path that may itself
+    contain spaces, so the split is on the first run of whitespace and the
+    path is whatever remains, verbatim. Paths are normalised to the same
+    absolute form parse_ls produces (mount point stripped), so the two
+    views of the same file can be joined on a key.
+    """
+    out = {}
+    if begin not in console:
+        return out
+    body = console.split(begin, 1)[1].split(end, 1)[0]
+    for line in body.splitlines():
+        line = line.strip()
+        if not line or len(line) < 34 or line[32] != " ":
+            continue
+        digest, path = line[:32], line[33:].lstrip()
+        if not path.startswith("/mnt"):
+            continue
+        rel = path[len("/mnt"):].rstrip() or "/"
+        out[("/" + rel).replace("//", "/")] = digest.lower()
+    return out
+
+
 def check(console: str, ops, model_replay, strict_image: bool,
           dur: float | None = None, timeout_s: int | None = None,
-          timed_out: bool = False) -> dict:
+          timed_out: bool = False, base_image: bytes | None = None) -> dict:
     """Returns findings + per-op verdicts.
 
     strict_image: True when the guest mounted a filesystem the symbolic model
@@ -308,6 +335,167 @@ def check(console: str, ops, model_replay, strict_image: bool,
                        + "; ".join(lost[:6])
                        + ("; ..." if len(lost) > 6 else ""))})
 
+    # L3 read-back: file contents, not just the tree. The listing above can
+    # only say a path exists and how long it is, so a write that landed in
+    # the wrong block -- or a mutator's byte flip that survived the sync --
+    # reads as "persisted fine" to every check so far. The pre-op md5 walk
+    # and the post-remount md5 walk give the kernel's own before/after view
+    # of every regular file's bytes.
+    #
+    # Sound on any fixture, model-free in the same way the preservation
+    # check is: paths the program did not successfully write to must carry
+    # byte-identical contents across the program. A file the program did
+    # write is excluded (its bytes are expected to differ); a file that
+    # disappeared is the tree check's job, not this one.
+    content_mism = []
+    if (not hung and not crashed and "[CT0_START]" in console
+            and "[CT_START]" in console):
+        pre_ct = parse_md5(console, "[CT0_START]", "[CT0_END]")
+        post_ct = parse_md5(console, "[CT_START]", "[CT_END]")
+        # Which paths the program can plausibly have written: every STRING
+        # variable is a name it may have opened or created, and a write
+        # through a descriptor names its file indirectly, so the exclusion
+        # has to be at least this wide. An over-wide exclusion can only miss
+        # findings, never manufacture one.
+        writable = {"/" + canon(v.as_str() or "") for v in prog.variables
+                    if v.type == STRING}
+        # Two ends for the untouched files. Within one boot, pre vs post
+        # catches the kernel losing a file it listed itself. Against the
+        # fixture, served vs fixture bytes catches a corrupt image: a
+        # mutator's flip in a data block is served identically before and
+        # after the program, so only the fixture comparison can see it.
+        # The fixture is also what the model parsed, so this is the
+        # model-derived expectation, not a second opinion.
+        from .imageread import Reader
+        fixture = Reader(base_image) if base_image is not None else None
+        import hashlib as _hashlib
+        for path_, digest in pre_ct.items():
+            if path_ in writable or path_ not in post_ct:
+                continue
+            if post_ct[path_] != digest:
+                content_mism.append(f"content {path_}: {digest[:8]}.. != "
+                                   f"{post_ct[path_][:8]}..")
+                continue
+            if fixture is not None:
+                try:
+                    want = _hashlib.md5(fixture.read_file(
+                        path_.lstrip("/"))).hexdigest()
+                except ValueError:
+                    continue       # not model-readable: no expectation
+                if post_ct[path_] != want:
+                    content_mism.append(
+                        f"fixture {path_}: served {post_ct[path_][:8]}.., "
+                        f"fixture has {want[:8]}..")
+    if content_mism:
+        findings.append({
+            "kind": "integrity", "layer": "L3",
+            "dedup": "content:" + _digest(content_mism),
+            "detail": (f"{len(content_mism)} file(s) the program never wrote "
+                       f"changed content across the program: "
+                       + "; ".join(content_mism[:6])
+                       + ("; ..." if len(content_mism) > 6 else ""))})
+
+    # L3 read-back, written half: did the bytes the program wrote actually
+    # reach the disk? The model replays the program's write effects onto the
+    # pre-image (expect.Expected), the guest's own post-remount md5sum walk
+    # supplies what the kernel serves, and the two digests must agree. This
+    # is the check that catches a write the kernel acknowledged and then
+    # dropped: the size is right (the tree check passes), the bytes are not.
+    if (not hung and not crashed and "[CT_START]" in console
+            and strict_image and base_image is not None):
+        from .expect import Expected, buffer_of
+        from .program import STRING as _STRING
+        exp = Expected(base_image)
+        # fd number -> path, from the model's own descriptor bookkeeping:
+        # walk the ops in order, following open/close exactly as the guest
+        # did, so write(fd) lands on the file that fd named at that moment.
+        fdmap = {}          # fd number -> absolute path
+        pos = {}            # fd number -> model's file position
+        wrote = set()
+        varval = [int.from_bytes(v.value or b"", "little")
+                  for v in prog.variables]
+        for i, sc in enumerate(ops):
+            row = trace[i]
+            if row is None:
+                break
+            name = sc.name
+            ok = row["errno"] == 0
+            # The guest's executor stores a call's return value into the
+            # variable ret_index names before anything else runs, so the
+            # walk mirrors that first -- a write names its fd through a
+            # variable, and the number in it is openat's return.
+            if ok and sc.ret_index >= 0 and sc.ret_index < len(varval):
+                varval[sc.ret_index] = row["ret"]
+            if name == "openat" and ok:
+                pth = None
+                if len(sc.args) > 1 and sc.args[1].is_variable:
+                    j = sc.args[1].index
+                    if 0 <= j < len(prog.variables) \
+                            and prog.variables[j].type == _STRING:
+                        pth = "/" + (prog.variables[j].as_str() or "").lstrip("/")
+                fdno = row["ret"]
+                if pth is not None and fdno >= 0:
+                    fdmap[fdno] = pth
+                    pos[fdno] = 0
+                    # O_TRUNC empties the file at open, before any write:
+                    # a rewrite that shrinks the file keeps the old tail in
+                    # the expectation otherwise, and the served bytes then
+                    # differ from a fiction we wrote ourselves.
+                    flags = sc.args[2].value if len(sc.args) > 2 \
+                        and not sc.args[2].is_variable else 0
+                    if flags & 0o1000:            # O_TRUNC
+                        exp.note_truncate(pth, 0)
+                    exp.note_open(pth)
+            elif name in ("close",) and ok:
+                fdno = varval[sc.args[0].index] \
+                    if sc.args and sc.args[0].is_variable \
+                    and 0 <= sc.args[0].index < len(varval) else None
+                fdmap.pop(fdno, None)
+                pos.pop(fdno, None)
+            elif name in ("write", "writev", "pwrite64", "pwritev") and ok:
+                fdno = varval[sc.args[0].index] \
+                    if sc.args and sc.args[0].is_variable \
+                    and 0 <= sc.args[0].index < len(varval) else None
+                pth = fdmap.get(fdno)
+                if pth is None:
+                    continue
+                off = 0
+                if name in ("pwrite64", "pwritev") and len(sc.args) > 3:
+                    a = sc.args[3]
+                    off = (a.value - (1 << 64) if getattr(a, "value", 0) >= (1 << 63)
+                           else getattr(a, "value", 0)) if not a.is_variable else 0
+                buf = buffer_of(prog, sc.args[1]) if len(sc.args) > 1 else b""
+                n = row["ret"]
+                if name == "write" and 0 < n <= len(buf):
+                    exp.note_write(pth, buf[:n], pos.get(fdno, 0) + off)
+                    pos[fdno] = pos.get(fdno, 0) + n
+                    wrote.add(pth)
+        want = {"v": None}
+        for pth in sorted(wrote):
+            d = exp.digest(pth)
+            if d is None:
+                continue
+            got = parse_md5(console, "[CT_START]", "[CT_END]").get(pth)
+            if got is None:
+                continue       # file vanished: the tree check owns that
+            if got != d:
+                content_mism.append(
+                    f"readback {pth}: served {got[:8]}.., model says {d[:8]}..")
+        # Split by which half produced the mismatch: entries that begin
+        # "fixture " came from the untouched-file walk above, entries that
+        # begin "readback " from the written-file comparison, so each half
+        # keeps its own finding and dedup key.
+        rb = [m for m in content_mism if m.startswith("readback ")]
+        if rb:
+            findings.append({
+                "kind": "integrity", "layer": "L3",
+                "dedup": "readback:" + _digest(rb),
+                "detail": (f"{len(rb)} written file(s) whose bytes "
+                           f"the kernel served after the remount differ from "
+                           f"what the model's own write bookkeeping says: "
+                           + "; ".join(rb[:6])
+                           + ("; ..." if len(rb) > 6 else ""))})
+
     # L3: persistence/integrity — compare the remounted tree with the tree
     # the program should have produced. Two sources for "should": the model's
     # own replay when it never desynced from the kernel, and, past a
@@ -373,7 +561,7 @@ def check(console: str, ops, model_replay, strict_image: bool,
                          "shadow": shadowed})
 
     return {"findings": findings, "matrix_divergences": n_matrix,
-            "integrity_mismatches": len(mism),
+            "integrity_mismatches": len(mism) + len(content_mism),
             "l2_skipped": not strict_image,
             "l2_desynced_at": stop_at if stop_at >= 0 else None,
             "executed_all": executor_reached_end(console),
