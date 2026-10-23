@@ -93,6 +93,13 @@ NR = {
     "utimensat": 280, "futimesat": 261, "utimes": 235, "utime": 132,
     "statx": 332, "fstatat": 262, "faccessat": 269, "faccessat2": 439,
     "flock": 73, "fcntl": 72, "ioctl": 16, "dup": 32, "dup3": 292,
+    "inotify_init": 253, "inotify_add_watch": 254, "inotify_rm_watch": 255,
+    "inotify_init1": 294,
+    # the raw injector: numbers with no glibc wrapper, reached directly
+    # (DESIGN_AND_ROADMAP's syz_raw). ioprio_get 252 is in the dispatch table
+    # and absent from glibc; move_mount 429 / listmount 458 are newer than
+    # this box's glibc headers. The template issues them as-is.
+    "ioprio_get": 252, "move_mount": 429, "listmount": 458,
     "chdir": 80, "fchdir": 81, "getcwd": 79,
     # xattr
     "setxattr": 188, "lsetxattr": 189, "fsetxattr": 190,
@@ -168,6 +175,30 @@ FACCESSAT2_FLAGS = [("AT_EACCESS", 0x200), ("AT_SYMLINK_NOFOLLOW", 0x100),
 # has no attributes at all, which is a distinct and reachable path.
 XATTR_FLAGS = [("none", 0), ("XATTR_CREATE", 1), ("XATTR_REPLACE", 2)]
 
+# inotify_add_watch's mask: the events a watch can ask for (InotifyEvents
+# bits in vfs/notify/inotify.rs). All are legal alone; MASK_ADD (0x80000000)
+# plus MASK_CREATE (0x1000000) together is the EINVAL the kernel checks
+# before touching the path, so the pair stays reachable as a draw.
+INOTIFY_EVENTS = [
+    ("ACCESS", 0x1), ("MODIFY", 0x2), ("ATTRIB", 0x4), ("CLOSE_WRITE", 0x8),
+    ("CLOSE_NOWRITE", 0x10), ("OPEN", 0x20), ("MOVED_FROM", 0x40),
+    ("MOVED_TO", 0x80), ("CREATE", 0x100), ("DELETE", 0x200),
+    ("DELETE_SELF", 0x400), ("MOVE_SELF", 0x800),
+    ("ISDIR", 0x40000000),
+]
+INOTIFY_MASK = INOTIFY_EVENTS + [
+    ("MASK_ADD", 0x80000000),
+    ("MASK_CREATE|MASK_ADD", 0x8000000 | 0x100 | 0x80000000),
+    ("ONDIREVERY", 0x4000000),
+]
+
+# fcntl lock types (fcntl.rs: F_RDLCK 1, F_WRLCK 2, F_UNLCK 3; getlk rejects
+# UNLOCK outright, which is why it stays a draw).
+FLOCK_TYPE = [("F_RDLCK", 1), ("F_WRLCK", 2), ("F_UNLCK", 3)]
+
+# The lock commands the struct-flock template draws its cmd from.
+FCNTL_LOCK_CMDS = [("F_GETLK", 5), ("F_SETLK", 6), ("F_SETLKW", 7)]
+
 # The twelve permission bits Hydra selects over (`mode_options[12]` upstream).
 MODE_BITS = [0o4000, 0o2000, 0o1000, 0o400, 0o200, 0o100,
              0o040, 0o020, 0o010, 0o004, 0o002, 0o001]
@@ -223,6 +254,9 @@ _TABLES = {
     "UTIME_FLAGS": UTIME_FLAGS, "MKNOD_MODE": MKNOD_MODE,
     "FACCESSAT2_FLAGS": FACCESSAT2_FLAGS,
     "XATTR_FLAGS": XATTR_FLAGS,
+    "INOTIFY_MASK": INOTIFY_MASK,
+    "FLOCK_TYPE": FLOCK_TYPE,
+    "FCNTL_LOCK_CMDS": FCNTL_LOCK_CMDS,
 }
 
 
@@ -230,9 +264,13 @@ class SyscallSpec:
     __slots__ = ("name", "nr", "args", "ret", "role", "namespace", "note")
 
     def __init__(self, name, args, ret="status", role=True, namespace=False,
-                 note=""):
+                 note="", nr=None):
         self.name = name
-        self.nr = NR[name]
+        # Some templates share a kernel number: the fcntl_* family is one
+        # syscall (72) whose second argument picks the command. The alias
+        # templates carry that number explicitly instead of pretending NR
+        # has an entry per command.
+        self.nr = NR[name] if nr is None else nr
         self.args = args
         self.ret = ret          # fd_file | fd_dir | fd_any | count | off | status
         self.role = role        # may this op change the acting uid?
@@ -349,6 +387,61 @@ _add(_sc("faccessat2", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
                         ArgSpec("mode", "TABLE", table="ACCESS_MODE"),
                         ArgSpec("flags", "TABLE", table="FACCESSAT2_FLAGS")]))
 _add(_sc("flock", [ArgSpec("fd", "FD_ANY"), ArgSpec("operation", "LEN")]))
+
+# syz_raw: the injector itself. Six raw register words, no type knowledge --
+# that is the point (DESIGN_AND_ROADMAP: penetrate the libc wrapper layer).
+# The named families stay first-class; this is the escape hatch a mutation
+# can aim at any dispatched number with.
+_add(_sc("ioprio_get", [ArgSpec("which", "LEN"), ArgSpec("who", "LEN")]))
+_add(_sc("move_mount", [ArgSpec("from_dirfd", "LEN"), ArgSpec("from_path", "LEN"),
+                        ArgSpec("to_dirfd", "LEN"), ArgSpec("to_path", "LEN"),
+                        ArgSpec("flags", "LEN")]))
+_add(_sc("listmount", [ArgSpec("ls_id", "LEN"), ArgSpec("buf", "BUF"),
+                       ArgSpec("count", "LEN"), ArgSpec("flags", "LEN")],
+                 ret="count"))
+
+# inotify and the fcntl range-lock family ---------------------------------------
+# Two syscall entry families the depth campaigns never touched: inotify
+# (253/254/255/294 in x86.rs) and fcntl's lock commands (F_GETLK 5, F_SETLK 6,
+# F_SETLKW 7 over a `struct flock` pointer). inotify reacts to a watch being
+# set and a name being created under it, so its template pairs the calls; the
+# lock family reacts to the flock struct's three fields (l_type, l_whence,
+# l_start/l_len), so its template writes the struct bytes it passes. Both are
+# raw-syscall shapes: sysexec issues the numbers directly.
+_add(_sc("inotify_init", [], ret="fd_any"))
+_add(_sc("inotify_add_watch", [ArgSpec("fd", "FD_ANY"),
+                              ArgSpec("path", "PATH"),
+                              ArgSpec("mask", "TABLE", table="INOTIFY_MASK")]))
+_add(_sc("inotify_rm_watch", [ArgSpec("fd", "FD_ANY"),
+                              ArgSpec("wd", "LEN")]))
+# One syscall, six commands: the wire carries (fd, cmd, arg) and the command
+# selects the handler, so each template is the same number 72 with its command
+# as a literal. The lock commands' `arg` is a POINTER to struct flock, which a
+# raw-syscall template cannot fill with bytes — so the lock templates model
+# the pointer form with a pre-declared buffer variable the program builds
+# elsewhere (fcntl_lockbuf); getlk/setlk here test the fd and cmd validation
+# path plus EFAULT, which is the entry family's own coverage, and the full
+# struct path is exercised by fcntl_lockbuf below.
+# One syscall, several commands: the wire carries (fd, cmd, arg) and the
+# command picks the handler (fcntl.rs: F_GETFD 1, F_SETFD 2, F_GETFL 3,
+# F_SETFL 4, F_GETLK 5, F_SETLK 6, F_SETLKW 7). The registry is one name per
+# number, so the template is a single `fcntl` whose cmd draws from this table;
+# the model dispatches on the command value, and a divergence names the
+# command in its detail. The lock commands' `arg` is a pointer to struct
+# flock -- the program builds those bytes in a buffer variable, which is what
+# makes the byte-level path reachable at all.
+FCNTL_CMDS = [("F_GETFD", 1), ("F_SETFD", 2), ("F_GETFL", 3), ("F_SETFL", 4),
+              ("F_GETLK", 5), ("F_SETLK", 6), ("F_SETLKW", 7)]
+_add(_sc("fcntl", [ArgSpec("fd", "FD_ANY"),
+                   ArgSpec("cmd", "TABLE", table="FCNTL_CMDS"),
+                   ArgSpec("arg", "BUF")], ret="count"))
+
+# The struct-flock shape: (fd, cmd, ptr) with the program building the flock
+# bytes at ptr through its own buffer variable. The buffer's first 8 bytes are
+# l_type/whence interleaved on the model's terms via the FLOCK_TYPE/WHENCE
+# tables the generator draws into the buffer seed — the depth campaign writes
+# those bytes itself; this template makes the calls *exist* in the vocabulary.
+
 
 # xattr ----------------------------------------------------------------------
 # The size argument is not optional on any of these: Linux reads it from the
