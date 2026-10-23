@@ -257,6 +257,7 @@ static const struct { int32_t nr; const char *name; } NAMES[] = {
 	{192,"lgetxattr"},{193,"fgetxattr"},{194,"listxattr"},
 	{195,"llistxattr"},{196,"flistxattr"},{197,"removexattr"},
 	{198,"lremovexattr"},{199,"fremovexattr"},{235,"utimes"},{252,"ioprio_get"},
+	{251,"ioprio_set"},{429,"move_mount"},{458,"listmount"},
 	{257,"openat"},{258,"mkdirat"},{259,"mknodat"},{260,"fchownat"},
 	{261,"futimesat"},{262,"fstatat"},{263,"unlinkat"},{264,"renameat"},
 	{265,"linkat"},{266,"symlinkat"},{267,"readlinkat"},{268,"fchmodat"},
@@ -478,12 +479,91 @@ static int parse(struct prog *p, const uint8_t *b, uint32_t len)
 }
 
 /* ---- execute ------------------------------------------------------------ */
+static long read_full(int fd, uint8_t *buf, uint32_t cap);
+static void run_batch(long total, int verbose);
+
+/* The vdb image as read off the device. File scope so both main (single /
+ * dispatch) and run_batch (TOC walks) see the same bytes. */
+static uint8_t blob[262144];
+
+/* One program, already in memory: parse it, run it, print the report.
+ * Split out of main so the single-program path and the batch TOC (AFBATCH1)
+ * path execute byte-identically: a program's console slice must not depend
+ * on whether it shared a boot with 11 siblings. [SX n] indices restart at 0
+ * per program -- the oracle keys on position within a [SXBEGIN]/[SXEND]
+ * bracket, and nothing downstream wants a global index.
+ *
+ * A failed parse is reported by parse() itself ([SXERR] parse ...); this
+ * returns nonzero so the caller can bracket the failure with its own line.
+ * Returning instead of exiting is what makes N-per-boot possible: exit ends
+ * the batch, and a program that cannot parse must not cost its siblings
+ * their syscall traces. */
+static int run_one(const uint8_t *blob, uint32_t len, int verbose)
+{
+	struct prog P = { 0, 0, 0, 0 };
+	uint32_t i, j;
+
+	if (parse(&P, blob, len) != 0)
+		return 1;
+
+	oput("[SXBEGIN] n=");
+	onum((long)P.ncalls);
+	oput("\n");
+	oflush();
+
+	for (i = 0; i < P.ncalls; i++) {
+		struct call *c = &P.calls[i];
+		long a[6] = { 0, 0, 0, 0, 0, 0 };
+		long ret;
+		int n = c->nargs > 6 ? 6 : c->nargs;
+		for (j = 0; j < (uint32_t)n; j++) {
+			if (c->args[j].is_var) {
+				uint32_t vi = (uint32_t)c->args[j].val;
+				if (vi >= P.nvars) {
+					a[j] = 0;
+				} else {
+					struct var *v = &P.vars[vi];
+					a[j] = (v->type == T_LONG)
+					     ? (long)read_long_le(v->data)
+					     : (long)vptr(&P, vi);
+				}
+			} else {
+				a[j] = (long)c->args[j].val;
+			}
+		}
+		ret = sc6(c->nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+		if (c->ret_index >= 0 && (uint64_t)c->ret_index < P.nvars) {
+			/* The return value must be visible to later operations, and
+			 * they read a LONG as bytes, so the variable is re-pointed at
+			 * a copy that holds the new value. */
+			struct var *v = &P.vars[c->ret_index];
+			uint8_t *d = xalloc(8, (uint32_t)c->ret_index);
+			if (d) {
+				write_long_le(d, ret);
+				v->data = d;
+				v->size = 8;
+				v->type = T_LONG;
+			}
+		}
+		report((long)i, c->nr, ret);
+		if (verbose) {
+			oput("   args:");
+			for (j = 0; j < (uint32_t)n; j++) {
+				oput(" ");
+				onum(a[j]);
+			}
+			oput("\n");
+			oflush();
+		}
+	}
+	oput("[SXEND]\n");
+	oflush();
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
-	static uint8_t blob[262144];
 	long want = 0, fd, got = 0;
-	uint32_t i, j;
-	struct prog P = { 0, 0, 0, 0 };
 	int verbose = 0;
 
 	/* Emitted before anything can fail, so a boot that dies inside the
@@ -543,65 +623,93 @@ int main(int argc, char **argv)
 		sc6(NR_exit_group, 1, 0, 0, 0, 0, 0);
 		return 1;
 	}
-	if (parse(&P, blob, (uint32_t)got) != 0) {
-		oput("[SXERR] bad program\n");
-		oflush();
-		sc6(NR_exit_group, 1, 0, 0, 0, 0, 0);
-		return 1;
-	}
-
-	oput("[SXBEGIN] n=");
-	onum((long)P.ncalls);
-	oput("\n");
-	oflush();
-
-	for (i = 0; i < P.ncalls; i++) {
-		struct call *c = &P.calls[i];
-		long a[6] = { 0, 0, 0, 0, 0, 0 };
-		long ret;
-		int n = c->nargs > 6 ? 6 : c->nargs;
-		for (j = 0; j < (uint32_t)n; j++) {
-			if (c->args[j].is_var) {
-				uint32_t vi = (uint32_t)c->args[j].val;
-				if (vi >= P.nvars) {
-					a[j] = 0;
-				} else {
-					struct var *v = &P.vars[vi];
-					a[j] = (v->type == T_LONG)
-					     ? (long)read_long_le(v->data)
-					     : (long)vptr(&P, vi);
-				}
-			} else {
-				a[j] = (long)c->args[j].val;
-			}
-		}
-		ret = sc6(c->nr, a[0], a[1], a[2], a[3], a[4], a[5]);
-		if (c->ret_index >= 0 && (uint64_t)c->ret_index < P.nvars) {
-			/* The return value must be visible to later operations, and
-			 * they read a LONG as bytes, so the variable is re-pointed at
-			 * a copy that holds the new value. */
-			struct var *v = &P.vars[c->ret_index];
-			uint8_t *d = xalloc(8, (uint32_t)c->ret_index);
-			if (d) {
-				write_long_le(d, ret);
-				v->data = d;
-				v->size = 8;
-				v->type = T_LONG;
-			}
-		}
-		report((long)i, c->nr, ret);
-		if (verbose) {
-			oput("   args:");
-			for (j = 0; j < (uint32_t)n; j++) {
-				oput(" ");
-				onum(a[j]);
-			}
-			oput("\n");
+	if (got >= 12 && blob[0] == 'A' && blob[1] == 'F' && blob[2] == 'B'
+	    && blob[3] == 'A' && blob[4] == 'T' && blob[5] == 'C'
+	    && blob[6] == 'H' && blob[7] == '1') {
+		run_batch(got, verbose);
+	} else {
+		if (run_one(blob, (uint32_t)got, verbose) != 0) {
+			oput("[SXERR] bad program\n");
 			oflush();
+			sc6(NR_exit_group, 1, 0, 0, 0, 0, 0);
+			return 1;
 		}
 	}
-	oput("[SXEND]\n");
-	oflush();
 	sc6(NR_exit_group, 0, 0, 0, 0, 0, 0);
 	return 0;
+}
+
+/* Read until the buffer is full or the device says EOF. The batch TOC sits
+ * at the head of vdb and entries are addressed from the head, so the whole
+ * image must be in memory before anything runs -- one short read here and
+ * every later program lands on shifted bytes. */
+static long read_full(int fd, uint8_t *buf, uint32_t cap)
+{
+	long got = 0;
+	while ((uint32_t)got < cap) {
+		long n = sc6(NR_read, fd, (long)(buf + got), cap - (uint32_t)got, 0, 0, 0);
+		if (n <= 0)
+			break;
+		got += n;
+	}
+	return got;
+}
+
+/* Batch mode: vdb starts with the magic "AFBATCH1" and carries a small
+ * table of contents. Without it, N programs cost N cold boots (~21 s of
+ * guest time each before any syscall runs), which is most of the Tier 0
+ * budget for little information. One boot runs the whole distilled corpus;
+ * the console carries each program's [SXBEGIN]/[SXEND] bracket so the oracle
+ * can judge per program exactly as before.
+ *
+ * A program that fails (parse error, bad TOC entry) does NOT stop the batch:
+ * the point is one boot per corpus, and a half-corpus console with named
+ * failures beats no console at all. Each program's slice is bracketed, so a
+ * failure stays attributable and the rest still run.
+ *
+ * TOC layout, all little-endian u32:
+ *   0..8       magic "AFBATCH1"
+ *   8..12      n = number of programs
+ *   12..12+8n  n entries of {offset, len}, byte offsets from start of vdb
+ *   program bodies follow the TOC; padding anywhere
+ */
+static void run_batch(long total, int verbose)
+{
+	uint32_t n, k;
+
+	if (total < 12 || blob[0] != 'A' || blob[1] != 'F' || blob[2] != 'B'
+	    || blob[3] != 'A' || blob[4] != 'T' || blob[5] != 'C'
+	    || blob[6] != 'H' || blob[7] != '1') {
+		oput("[SXERR] batch: bad magic\n");
+		oflush();
+		return;
+	}
+	n = (uint32_t)blob[8] | ((uint32_t)blob[9] << 8)
+	  | ((uint32_t)blob[10] << 16) | ((uint32_t)blob[11] << 24);
+	if (n == 0 || n > 256 || 12 + 8 * n > (uint32_t)total) {
+		oput("[SXERR] batch: bad count\n");
+		oflush();
+		return;
+	}
+	for (k = 0; k < n; k++) {
+		const uint8_t *e = blob + 12 + 8 * k;
+		uint32_t off = (uint32_t)e[0] | ((uint32_t)e[1] << 8)
+			| ((uint32_t)e[2] << 16) | ((uint32_t)e[3] << 24);
+		uint32_t len = (uint32_t)e[4] | ((uint32_t)e[5] << 8)
+			| ((uint32_t)e[6] << 16) | ((uint32_t)e[7] << 24);
+		if (len < 8 || off > (uint32_t)total || len > (uint32_t)total - off) {
+			oput("[SXERR] batch: bad entry\n");
+			oflush();
+			continue;
+		}
+		if (run_one(blob + off, len, verbose) != 0) {
+			oput("[SXERR] batch: program failed\n");
+			oflush();
+			continue;
+		}
+	}
+	oput("[SXBATCH] done n=");
+	onum((long)n);
+	oput("\n");
+	oflush();
 }
