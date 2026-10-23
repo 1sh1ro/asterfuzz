@@ -9,7 +9,7 @@
       "note": "open O_RDWR on an owned 0644 file, then close",
       "ops": 2,
       "file": "cases/c01-open-rw.prog",
-      "sha256": "2cdb4f25d887889c",
+      "sha256": "7d2995d53046695e",
       "summary": [
         "openat(dirfd=-100, path=v3, flags=2, mode=420)",
         "close(fd=v2)"
@@ -22,7 +22,7 @@
       "note": "O_RDONLY fd then write: EBADF from the fd, not EACCES from the inode",
       "ops": 3,
       "file": "cases/c02-open-ro-then-write.prog",
-      "sha256": "2e6561f9355da1b8",
+      "sha256": "333c751079363ce6",
       "summary": [
         "openat(dirfd=-100, path=v4, flags=0, mode=0)",
         "write(fd=v2, buf=v3, count=64)",
@@ -36,7 +36,7 @@
       "note": "mode-0 file opened by a non-owner must be refused",
       "ops": 4,
       "file": "cases/c03-open-mode0-as-user.prog",
-      "sha256": "e5fb46a58dbc6e11",
+      "sha256": "341f8d7eee0751e1",
       "summary": [
         "openat(dirfd=-100, path=v2, flags=0, mode=0)",
         "setresuid(ruid=1000, euid=1000, suid=1000)",
@@ -51,7 +51,7 @@
       "note": "O_WRONLY|O_TRUNC on a read-only file",
       "ops": 1,
       "file": "cases/c04-open-o-wronly-trunc.prog",
-      "sha256": "0645d9fcc2b16e7d",
+      "sha256": "6c36d8bf501c039f",
       "summary": [
         "openat(dirfd=-100, path=v2, flags=513, mode=0)"
       ]
@@ -63,7 +63,7 @@
       "note": "truncate up on an owned file must succeed",
       "ops": 1,
       "file": "cases/c05-truncate-grow.prog",
-      "sha256": "3785dbf51a00a38d",
+      "sha256": "0b8401bef30e1d5f",
       "summary": [
         "truncate(path=v2, length=8192)"
       ]
@@ -75,7 +75,7 @@
       "note": "negative length is EINVAL",
       "ops": 3,
       "file": "cases/c06-ftruncate-negative.prog",
-      "sha256": "5ab5ffc5c7a5614d",
+      "sha256": "a7eec6ffd3e97c1a",
       "summary": [
         "openat(dirfd=-100, path=v3, flags=2, mode=0)",
         "ftruncate(fd=v2, length=-4096)",
@@ -89,7 +89,7 @@
       "note": "truncate on a directory is EISDIR",
       "ops": 1,
       "file": "cases/c07-truncate-dir.prog",
-      "sha256": "7079a8c589060dad",
+      "sha256": "970501d5c968cbbc",
       "summary": [
         "truncate(path=v2, length=0)"
       ]
@@ -101,7 +101,7 @@
       "note": "held-fd rule: access is fixed at open, chmod afterwards is inert",
       "ops": 3,
       "file": "cases/c08-truncate-held-fd-after-chmod.prog",
-      "sha256": "1200f4f92c5f2ed7",
+      "sha256": "5313d08086c66b18",
       "summary": [
         "openat(dirfd=-100, path=v3, flags=0, mode=0)",
         "fchmodat(dirfd=-100, path=v4, mode=0)",
@@ -115,7 +115,7 @@
       "note": "create a directory and remove it again",
       "ops": 2,
       "file": "cases/c09-mkdir-then-rmdir.prog",
-      "sha256": "aa6c5a8ede384468",
+      "sha256": "c60eb9af00fd5e10",
       "summary": [
         "mkdirat(dirfd=-100, path=v2, mode=493)",
         "unlinkat(dirfd=-100, path=v3, flags=512)"
@@ -128,7 +128,7 @@
       "note": "ENOTEMPTY, not ENOENT, on a populated directory",
       "ops": 1,
       "file": "cases/c10-rmdir-nonempty.prog",
-      "sha256": "78dc6a26aa578efa",
+      "sha256": "afa9dd97f611764f",
       "summary": [
         "unlinkat(dirfd=-100, path=v2, flags=512)"
       ]
@@ -140,7 +140,7 @@
       "note": "setgid directory denies a non-owner the unlink",
       "ops": 3,
       "file": "cases/c11-unlink-setgid-dir-as-user.prog",
-      "sha256": "f9d2201575888ba0",
+      "sha256": "94e6146de28c6136",
       "summary": [
         "setresuid(ruid=1000, euid=1000, suid=1000)",
         "unlinkat(dirfd=-100, path=v2, flags=0)",
@@ -154,7 +154,7 @@
       "note": "sticky bit: root may unlink, and the model must say so",
       "ops": 1,
       "file": "cases/c12-unlink-sticky-other-owner.prog",
-      "sha256": "c3cc47f90f0b6479",
+      "sha256": "c16a154a3215b91c",
       "summary": [
         "unlinkat(dirfd=-100, path=v2, flags=0)"
       ]
@@ -166,7 +166,7 @@
       "note": "ENOENT when the rename target's parent does not exist",
       "ops": 1,
       "file": "cases/c13-rename-into-missing-dir.prog",
-      "sha256": "45a2d771baf7de3e",
+      "sha256": "36ff4b77eb070e36",
       "summary": [
         "renameat(dirfd=-100, path=v2, dirfd2=-100, path2=v3)"
       ]
@@ -178,7 +178,7 @@
       "note": "hardlink raises nlink; unlink leaves the original",
       "ops": 2,
       "file": "cases/c14-link-then-unlink.prog",
-      "sha256": "f20024ac344c66f8",
+      "sha256": "b8f0090f6fd7aaa1",
       "summary": [
         "linkat(olddirfd=-100, oldpath=v2, newdirfd=-100, newpath=v3, flags=0)",
         "unlinkat(dirfd=-100, path=v4, flags=0)"
@@ -191,7 +191,7 @@
       "note": "RENAME_NOREPLACE onto an existing name is EEXIST",
       "ops": 1,
       "file": "cases/c15-renameat2-noreplace.prog",
-      "sha256": "2952e2b17e9840db",
+      "sha256": "aa01a28824d5a166",
       "summary": [
         "renameat2(olddirfd=-100, oldpath=v2, newdirfd=-100, newpath=v3, flags=1)"
       ]
@@ -203,7 +203,7 @@
       "note": "chown to another uid needs privilege",
       "ops": 3,
       "file": "cases/c16-chown-other-file-as-user.prog",
-      "sha256": "54f4c7706c6c928f",
+      "sha256": "75deb84b20eef256",
       "summary": [
         "setresuid(ruid=1000, euid=1000, suid=1000)",
         "chown(path=v2, uid=1001, gid=1001)",
@@ -217,7 +217,7 @@
       "note": "fchmodat2 with AT_SYMLINK_NOFOLLOW on a regular file",
       "ops": 1,
       "file": "cases/c17-fchmodat2-flags.prog",
-      "sha256": "8315cb604c4e1922",
+      "sha256": "de7c4a3e2983ac5f",
       "summary": [
         "fchmodat2(dirfd=-100, path=v2, mode=416, flags=256)"
       ]
@@ -229,7 +229,7 @@
       "note": "UTIME_NOW/UTIME_OMIT sentinels must be honoured, not taken as times",
       "ops": 1,
       "file": "cases/c18-utimensat-now.prog",
-      "sha256": "96b51432ba230ee5",
+      "sha256": "a007cd07b4ba5713",
       "summary": [
         "utimensat(dirfd=-100, path=v3, times=v2, flags=0)"
       ]
@@ -241,10 +241,10 @@
       "note": "getdents64 on a file descriptor is ENOTDIR",
       "ops": 3,
       "file": "cases/c19-getdents-on-file-fd.prog",
-      "sha256": "5fe86056d64d6942",
+      "sha256": "686118a420951d6b",
       "summary": [
         "openat(dirfd=-100, path=v4, flags=0, mode=0)",
-        "getdents64(fd=v2, dirp=v3)",
+        "getdents64(fd=v2, dirp=v3, count=256)",
         "close(fd=v2)"
       ]
     },
@@ -255,7 +255,7 @@
       "note": "write on a directory descriptor is EBADF",
       "ops": 3,
       "file": "cases/c20-open-dir-then-write.prog",
-      "sha256": "0771292164652e72",
+      "sha256": "41128d661fc2007d",
       "summary": [
         "openat(dirfd=-100, path=v4, flags=65536, mode=0)",
         "write(fd=v2, buf=v3, count=16)",
@@ -269,7 +269,7 @@
       "note": "lseek on a directory descriptor is ESPIPE",
       "ops": 3,
       "file": "cases/c21-lseek-dir.prog",
-      "sha256": "36dc0365a59ca416",
+      "sha256": "b730aefe08efdd0e",
       "summary": [
         "openat(dirfd=-100, path=v3, flags=65536, mode=0)",
         "lseek(fd=v2, offset=0, whence=1)",
@@ -283,7 +283,7 @@
       "note": "O_NOFOLLOW on a symlink is ELOOP, not ENOENT",
       "ops": 2,
       "file": "cases/c22-symlink-then-open-nofollow.prog",
-      "sha256": "334cc896cc8cc0ff",
+      "sha256": "02f005e9b7bf4462",
       "summary": [
         "symlinkat(target=v2, newdirfd=-100, newpath=v3)",
         "openat(dirfd=-100, path=v4, flags=131072, mode=0)"
@@ -296,7 +296,7 @@
       "note": "set/get/list/remove xattr on an owned file",
       "ops": 4,
       "file": "cases/c23-xattr-roundtrip.prog",
-      "sha256": "7c13b7f5767cdcb6",
+      "sha256": "9c79a834a6c7c718",
       "summary": [
         "setxattr(path=v5, name=v3, value=v4, size=3, flags=0)",
         "getxattr(path=v6, name=v3, value=v2, size=64)",
@@ -311,7 +311,7 @@
       "note": "PUNCH_HOLE|KEEP_SIZE is the one mode ext2 implements",
       "ops": 3,
       "file": "cases/c24-fallocate-punch.prog",
-      "sha256": "80beedbb68cd5099",
+      "sha256": "80093e19b4a1167c",
       "summary": [
         "openat(dirfd=-100, path=v3, flags=2, mode=0)",
         "fallocate(fd=v2, mode=3, offset=0, len=4096)",
@@ -325,7 +325,7 @@
       "note": "a bit outside the supported mask is EOPNOTSUPP, not EINVAL",
       "ops": 3,
       "file": "cases/c25-fallocate-badflag.prog",
-      "sha256": "7160362e6e001ccd",
+      "sha256": "433fb9f7d2be1e11",
       "summary": [
         "openat(dirfd=-100, path=v3, flags=2, mode=0)",
         "fallocate(fd=v2, mode=4, offset=0, len=4096)",
@@ -339,7 +339,7 @@
       "note": "chmod on someone else's file needs owner or CAP_FOWNER",
       "ops": 2,
       "file": "cases/c26-fchmodat-other-owner.prog",
-      "sha256": "3a5249e32e4289d7",
+      "sha256": "3c36dc917d3d6539",
       "summary": [
         "setresuid(ruid=1000, euid=1000, suid=1000)",
         "fchmodat(dirfd=-100, path=v2, mode=511)"
@@ -352,7 +352,7 @@
       "note": "utimensat with NULL times on a file you cannot write is EPERM",
       "ops": 2,
       "file": "cases/c27-utimensat-other-owner.prog",
-      "sha256": "14351e02ed1879bd",
+      "sha256": "be8c7ae7429440b4",
       "summary": [
         "setresuid(ruid=1000, euid=1000, suid=1000)",
         "utimensat(dirfd=-100, path=v2, times=0, flags=0)"
@@ -365,7 +365,7 @@
       "note": "sticky + root-owned dir: uid1000 may not unlink or rmdir inside",
       "ops": 6,
       "file": "cases/c28-sticky-rootdir-denial.prog",
-      "sha256": "499fa68f46098812",
+      "sha256": "9c2f546e93407781",
       "summary": [
         "mkdirat(dirfd=-100, path=v2, mode=1023)",
         "openat(dirfd=-100, path=v4, flags=66, mode=420)",
@@ -382,7 +382,7 @@
       "note": "control: /d3's owner (uid1000) may unlink another's file in it",
       "ops": 2,
       "file": "cases/c29-sticky-dir-owner-allowed.prog",
-      "sha256": "878b9cf82c1176b5",
+      "sha256": "2b5c0d727df463ac",
       "summary": [
         "setresuid(ruid=1000, euid=1000, suid=1000)",
         "unlinkat(dirfd=-100, path=v2, flags=0)"
@@ -408,7 +408,7 @@
       "note": "CONFIRMED: fallocate mode 0 returns EINVAL, Linux returns EOPNOTSUPP",
       "ops": 3,
       "file": "cases/p01-fallocate-mode0.prog",
-      "sha256": "20b146b51e3372df",
+      "sha256": "718caf0a685d7e7b",
       "summary": [
         "openat(dirfd=-100, path=v3, flags=2, mode=0)",
         "fallocate(fd=v2, mode=0, offset=0, len=4096)",
@@ -422,7 +422,7 @@
       "note": "CONFIRMED: mutually-exclusive flags reported success and wrote",
       "ops": 3,
       "file": "cases/p02-fallocate-mode5.prog",
-      "sha256": "9853e068d80af50e",
+      "sha256": "881f0565352a237b",
       "summary": [
         "openat(dirfd=-100, path=v3, flags=2, mode=0)",
         "fallocate(fd=v2, mode=18, offset=0, len=4096)",
@@ -436,7 +436,7 @@
       "note": "CONFIRMED: setxattr validates the name before the path",
       "ops": 4,
       "file": "cases/p03-setxattr-order.prog",
-      "sha256": "2a19549cf4e09983",
+      "sha256": "c06bf6c746f655da",
       "summary": [
         "setxattr(path=v6, name=v3, value=v4, size=3, flags=0)",
         "setxattr(path=v6, name=v2, value=v4, size=3, flags=0)",
@@ -451,7 +451,7 @@
       "note": "CONFIRMED: removexattr accepts system.posix_acl_*",
       "ops": 2,
       "file": "cases/p04-removexattr-acl.prog",
-      "sha256": "517d7947eda2b633",
+      "sha256": "3313396cc6f74748",
       "summary": [
         "removexattr(path=v4, name=v2)",
         "removexattr(path=v5, name=v3)"
