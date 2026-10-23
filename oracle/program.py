@@ -196,6 +196,16 @@ def serialize(prog: "Program") -> bytes:
     for v in prog.variables:
         nm = v.name.encode()
         val = v.value or b""
+        # The guest reads exactly `size` bytes when the has-value byte is set,
+        # so the payload must BE `size` bytes. A short payload shifted every
+        # later field (the reader then parses var bytes as the syscall count
+        # and the call table as garbage -- the program arrived as n=0), and a
+        # long one overran into the next variable's header. Pad with zeros or
+        # truncate here, once, instead of asking every producer to remember.
+        if len(val) < v.size:
+            val = val + b"\0" * (v.size - len(val))
+        elif len(val) > v.size:
+            val = val[:v.size]
         out.append(struct.pack("<B", len(nm)) + nm)
         out.append(struct.pack("<B", v.type) + struct.pack("<I", v.size))
         out.append(struct.pack("<B", 1 if val else 0) + val)
