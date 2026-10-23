@@ -46,6 +46,12 @@ fn image_id(path: &std::path::Path) -> String {
 pub struct Oracle {
     script: PathBuf,
     workdir: PathBuf,
+    /// The guest's post-round disk image (the file QEMU wrote back to),
+    /// passed to the bridge as the L4 leak check's post side. The fixture
+    /// argument is the pre side. `None` until main.rs resolves the executor
+    /// config, so a call made before that skips L4 rather than guessing a
+    /// path.
+    post_image: Option<PathBuf>,
 }
 
 /// Minimal JSON string-array reader. The bridge's output is a flat array of
@@ -148,7 +154,15 @@ impl Oracle {
         // looks for /home/ubuntu/wd2out/int5.prog, which does not exist. An
         // absolute workdir makes the engine's own cwd irrelevant to the oracle.
         let wd = std::fs::canonicalize(&wd).unwrap_or(wd);
-        Oracle { script: PathBuf::from(script), workdir: wd }
+        Oracle { script: PathBuf::from(script), workdir: wd, post_image: None }
+    }
+
+    /// The image the guest syncs back to. Called once, after the executor
+    /// config is resolved: the path doubles as the L4 post side for every
+    /// later round, because the executor re-stages it from the fixture at
+    /// the start of each boot and the oracle runs before the next staging.
+    pub fn set_post_image(&mut self, p: std::path::PathBuf) {
+        self.post_image = Some(p);
     }
 
     /// Run the bridge over one program + console.
@@ -196,6 +210,11 @@ impl Oracle {
             // run does (strict_image = not dirty).
             .arg(image.map(|p| p.display().to_string()).unwrap_or_default())
             .arg(if dirty { "1" } else { "0" })
+            .arg(self
+                .post_image
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default())
             .current_dir("/home/ubuntu")
             .stdin(Stdio::null())
             .output();

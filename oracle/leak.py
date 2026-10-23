@@ -15,8 +15,6 @@ The catchable conditions, each naming itself:
   leak-bmp   : post's bitmap free count sits below pre's (bits lost
                forever, whatever the SB says)
 """
-from pathlib import Path
-
 from . import leakcheck
 
 
@@ -38,6 +36,8 @@ def check_leak(pre_image: bytes, post_image: bytes):
     if post_sb[0] != post_bm[0] or post_sb[1] != post_bm[1]:
         out.append({
             "kind": "leak-sb",
+            "sb": post_sb,
+            "bm": post_bm,
             "detail": (f"superblock says (blocks, inodes) free "
                        f"{post_sb}, bitmaps say {post_bm}: "
                        f"{post_bm[0] - post_sb[0]} block(s) and "

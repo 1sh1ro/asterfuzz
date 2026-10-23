@@ -241,7 +241,6 @@ def run_case(rec, ctx):
 
 def predict(rec, ctx):
     """The model's answer for this case, from the seed image's own contents."""
-    import mkcanary
     from oracle.program import deserialize
     from oracle.model import tree_from_image
     from oracle.model import SysReplay, Tree
@@ -381,7 +380,6 @@ def main():
 
     all_sigs = sorted({s for o in results for s in o["findings"] + o["l2"]})
     errors = [o for o in results if o.get("error")]
-    ok_ids = {o["id"] for o in results if not o.get("error")}
     verdict = classify(all_sigs, baseline)
 
     # A case that never ran cannot be evidence that a bug stopped happening.

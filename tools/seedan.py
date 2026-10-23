@@ -8,7 +8,6 @@ setuid/sticky bits, hardlinks, symlinks, deep directories, and free space to
 create into. An image that is uniform reads as uniform no matter how it is
 flipped, so this prints the histogram that decides it.
 """
-import struct
 import sys
 from collections import Counter
 from pathlib import Path

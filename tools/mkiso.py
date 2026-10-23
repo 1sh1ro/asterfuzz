@@ -104,8 +104,8 @@ def build_initramfs(src_gz, out_gz):
     just failing the run.
     """
     with tempfile.TemporaryDirectory() as td:
-        p = subprocess.run(["cpio", "-idm"], cwd=td, input=open(src_gz, "rb").read(),
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["cpio", "-idm"], cwd=td, input=open(src_gz, "rb").read(),
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if not os.path.exists(os.path.join(td, "init")):
             # cpio will not take a gzipped stream; go through zcat.
             subprocess.run("zcat %s | cpio -idm" % src_gz, shell=True, cwd=td,

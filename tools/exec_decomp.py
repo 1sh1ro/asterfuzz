@@ -20,7 +20,6 @@ cf_guided QEMU has already outlived its campaign by a day on this host).
 """
 import argparse
 import os
-import signal
 import socket
 import subprocess
 import sys

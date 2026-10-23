@@ -18,7 +18,6 @@ runs once, `create_corpus` walks the resulting pool, and the seed directory is
 a function of the image rather than an artifact that has to be kept in sync by
 hand.
 """
-import os
 import random
 import sys
 from pathlib import Path

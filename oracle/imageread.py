@@ -23,8 +23,6 @@ This module is the host's reader, deliberately narrow:
     expectation", not as a mismatch. A missing expectation can only
     make the check silent; it can never manufacture a finding.
 """
-from pathlib import Path
-
 from . import ext2fmt
 
 I_BLOCK = 0x28          # 60: the 15 block-number slots

@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 import re
 
 from . import ext2fmt
-from .program import LONG, STRING, PUCHAR, PVOID, Arg
+from .program import STRING, PUCHAR, PVOID, Arg
 
 # --- errno numbers, Linux's --------------------------------------------------
 E_OK = 0
@@ -1086,7 +1086,6 @@ class SysReplay:
         e, parent = self._parent(p)
         if e:
             return e
-        acc = flags & O_ACCMODE
         node = self.t._node("file", uid=self.uid, mode=mode or 0o644, size=0)
         node["flags"] = flags
         self.t.nodes[p] = node
@@ -2294,7 +2293,3 @@ def shadow_tree(prog, base: "Tree", trace) -> "Tree | None":
         if not sh.op(sc, trace[i]["errno"], trace[i]["ret"]):
             return None
     return sh.t
-
-
-def replay(prog, base: "Tree | None" = None) -> Replay:
-    return SysReplay(prog, base).replay()

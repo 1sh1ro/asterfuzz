@@ -7,7 +7,6 @@ chain are alive, not that anything interesting happened.
 Usage: python3 tools/mksmoke.py /tmp/smoke_ops.img [--pkg-root PATH]
 """
 import argparse
-import os
 import sys
 
 parser = argparse.ArgumentParser()

@@ -73,6 +73,41 @@ def _integrity_finding_due(hung: bool, crashed: bool, stop_at: int,
         return bool(strict_image and shadowed and mism)
     return bool(strict_image and mism)
 
+
+def _leak_findings(pre_image, post_image):
+    """L4 findings for a judgeable round, [] otherwise.
+
+    leak-sb only: the post image's superblock tally against its own bitmap
+    walk is self-consistent evidence -- a kernel that allocates without
+    freeing leaves the bit set while the tally moves elsewhere, and nothing
+    a legitimate round does produces that disagreement. leak-bmp stays out
+    of the automatic stream on purpose: a round that legitimately leaves
+    files behind shrinks the bitmaps too, and telling that from a leak
+    needs the trace's structural delta, which only the caller has. See
+    leak.check_leak for the raw pair.
+
+    The pre image must itself reconcile before anything is reported: a
+    fixture whose tally and bitmaps already disagree was damaged before the
+    guest ever ran, and reporting that would blame the kernel for the
+    fuzzer's own poke.
+    """
+    if pre_image is None or post_image is None:
+        return []
+    from . import leak, leakcheck
+    pre_sb = leakcheck.sb_counters(pre_image)
+    if pre_sb is None or pre_sb != leakcheck.bitmap_counters(pre_image):
+        return []
+    out = []
+    for f in leak.check_leak(pre_image, post_image):
+        if f["kind"] != "leak-sb":
+            continue
+        sb, bm = f["sb"], f["bm"]
+        out.append({
+            "kind": "leak", "layer": "L4",
+            "dedup": f"leak-sb:{bm[0] - sb[0]}/{bm[1] - sb[1]}",
+            "detail": f["detail"]})
+    return out
+
 # Calls whose effect is a persistent attribute of an inode rather than a
 # descriptor or a return value. A divergence in one of these desyncs the
 # model from the kernel even when the model believed it changed nothing --
@@ -183,7 +218,8 @@ def parse_md5(console: str, begin: str, end: str) -> dict:
 
 def check(console: str, ops, model_replay, strict_image: bool,
           dur: float | None = None, timeout_s: int | None = None,
-          timed_out: bool = False, base_image: bytes | None = None) -> dict:
+          timed_out: bool = False, base_image: bytes | None = None,
+          post_image: bytes | None = None) -> dict:
     """Returns findings + per-op verdicts.
 
     strict_image: True when the guest mounted a filesystem the symbolic model
@@ -495,6 +531,11 @@ def check(console: str, ops, model_replay, strict_image: bool,
                            f"what the model's own write bookkeeping says: "
                            + "; ".join(rb[:6])
                            + ("; ..." if len(rb) > 6 else ""))})
+
+    # L4, disk-resource leak: run only on rounds the oracle can judge (no
+    # hang, no crash, strict image) with both images in hand.
+    if not hung and not crashed and strict_image:
+        findings.extend(_leak_findings(base_image, post_image))
 
     # L3: persistence/integrity — compare the remounted tree with the tree
     # the program should have produced. Two sources for "should": the model's
