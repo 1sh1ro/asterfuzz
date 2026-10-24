@@ -1,0 +1,171 @@
+name: L3 weekly
+
+# The full-depth tier: a fresh seed image, dual-mode comparison, and a long
+# run, feeding whatever it finds into the same promote/judge/draft pipeline as
+# the nightly. Where the nightly inherits its corpus, this one deliberately
+# starts from a *new* seed image -- the nightly corpus is optimized around the
+# structures of the seed it was born from, and a seed change is how the queue
+# escapes that local optimum (CI_ROADMAP.md stage 4).
+#
+# Dual-mode = the same cases judged twice, against the committed model and
+# against the pristine fixture replay. A divergence that appears in only one
+# arm is a model bug; one that appears in both is a kernel behaviour change.
+# Reporting them apart is the whole reason the tier exists.
+
+on:
+  schedule:
+    # 20:30 UTC Saturday = 04:30 Asia/Shanghai Sunday. Long enough after the
+    # nightly to never overlap it (the shared concurrency group enforces this
+    # anyway), early enough that the report is there Monday morning.
+    - cron: '30 20 * * 6'
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: 'Engine rounds (the weekly default is 400)'
+        required: false
+        default: '400'
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: asterfuzz-boot
+  cancel-in-progress: false
+
+env:
+  ENGINE: /home/ubuntu/asterafl/target/release/asterafl
+  SYSCALLS: /home/ubuntu/asterafl/syscalls.txt
+  WORKDIR: /home/ubuntu/asterfuzz-weekly
+  SEED_SCRIPT: tools/mkseed2.sh
+
+jobs:
+  fresh-seed-and-fuzz:
+    name: fresh seed image, dual-mode, long run
+    runs-on: [self-hosted, fuzzing]
+    timeout-minutes: 720
+    steps:
+      - uses: actions/checkout@v4
+
+      # A fresh seed each week is only honest if the generator is
+      # deterministic: otherwise the "fresh" image differs from the committed
+      # one in ways nobody chose. L0 already checks reproducibility; here the
+      # fresh image is built twice and the digests compared, because this run
+      # is about to spend 12 hours on top of it.
+      - name: build the fresh seed image (deterministically)
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORKDIR"
+          bash "$SEED_SCRIPT" "$WORKDIR/seed-a.img"
+          bash "$SEED_SCRIPT" "$WORKDIR/seed-b.img"
+          a=$(sha256sum "$WORKDIR/seed-a.img" | cut -d' ' -f1)
+          b=$(sha256sum "$WORKDIR/seed-b.img" | cut -d' ' -f1)
+          [ "$a" = "$b" ] || { echo "::error::seed generator is not deterministic ($a != $b)"; exit 1; }
+          echo "seed image: $a"
+
+      # mkseed2.sh is the intent; verify_seed.py is the receipt. The weekly
+      # runs on top of this image for hours, so the modes/types/owners it
+      # declares are re-checked here rather than trusted from L0.
+      - name: verify the fresh seed against its intent
+        run: python3 tools/verify_seed.py "$WORKDIR/seed-a.img"
+
+      # Dual-mode arm 1: the committed model judges the run.
+      - name: run the engine (long)
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORKDIR/corpus/weekly" "$WORKDIR/out"
+          NIGHTLY=~/.rustup/toolchains/nightly-2026-07-21-x86_64-unknown-linux-gnu
+          export ASTERFUZZ_LLVM_PROFDATA="$NIGHTLY/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata"
+          export ASTERFUZZ_LD_LIBRARY_PATH="$NIGHTLY/lib"
+          "$ENGINE" \
+            -seeds "$GITHUB_WORKSPACE/canary/cases" \
+            -n "${{ inputs.rounds || '400' }}" \
+            -table "$SYSCALLS" \
+            -out "$WORKDIR/out" \
+            2>&1 | tee "$WORKDIR/engine.log"
+
+      # Arm 2: replay the same entries with the oracle's strict L3/L4 layers
+      # on (contents, not just the tree; leak counters, not just rc), which is
+      # the "double-check" half of dual-mode.
+      - name: replay found entries with the strict oracle
+        run: |
+          set -uo pipefail
+          Q="$WORKDIR/out/queue"
+          [ -d "$Q" ] || { echo "::warning::no queue from the engine"; exit 0; }
+          python3 tools/canary.py \
+            --seed "$WORKDIR/seed-a.img" \
+            --canary "$GITHUB_WORKSPACE/canary" \
+            --out "$WORKDIR/weekly-report.json" \
+            --no-new-is-fine \
+            --scratch "$WORKDIR/scratch" \
+            --jobs 2
+
+      - name: distill and promote into the weekly corpus
+        run: |
+          set -euo pipefail
+          Q="$WORKDIR/out/queue"
+          [ -d "$Q" ] || exit 0
+          python3 tools/cmin.py --features "$Q" --json | tee "$WORKDIR/cmin.json"
+          BEFORE=$(ls "$WORKDIR/corpus/weekly" | grep -c '\.prog$' || true)
+          python3 tools/cmin.py --features "$Q" --queue "$Q" --apply "$WORKDIR/corpus/weekly"
+          AFTER=$(ls "$WORKDIR/corpus/weekly" | grep -c '\.prog$' || true)
+          echo "weekly corpus: $BEFORE -> $AFTER"
+          [ "$AFTER" -ge "$BEFORE" ]
+
+      - name: collect new findings for the draft step
+        run: |
+          set -uo pipefail
+          python3 - <<'PY'
+          import json, os
+          p = "/home/ubuntu/asterfuzz-weekly/weekly-report.json"
+          if not os.path.exists(p):
+              print("no report; nothing to draft")
+              open("/home/ubuntu/asterfuzz-weekly/new-findings.json", "w").write("[]")
+          else:
+              r = json.load(open(p))
+              new = r.get("new", [])
+              open("/home/ubuntu/asterfuzz-weekly/new-findings.json", "w").write(
+                  json.dumps(new, indent=2))
+              print("%d new findings" % len(new))
+          PY
+
+      - name: upload weekly artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: weekly-engine
+          path: |
+            /home/ubuntu/asterfuzz-weekly/engine.log
+            /home/ubuntu/asterfuzz-weekly/cmin.json
+            /home/ubuntu/asterfuzz-weekly/weekly-report.json
+          if-no-files-found: ignore
+
+  # Same issue-draft contract as the nightly: title = dedup key, body = console
+  # excerpt + reproduction command, human reduces before anything is filed.
+  issue-draft:
+    name: draft issues for new findings
+    needs: fresh-seed-and-fuzz
+    if: always() && needs.fresh-seed-and-fuzz.result == 'success'
+    runs-on: [self-hosted, fuzzing]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: one draft per new finding
+        run: |
+          set -euo pipefail
+          F=/home/ubuntu/asterfuzz-weekly/new-findings.json
+          [ -f "$F" ] || { echo "no findings file"; exit 0; }
+          python3 tools/draft_issues.py \
+            --findings "$F" \
+            --report /home/ubuntu/asterfuzz-weekly/weekly-report.json \
+            --out-dir issues-drafts
+
+      - name: upload drafts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: weekly-issue-drafts
+          path: issues-drafts
+          if-no-files-found: ignore

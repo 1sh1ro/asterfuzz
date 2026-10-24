@@ -1,0 +1,193 @@
+name: L2 nightly
+
+# The tier that actually looks for new bugs. L0 and L1 replay what is already
+# known; this workflow runs the engine for real, inheriting the nightly corpus,
+# distills what it found, and drafts an issue for every new finding.
+#
+# It is deliberately built from the same pieces a human uses:
+#   asterafl           the engine (inherit + N rounds)
+#   tools/cmin.py      distill the grown corpus back to a minimal one
+#   tools/canary.py    judge the new entries against the baseline
+# A finding only reaches the issue-draft step if the oracle could judge it --
+# the same rule L1 applies, because an unjudged crash is a ticket to nowhere.
+
+on:
+  schedule:
+    # 18:10 UTC = 02:10 Asia/Shanghai: after the human day ends, before the
+    # morning read of the report. Never on the half hour, when cron load peaks.
+    - cron: '10 18 * * *'
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: 'Engine rounds (0 = seed pass only, like a smoke run)'
+        required: false
+        default: '500'
+        type: string
+      inherit:
+        description: 'Corpus directory to inherit from'
+        required: false
+        default: ''
+        type: string
+
+# A failed nightly is information, not a blocker of anything: nothing runs
+# after it on the schedule. But a nightly that silently stops running is worse
+# than one that fails loudly, so the job is never cancelled by a newer one
+# mid-write into the shared corpus.
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: asterfuzz-nightly
+  cancel-in-progress: false
+
+env:
+  ENGINE: /home/ubuntu/asterafl/target/release/asterafl
+  SYSCALLS: /home/ubuntu/asterafl/syscalls.txt
+  WORKDIR: /home/ubuntu/asterfuzz-nightly
+  KERNEL_ISO: /home/ubuntu/asterfuzz/asterfuzz.iso
+
+jobs:
+  fuzz:
+    name: inherit corpus and run the engine
+    runs-on: [self-hosted, fuzzing]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      # The nightly corpus lives outside the repo on purpose: it is machine
+      # state, not source, and committing it would make every nightly a PR.
+      # Its provenance is reported instead: which commit of the canary, which
+      # kernel, how many seeds went in.
+      - name: report the state this run inherits
+        run: |
+          set -euo pipefail
+          K="${ASTERINAS:-/home/ubuntu/asterinas}"
+          echo "kernel: $(git -C "$K" rev-parse --short HEAD) $(git -C "$K" log -1 --pretty=%s)"
+          echo "canary: $(git rev-parse --short HEAD)"
+          IN="${{ inputs.inherit }}"
+          IN="${IN:-$WORKDIR/corpus/nightly}"
+          if [ -d "$IN" ]; then
+            echo "inherit: $IN ($(ls "$IN" | grep -c '\.prog$' || true) programs)"
+          else
+            echo "inherit: nothing at $IN -- starting from the committed seeds"
+            IN=""
+          fi
+          echo "IN=$IN" >> "$GITHUB_ENV"
+
+      # Coverage extraction needs the nightly toolchain that built the
+      # instrumented kernel (see docs/FINDINGS_LEDGER.md 1g): the profraw
+      # parser must match the rustc that emitted the counters.
+      - name: run the engine
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORKDIR/corpus" "$WORKDIR/mc" "$WORKDIR/out"
+          if [ -n "$IN" ]; then
+            SEEDS="$IN"
+          else
+            SEEDS="$GITHUB_WORKSPACE/canary/cases"
+          fi
+          NIGHTLY=~/.rustup/toolchains/nightly-2026-07-21-x86_64-unknown-linux-gnu
+          export ASTERFUZZ_MINICOV="$WORKDIR/mc"
+          export ASTERFUZZ_LLVM_PROFDATA="$NIGHTLY/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata"
+          export ASTERFUZZ_LD_LIBRARY_PATH="$NIGHTLY/lib"
+          "$ENGINE" \
+            -seeds "$SEEDS" \
+            -n "${{ inputs.rounds || '500' }}" \
+            -table "$SYSCALLS" \
+            -out "$WORKDIR/out" \
+            2>&1 | tee "$WORKDIR/engine.log"
+          echo "engine exit $?"
+
+      - name: distill the grown corpus (cmin)
+        run: |
+          set -euo pipefail
+          Q="$WORKDIR/out/queue"
+          [ -d "$Q" ] || { echo "::warning::engine produced no queue"; exit 0; }
+          python3 tools/cmin.py --features "$Q" --json | tee "$WORKDIR/cmin.json"
+
+      # The promote half of the roadmap: keep only what cmin kept, and publish
+      # the distilled set back as tomorrow's inherit point. Monotonic growth is
+      # the nightly's acceptance criterion, so the count is compared, not just
+      # eyeballed.
+      - name: promote distilled seeds into the nightly corpus
+        run: |
+          set -euo pipefail
+          Q="$WORKDIR/out/queue"
+          [ -d "$Q" ] || exit 0
+          mkdir -p "$WORKDIR/corpus/nightly"
+          BEFORE=$(ls "$WORKDIR/corpus/nightly" | grep -c '\.prog$' || true)
+          python3 tools/cmin.py --features "$Q" --queue "$Q" --apply "$WORKDIR/corpus/nightly"
+          AFTER=$(ls "$WORKDIR/corpus/nightly" | grep -c '\.prog$' || true)
+          echo "nightly corpus: $BEFORE -> $AFTER programs"
+          echo "corpus must not shrink" && [ "$AFTER" -ge "$BEFORE" ]
+
+      - name: judge new entries against the baseline
+        id: judge
+        run: |
+          set -uo pipefail
+          Q="$WORKDIR/out/queue"
+          [ -d "$Q" ] || { echo "new=0" >> "$GITHUB_OUTPUT"; exit 0; }
+          # New programs first prove they are interesting, then get judged.
+          python3 tools/canary.py \
+            --canary "$GITHUB_WORKSPACE/canary" \
+            --out "$WORKDIR/nightly-report.json" \
+            --no-new-is-fine \
+            --scratch "$WORKDIR/scratch" \
+            --jobs 2 \
+            --only "$(ls "$Q"/*.prog 2>/dev/null | head -50 | xargs -n1 basename | sed 's/\.prog$//' | paste -sd,)" \
+            || true
+          python3 - <<'PY'
+          import json
+          r = json.load(open("/home/ubuntu/asterfuzz-nightly/nightly-report.json"))
+          new = r.get("new", [])
+          open("/home/ubuntu/asterfuzz-nightly/new-findings.json", "w").write(
+              json.dumps(new, indent=2))
+          print("%d new findings to draft" % len(new))
+          PY
+
+      - name: upload engine artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-engine
+          path: |
+            /home/ubuntu/asterfuzz-nightly/engine.log
+            /home/ubuntu/asterfuzz-nightly/cmin.json
+            /home/ubuntu/asterfuzz-nightly/nightly-report.json
+          if-no-files-found: ignore
+
+  # New findings become issue drafts -- not issues. The whole point of a draft
+  # is that a human reduces the program before it is filed: the fuzzer's own
+  # reproduction is whatever 40 syscalls it happened to mutate into, and the
+  # title must be the dedup key so the issue list deduplicates the way the
+  # baseline does.
+  issue-draft:
+    name: draft issues for new findings
+    needs: fuzz
+    if: always() && needs.fuzz.result == 'success'
+    runs-on: [self-hosted, fuzzing]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: one draft per new finding
+        run: |
+          set -euo pipefail
+          F=/home/ubuntu/asterfuzz-nightly/new-findings.json
+          [ -f "$F" ] || { echo "no findings file -- nothing to draft"; exit 0; }
+          python3 tools/draft_issues.py \
+            --findings "$F" \
+            --report /home/ubuntu/asterfuzz-nightly/nightly-report.json \
+            --out-dir issues-drafts
+
+      # Drafts are uploaded, not opened: writing to the tracker is a human
+      # decision the pipeline prepares but does not make. This is also what
+      # keeps the workflow honest on a token-less self-hosted runner.
+      - name: upload drafts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: issue-drafts
+          path: issues-drafts
+          if-no-files-found: ignore
