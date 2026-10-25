@@ -353,7 +353,8 @@ def parse_md5(console: str, begin: str, end: str) -> dict:
 def check(console: str, ops, model_replay, strict_image: bool,
           dur: float | None = None, timeout_s: int | None = None,
           timed_out: bool = False, base_image: bytes | None = None,
-          post_image: bytes | None = None) -> dict:
+          post_image: bytes | None = None,
+          crash_state=None) -> dict:
     """Returns findings + per-op verdicts.
 
     strict_image: True when the guest mounted a filesystem the symbolic model
@@ -554,6 +555,22 @@ def check(console: str, ops, model_replay, strict_image: bool,
     # hang, no crash, strict image) with both images in hand.
     if not hung and not crashed and strict_image:
         findings.extend(_leak_findings(base_image, post_image))
+
+    # L5, crash-consistency (Hydra/SymC3): only rounds that were actually
+    # cut mid-flight carry a synced snapshot worth judging. A clean round's
+    # remount already proved persistence in L3, and classify() against an
+    # uncut image would just re-derive L3's answer. The crash_state arrives
+    # from the replay; post_image is the cut image itself.
+    if (crash_state is not None and not hung and not crashed
+            and strict_image and post_image is not None):
+        from .crashcase import classify
+        report = classify(post_image, crash_state, model_replay.final_tree)
+        for v in report.get("violations", []):
+            findings.append({
+                "kind": "crashcase", "layer": "L5",
+                "dedup": "crashcase:" + v["kind"] + ":" + v.get("path", ""),
+                "detail": v.get("kind", "?") + " " + v.get("path", "")
+                          + (": " + v["detail"] if v.get("detail") else "")})
 
     # L3: persistence/integrity — compare the remounted tree with the tree
     # the program should have produced. Two sources for "should": the model's
