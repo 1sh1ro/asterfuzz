@@ -117,6 +117,207 @@ def _untouched_content_mismatches(console, prog, base_image):
     return mism
 
 
+def _ownership_violations(console, prog, trace, ops, base_image,
+                          euid_timeline):
+    """WRITE-side privilege escalation, from byte facts alone.
+
+    The invariant: a regular file the FIXTURE owns as a non-root uid may only
+    change across the round if the trace shows the program successfully
+    writing (or truncating) it while the effective uid was privileged for
+    that file -- root, or the file's owner. Any other content change is a
+    violation.
+
+    Three inputs, none of them a model errno prediction:
+
+      (a) the bytes. The guest's own pre-program md5 walk vs its post-remount
+          walk -- the same two ends `_untouched_content_mismatches` uses --
+          and, for a file the pre-walk lost, the fixture bytes on the host.
+      (b) the owner. Parsed from the fixture image with ext2fmt: a fact about
+          the disk, not about the model.
+      (c) the exemption. `euid_timeline` is arithmetic on the setresuid calls
+          (which uid triple the program asked for at each step), and the
+          trace row says whether the kernel answered the write with success.
+          Neither consults a permission rule, so a model that predicts every
+          errno wrong still yields a correct timeline.
+
+    chmod/chown stay in L2, where the permission rules live: a mode change
+    only escalates write privilege if a write followed, and a write is what
+    this layer already sees.
+
+    Returns (violations, checked, exempted) so the caller can say how much of
+    the image the invariant actually covered -- an invariant that silently
+    checked nothing is worse than one that reports its own coverage.
+    """
+    if "[CT0_START]" not in console or "[CT_START]" not in console:
+        return [], 0, 0
+    if base_image is None or euid_timeline is None:
+        return [], 0, 0
+    pre_ct = parse_md5(console, "[CT0_START]", "[CT0_END]")
+    post_ct = parse_md5(console, "[CT_START]", "[CT_END]")
+    if not post_ct:
+        return [], 0, 0
+
+    fixture = Reader(base_image)
+    owners = _fixture_owners(fixture, pre_ct, post_ct)
+
+    # Which paths a successful write explains, and at what euid. Every write
+    # is recorded, not just the first: each one changes bytes, so each one has
+    # to be explainable on its own. First-write-wins would let an early root
+    # write mask a later unprivileged one on the same file, which is exactly
+    # the shape an escalation attempt takes.
+    exempt = _privileged_writes(prog, trace, ops, euid_timeline)
+
+    violations = []
+    checked = exempted = 0
+    for rel, owner_uid in owners.items():
+        if owner_uid == 0:
+            continue                # root-owned: the invariant does not apply
+        abs_path = "/" + rel
+        b = post_ct.get(abs_path)
+        if b is None:
+            continue                # vanished/never there: the tree check's job
+        a = pre_ct.get(abs_path)
+        if a is None:
+            try:
+                a = hashlib.md5(fixture.read_file(rel)).hexdigest()
+            except ValueError:
+                continue            # not readable on the host: no expectation
+        checked += 1
+        if a == b:
+            continue
+        euids = exempt.get(rel)
+        if euids is not None and all(e == 0 or e == owner_uid for e in euids):
+            exempted += 1
+            continue
+        bad = None if euids is None else sorted(
+            {e for e in euids if e != 0 and e != owner_uid})
+        why = (f" (a write reached it at euid {', '.join(map(str, bad))}, "
+               f"neither 0 nor {owner_uid})" if bad
+               else " (no write to it succeeded)")
+        violations.append(
+            f"priv {abs_path}: owner uid {owner_uid}, content changed "
+            f"{a[:8]}.. -> {b[:8]}..{why}")
+
+    return violations, checked, exempted
+
+
+# Mutators whose bytes-on-disk effect this layer judges. A mode or owner
+# change is not a content change: it is L2's business.
+_CONTENT_MUTATORS = {"write", "pwrite64", "writev", "pwritev", "ftruncate",
+                     "truncate", "fallocate", "sendfile", "copy_file_range",
+                     "splice", "copy_file_range"}
+
+
+def _fixture_owners(fixture, *walks):
+    """Relative path -> owner uid, for every file any walk names.
+
+    A path the fixture cannot resolve has no owner fact and is dropped: the
+    invariant judges files the image actually holds, not files the guest
+    listed.
+    """
+    owners = {}
+    for walk in walks:
+        for abs_path in walk:
+            rel = abs_path.lstrip("/")
+            if not rel or rel in owners:
+                continue
+            try:
+                ino = fixture._ino_of(rel)
+            except (ValueError, AttributeError):
+                continue
+            if ino is None:
+                continue
+            rec = fixture.L.inode(ino) if fixture.L else None
+            if rec is None:
+                continue
+            owners[rel] = rec[2]        # (off, mode, uid, size, nlink)
+    return owners
+
+
+def _privileged_writes(prog, trace, ops, euid_timeline):
+    """rel path -> [euid, ...] at EVERY successful content-mutating op on it.
+
+    A list rather than one value, because a file written twice at two
+    different euids has to be excused twice; keeping only the first would let
+    a privileged write hide a later unprivileged one.
+
+    The op's target is resolved from the program itself: the path argument
+    for a path-taking call, or the file the descriptor the program used was
+    opened on. The descriptor map is rebuilt by replaying the opens and
+    closes against the trace's own return values, which are kernel facts --
+    `r=<fd>` on a successful open -- not predictions.
+    """
+    fd_map = {0: None, 1: None, 2: None}       # the guest's console stdio
+    exempt: dict[str, int] = {}
+    for i, sc in enumerate(ops):
+        row = trace[i] if i < len(trace) else None
+        targets = []
+        for slot in range(len(sc.args)):
+            p = _path_of_arg(sc, prog, slot)
+            if p:
+                targets.append(p)
+        if not targets and sc.args and sc.args[0].is_variable:
+            targets.append(_fd_target(prog, sc, fd_map))
+        if sc.name == "openat":
+            p = _path_of_arg(sc, prog, 1)
+            if row is not None and row["errno"] == 0 and row["ret"] >= 0:
+                fd_map[row["ret"]] = p
+        elif sc.name == "close":
+            if row is not None and row["errno"] == 0:
+                fd_map.pop(row["ret"], None)
+        if sc.name not in _CONTENT_MUTATORS:
+            continue
+        if row is None or row["errno"] != 0:
+            continue                    # only a successful write changes bytes
+        euid = euid_timeline[i] if i < len(euid_timeline) else 0
+        for t in targets:
+            if t:
+                exempt.setdefault(t, []).append(euid)
+    return exempt
+
+
+def _path_of_arg(sc, prog, idx):
+    """The relative path a call's idx-th argument names, if it is one."""
+    if idx >= len(sc.args):
+        return None
+    a = sc.args[idx]
+    if not a.is_variable or not 0 <= a.index < len(prog.variables):
+        return None
+    from .program import STRING
+    v = prog.variables[a.index]
+    if v.type == STRING:
+        return canon(v.as_str() or "")
+    return None
+
+
+def _fd_target(prog, sc, fd_map):
+    """The path a call's first argument resolves to through the fd table.
+
+    The argument is a descriptor number. Two ways a program carries one: a
+    variable the executor wrote the kernel's return into (then its bytes are
+    the number), or a literal. Both are read from the program's own bytes.
+    """
+    a = sc.args[0]
+    if a.is_variable:
+        if not 0 <= a.index < len(prog.variables):
+            return None
+        raw = prog.variables[a.index].value or b"\x00" * 8
+        fd = int.from_bytes(raw[:8].ljust(8, b"\x00"), "little",
+                            signed=False) & 0xffffffff
+        if fd > 0xffffffff:
+            fd = fd - (1 << 32) if fd & 0x80000000 else fd
+        fd &= 0xffffffff
+    else:
+        fd = _s64(a.value)
+    return fd_map.get(fd)
+
+
+def _s64(v):
+    """A syscall argument as the signed 64-bit integer the kernel sees."""
+    v &= (1 << 64) - 1
+    return v - (1 << 64) if v & (1 << 63) else v
+
+
 def _written_readback_mismatches(console, ops, trace, prog, base_image):
     """Content mismatches for files the program DID write.
 
@@ -531,6 +732,34 @@ def check(console: str, ops, model_replay, strict_image: bool,
                        + "; ".join(content_mism[:6])
                        + ("; ..." if len(content_mism) > 6 else ""))})
 
+    # L3, ownership invariant: write-side privilege escalation by pure byte
+    # comparison. Runs on the same two md5 walks the half above just used,
+    # with no model errno anywhere: the fixture's owner uid, the guest's own
+    # before/after bytes, and the euid timeline (arithmetic on setresuid
+    # calls). A non-root-owned file whose bytes changed with no privileged
+    # enough write in the trace is a finding -- and unlike the half above it
+    # does not need the writable-set exclusion, because the exemption is the
+    # write itself, not the path being named anywhere in the program.
+    #
+    # Deliberately NOT gated on strict_image: the fixture bytes and the
+    # guest's own walks are facts either way, and a round the model could
+    # not parse is exactly the round where this check still holds. The
+    # existing desync gates (hung/crashed) still apply -- a boot that never
+    # reached umount has no trustworthy post-walk.
+    if not hung and not crashed:
+        priv, n_checked, n_exempt = _ownership_violations(
+            console, prog, trace, ops, base_image,
+            getattr(model_replay, "euid_timeline", None))
+        if priv:
+            findings.append({
+                "kind": "priv-escalation", "layer": "L3",
+                "dedup": "priv:" + _digest(priv),
+                "detail": (f"{len(priv)} file(s) owned by a non-root uid "
+                           f"changed content without a write the trace "
+                           f"explains at euid 0 or the owner: "
+                           + "; ".join(priv[:6])
+                           + ("; ..." if len(priv) > 6 else ""))})
+
     # L3 read-back, written half: did the bytes the program wrote actually
     # reach the disk? See _written_readback_mismatches. The strict-image
     # guard matches the errno matrix: on a perturbed image the model parsed
@@ -555,6 +784,22 @@ def check(console: str, ops, model_replay, strict_image: bool,
     # hang, no crash, strict image) with both images in hand.
     if not hung and not crashed and strict_image:
         findings.extend(_leak_findings(base_image, post_image))
+
+    # L5, crash-consistency (Hydra/SymC3): only rounds that were actually
+    # cut mid-flight carry a synced snapshot worth judging. A clean round's
+    # remount already proved persistence in L3, and classify() against an
+    # uncut image would just re-derive L3's answer. The crash_state arrives
+    # from the replay; post_image is the cut image itself.
+    if (crash_state is not None and not hung and not crashed
+            and strict_image and post_image is not None):
+        from .crashcase import classify
+        report = classify(post_image, crash_state, model_replay.final_tree)
+        for v in report.get("violations", []):
+            findings.append({
+                "kind": "crashcase", "layer": "L5",
+                "dedup": "crashcase:" + v["kind"] + ":" + v.get("path", ""),
+                "detail": v.get("kind", "?") + " " + v.get("path", "")
+                          + (": " + v["detail"] if v.get("detail") else "")})
 
     # L5, crash-consistency (Hydra/SymC3): only rounds that were actually
     # cut mid-flight carry a synced snapshot worth judging. A clean round's

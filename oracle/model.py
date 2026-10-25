@@ -370,6 +370,14 @@ class Replay:
     # point could leave on disk. See CrashState. None only for replays built
     # by old callers that never asked for it.
     crash: "CrashState | None" = None
+    # Effective uid before each syscall ran: euid_timeline[i] is the euid the
+    # program entered op i with. This is the ownership invariant's only tie
+    # to the model, and it is deliberately mechanical -- the timeline is
+    # arithmetic on the setresuid calls, never a permission rule or a
+    # predicted errno. A model that answers every errno wrong still produces
+    # a correct timeline as long as it applies the uid transitions the
+    # program asked for. Length == len(expects), or None for old callers.
+    euid_timeline: list | None = None
 
 
 class CrashState:
@@ -910,8 +918,11 @@ class SysReplay:
 
     def replay(self) -> Replay:
         expects, enabled, stateful = [], [], []
+        euids = []          # euid BEFORE each op: the ownership invariant's
+                            # only model input, and purely arithmetic
         for sc in self.p.syscalls:
             before = self.fingerprint()
+            euids.append(self.euid)
             handler = getattr(self, "sc_" + sc.name, None)
             if handler is None:
                 # No semantics encoded. Report success and mark the op
@@ -937,7 +948,7 @@ class SysReplay:
         return Replay(expects=expects, final_tree=self.t.nodes,
                       base=self.base,
                       notes=self.notes, enabled=enabled, stateful=stateful,
-                      crash=self.crash)
+                      crash=self.crash, euid_timeline=euids)
 
     def _args(self, sc):
         return [self._arg(a) for a in sc.args]
@@ -1367,6 +1378,47 @@ class SysReplay:
 
     def sc_writev(self, sc):
         return self._rw_common(sc, True)[0]
+
+    def sc_pwrite64(self, sc):
+        k, fd = self._arg(self._a(sc, 0), fd=True)
+        if k != "fd":
+            return E_BADF
+        off = self._int(self._a(sc, 3))
+        if off is not None and off < 0:
+            return E_INVAL
+        count = self._int(self._a(sc, 2))
+        if count is not None and count < 0:
+            return E_INVAL
+        if fd.kind == "char":
+            return E_OK
+        acc = fd.flags & O_ACCMODE
+        if acc == 0 or fd.kind == "dir":
+            return E_BADF
+        node = self.t.nodes.get(fd.path)
+        if node is None:
+            return E_BADF
+        eff = min(count if count is not None else 0, BUF_MAX)
+        base = off if off is not None else fd.pos
+        node["size"] = max(node["size"], base + max(0, eff))
+        self.crash.touch(canon(fd.path))
+        return E_OK
+
+    def sc_pread64(self, sc):
+        k, fd = self._arg(self._a(sc, 0), fd=True)
+        if k != "fd":
+            return E_BADF
+        off = self._int(self._a(sc, 3))
+        if off is not None and off < 0:
+            return E_INVAL
+        if fd.kind == "char":
+            return 0
+        acc = fd.flags & O_ACCMODE
+        if acc == O_WRONLY or fd.kind == "dir":
+            return E_BADF
+        node = self.t.nodes.get(fd.path)
+        if node is None:
+            return E_BADF
+        return E_OK
 
     def sc_lseek(self, sc):
         k, fd = self._arg(self._a(sc, 0), fd=True)
