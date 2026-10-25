@@ -248,220 +248,40 @@ class Corpus:
 
 
 def make_image_mutator(seed_image):
-    """Image-dimension mutators: ext2-aware havoc, structure pokes, block splice.
+    """Image-dimension mutator: syzkaller-style bit-level havoc, block splice.
 
-    Offsets are parsed out of the superblock instead of hardcoded. The image
-    being poked is now a corpus entry that earlier rounds already modified, so
-    the block size, inode size and group-descriptor position are no longer
-    guaranteed to be the seed's -- and a poke that lands on the wrong field is
-    worse than no poke, because it spends a round to learn nothing.
+    Measured (FINDINGS_LEDGER §1c): the structural pokes this function used
+    to carry are decorative for coverage -- four perturbed fixtures changed
+    nothing the guest could see, ten hand-built geometry candidates added
+    zero functions, and coverage steps only where the inode cache's B-tree
+    grows. The only image property worth spending boots on is one random
+    flips already reach: a byte somewhere in the metadata region that the
+    kernel parses differently. Field-level aiming adds nothing that random
+    flips inside the same region do not.
+
+    Offsets are still parsed out of the superblock -- for the *guard*, not
+    for aiming: havoc below the guard would land in the boot sector and the
+    superblock, where almost every flip just breaks the mount and costs a
+    boot that observes nothing. The image being mutated is a corpus entry
+    earlier rounds already modified, so the guard position is no longer
+    guaranteed to be the seed's and is re-derived each round.
 
     The returned mutator also gates which images may become a parent: a
-    superblock that no longer parses cannot be poked meaningfully and must
-    not propagate, so main.py consults `usable()` before inheriting an entry's
-    image. Without that gate a single wrecked round seeds the next generation.
+    superblock that no longer parses must not propagate, so main.py consults
+    `usable()` before inheriting an entry's image. Without that gate a
+    single wrecked round seeds the next generation. This gate is the fsck
+    step syzkaller runs before spending a boot; the harness has no separate
+    fsck pass, so parse() is what stands in for it.
     """
 
-    def u16(b, o):
-        return int.from_bytes(b[o:o + 2], "little")
-
-    def u32(b, o):
-        return int.from_bytes(b[o:o + 4], "little")
-
-    def w16(b, o, v):
-        b[o:o + 2] = (v & 0xFFFF).to_bytes(2, "little")
-
-    def w32(b, o, v):
-        b[o:o + 4] = (v & 0xFFFFFFFF).to_bytes(4, "little")
-
     def parse(data):
-        """Geometry shared with the model, so the two cannot disagree.
-
-        The mutator aims pokes at fields by name; the model reads the same
-        fields to learn what the filesystem holds. Separate parsers mean a
-        silent disagreement, and every divergence after it is noise.
+        """Geometry for the guard and the gate. The model reads the same
+        fields to learn what the filesystem holds; separate parsers would
+        mean a silent disagreement, and every divergence after it is noise.
         """
         return ext2fmt.parse(data)
 
 
-    def pick_inode(rng, L, data, kinds):
-        """Random inode of one of `kinds` (S_IFMT values), or (None, None).
-
-        Biased toward low inode numbers on purpose. Real content lives there --
-        the reserved set, the root directory, lost+found, and whatever earlier
-        rounds created -- while a uniform scan over the whole table lands on a
-        free inode almost every time, where a poke is invisible. Failing that,
-        fall back to a free inode anyway: ext2 does not clear i_size or
-        i_block on allocation, so a stale value written into a free inode is
-        exactly what the next allocation will inherit.
-        """
-        hi = L.n_inodes_usable
-        lo_hi = max(3, min(hi, 64))
-        for _ in range(40):
-            ino = (rng.randrange(2, lo_hi) if rng.random() < 0.75
-                   else rng.randrange(2, hi))
-            off = L.inode_off(ino)
-            if off is not None and u16(data, off) & 0xF000 in kinds:
-                return ino, off
-        ino = rng.randrange(2, hi)
-        off = L.inode_off(ino)
-        return (ino, off) if off is not None else (None, None)
-
-    # -- structure pokes ---------------------------------------------------
-    def p_magic(data, L, rng):
-        w16(data, L.sb + 0x38, rng.choice([0x0000, 0x1234, 0xFFFF, 0xEF52]))
-        return True
-
-    def p_incompat(data, L, rng):
-        # s_feature_incompat. The old poke flipped a random bit here, which
-        # usually either did nothing or set a bit that made the mount fail for
-        # a reason unrelated to the bit we meant to test. Setting a *named*
-        # unsupported feature instead is deterministic: the kernel must refuse,
-        # and the refusal is the code path under test.
-        for bit in (0x40, 0x4000, 0x8000, 0x10000):  # extents/crypt/verity/orphan
-            w32(data, L.sb + 0x60, u32(data, L.sb + 0x60) | bit)
-        return True
-
-    def p_isize(data, L, rng):
-        # i_size at length-semantics boundaries. This poke was already
-        # correct, except its base and stride were hardcoded for a 4K/128B
-        # filesystem; now it follows the parsed inode table.
-        hit = 0
-        for _ in range(rng.randint(1, 3)):
-            ino, off = pick_inode(rng, L, data, (0x8000, 0x4000))
-            if off is None:
-                continue
-            w32(data, off + 4, rng.choice(BOUNDARY_SIZES))
-            hit += 1
-        return hit > 0
-
-    def p_mode(data, L, rng):
-        # i_mode. The old `mode_flip` poke picked a random byte in a 4K window
-        # of the inode table: i_mode is 2 of every 128 bytes, so the name was
-        # doing all the work and ~98% of its hits landed on i_uid, i_atime or
-        # padding. Aim at the field.
-        hit = 0
-        for _ in range(rng.randint(1, 2)):
-            ino, off = pick_inode(rng, L, data, (0x8000, 0x4000, 0xA000))
-            if off is None:
-                continue
-            w16(data, off, rng.choice([0o000, 0o777, 0o4755, 0o2755, 0o1777,
-                                       0o7777, 0o644]))
-            hit += 1
-        return hit > 0
-
-    def p_links(data, L, rng):
-        # i_links_count: zero on a still-linked file, or a count no unlink
-        # sequence can legitimately produce.
-        hit = 0
-        for _ in range(rng.randint(1, 2)):
-            ino, off = pick_inode(rng, L, data, (0x8000,))
-            if off is None:
-                continue
-            w16(data, off + 0x1A, rng.choice([0, 1, 2, 0xFFFF, 300]))
-            hit += 1
-        return hit > 0
-
-    def p_dtime(data, L, rng):
-        # i_dtime nonzero while the link count still claims the inode is live:
-        # a file the allocator considers free but the directory still names.
-        hit = 0
-        for _ in range(rng.randint(1, 2)):
-            ino, off = pick_inode(rng, L, data, (0x8000, 0x4000))
-            if off is None:
-                continue
-            w32(data, off + 0x14, rng.randrange(1, 2 ** 31))
-            hit += 1
-        return hit > 0
-
-    def p_blockptr(data, L, rng):
-        # i_block[] redirection: point a live file's direct block at metadata
-        # (superblock, GDT, bitmaps, inode table) or at one of its own
-        # siblings. This is how an image reaches a state where two paths
-        # alias one block -- exactly what ext2's allocator cannot represent
-        # and what L3 integrity is best at catching. Random bytes essentially
-        # never land here.
-        #
-        # The slot to overwrite comes from the pointers that actually hold a
-        # block number, never from the inode's i_size. Deriving it from i_size
-        # made this operator dead code: the only regular file on a fresh mke2fs
-        # image reports 4 MB, so every candidate inode was rejected by the
-        # "too big" guard and the poke fired 0 times in 400 measured attempts.
-        # A size that disagrees with the block pointers is exactly the state
-        # worth generating, so i_size has no business gating it.
-        hit = 0
-        for _ in range(rng.randint(1, 2)):
-            ino, off = pick_inode(rng, L, data, (0x8000, 0x4000))
-            if off is None:
-                continue
-            live = [k for k in range(ext2fmt.I_BLOCKS)
-                    if u32(data, off + 0x28 + k * 4)]
-            k = rng.choice(live) if live else 0
-            cur = u32(data, off + 0x28 + k * 4)
-            sibs = [u32(data, off + 0x28 + j * 4)
-                    for j in range(ext2fmt.I_BLOCKS)
-                    if u32(data, off + 0x28 + j * 4) not in (0, cur)]
-            if sibs and rng.random() < 0.4:
-                # Alias a sibling: two paths backed by one block.
-                tgt = rng.choice(sibs)
-            else:
-                grp = L.groups[0]
-                tgt = rng.choice([0, 1, grp["bb"], grp["ib"], grp["it"],
-                                  grp["it"] + 1, grp["it"] + 2])
-            w32(data, off + 0x28 + k * 4, tgt)
-            hit += 1
-        return hit > 0
-
-    def dir_entries(data, L, ino):
-        """Walk a directory inode's first data block.
-
-        Returns (block_offset, [(entry_offset, inode, name), ...]) or None.
-        The walk self-validates: every rec_len must be 4-aligned, stay inside
-        the block, and land exactly on the end. A block that fails the check
-        is not a directory we understand, and the poke declines rather than
-        writing a field offset it guessed.
-        """
-        off = L.inode_off(ino)
-        if off is None or u16(data, off) & 0xF000 != 0x4000:
-            return None
-        blk = u32(data, off + 0x28)
-        size = u32(data, off + 4)
-        if not blk or blk * L.bs + L.bs > len(data):
-            return None
-        base = blk * L.bs
-        end = min(size, L.bs)
-        out, cur = [], 0
-        while cur + 8 <= end:
-            rec = u16(data, base + cur + 4)
-            nlen = data[base + cur + 6]
-            if rec < 12 or rec & 3 or cur + rec > end or 8 + nlen > rec:
-                return None
-            inum = u32(data, base + cur)
-            if inum and nlen:
-                out.append((cur, inum,
-                            bytes(data[base + cur + 8:base + cur + 8 + nlen])))
-            cur += rec
-        return (base, out) if cur == end and out else None
-
-    def p_dentry(data, L, rng):
-        # Cross a directory entry to a different inode: the name says one
-        # thing, the inode number says another. Produces a dentry->inode
-        # mismatch, i.e. the same file reachable under two names or a name
-        # resolving to the reserved bad-blocks inode.
-        found = dir_entries(data, L, 2)
-        if not found or len(found[1]) < 2:
-            return False
-        base, ents = found
-        for _ in range(4):
-            cur, inum, _name = rng.choice(ents)
-            tgt = rng.choice([1, 7, 11, rng.randrange(1, max(2, L.n_inodes_usable))])
-            if tgt == inum:
-                continue
-            w32(data, base + cur, tgt)
-            return True
-        return False
-
-    # -- byte level --------------------------------------------------------
     def havoc(data, rng, lo):
         # 2-3 separate regions of 2-12 bytes. The old version did 1-4 bytes
         # in one region on 55% of rounds -- roughly 1.2 bytes per mutated
@@ -499,12 +319,16 @@ def make_image_mutator(seed_image):
         data[a:b] = donor[a:b]
         return True
 
-    # Weighted toward the pokes that reach states random bytes cannot.
-    POKES = [p_dentry, p_dentry, p_blockptr, p_blockptr, p_isize, p_isize,
-             p_mode, p_mode, p_links, p_dtime, p_incompat, p_magic]
-
     def mutate(base, donor, rng):
-        """Return mutated bytes. Always differs from `base`."""
+        """Return mutated bytes. Always differs from `base`.
+
+        Bit-level operators only, in the syzkaller mold: bit flips, byte
+        arithmetic, block-region splice. The guard keeps every flip inside
+        the region the kernel actually parses (above the group descriptors);
+        `mountable()` below is the gate that keeps a wrecked parent from
+        seeding the next generation, standing in for the fsck pass
+        syzkaller runs before spending an execution.
+        """
         data = bytearray(base)
         L = parse(data)
         if L is None:
@@ -519,11 +343,7 @@ def make_image_mutator(seed_image):
 
         if rng.random() < 0.25:
             splice(data, donor, rng, L)
-        roll = rng.random()
-        if roll < 0.70:
-            POKES[rng.randrange(len(POKES))](data, L, rng)
-        if roll >= 0.20:
-            havoc(data, rng, L.guard)
+        havoc(data, rng, L.guard)
         if bytes(data) == base:
             havoc(data, rng, L.guard)
         if bytes(data) == base:
@@ -555,7 +375,4 @@ def make_image_mutator(seed_image):
 
     mutate.usable = mountable
     return mutate
-
-
-BOUNDARY_SIZES = [0, 1, 511, 512, 4095, 4096, 65535, 65536, 1048576]
 
