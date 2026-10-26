@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from oracle import oracle                                    # noqa: E402
 from oracle.model import SysReplay, Tree, tree_from_image     # noqa: E402
-from oracle.program import LONG, Arg, Program, STRING, Syscall  # noqa: E402
+from oracle.program import LONG, Arg, Program, Syscall  # noqa: E402
 
 AT_FDCWD = -100
 
