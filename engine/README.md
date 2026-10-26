@@ -392,8 +392,8 @@ from the corpus entry that produced it. The `*xattr` syscalls parse and
 namespace-check the attribute name *before* resolving the path, so a missing
 path combined with a name in no namespace reports `EOPNOTSUPP` where Linux
 reports `ENOENT` — the path is never reached. Same class as the `openat` one.
-Report and patch: `../docs/github_issue_xattr_name_before_path.md` and
-`../docs/asterafl_xattr_order.patch` (verified to apply with `git apply --check`).
+Report and patch: `../docs/issues/github_issue_xattr_name_before_path.md` and
+`../docs/issues/asterafl_xattr_order.patch` (verified to apply with `git apply --check`).
 Not applied here: rebuilding the kernel is out of scope for the fuzzer.
 
 **Findings that are the oracle's fault, not the kernel's.** The run's

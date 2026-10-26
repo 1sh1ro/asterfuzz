@@ -5,7 +5,7 @@
 诚实的现状声明：截至本文写作，仓库里 CI 相关的实现是**零**——没有
 workflow 文件、没有测试目录、没有金丝雀脚本、没有分歧清单。已有的
 是零件（引擎、插件、oracle、模型、两套检查脚本、一次跑完的测试），
-以及一套设计（`PILOT_PROPOSAL.md` 第四节的四层金字塔）。本文把"零件
+以及一套设计（`PROPOSAL.md` 第四节的四层金字塔）。本文把"零件
 + 设计"变成一张可以逐项打勾的施工图。每一项都给出：要新建的文件、
 关键内容、验收标准、依赖。
 
@@ -177,7 +177,7 @@ runner 上内核 ISO + OVMF 是现成的；CI 层面以内核源码树 hash 为�
 **判定链自己的参照物错了**。`fallocate` 的参数顺序整个整轮测试都是错的
 （`mode` 从第四个槽位读），所以"mode N 返回 X"其实都是"别的参数里恰好
 是 N"。已 filed 的那份缺陷报告因此重写了——详见
-`docs/github_issue_fallocate_returns_success_on_ext2.md` 的更正段落。
+`docs/issues/github_issue_fallocate_returns_success_on_ext2.md` 的更正段落。
 差分判定的参照物如果是另一个模型，就必须再有一个不依赖任何模型的对照
 （这里是在服务器自己的 Linux 上编译运行的 C 程序）。
 
@@ -299,7 +299,7 @@ invalid×12、errno×8、reject×5、incorrect×4、wrong×3。
 
 **第一步（种子条目闭环，无需任何新基建）**：手写两条知识库条目
 （`parse_gpt` ↔ GPT 头字段域；`fallocate` ↔ mode×fd 域——素材即
-`docs/github_issue_*.md` 两份报告），据此构造一次定向夜间运行的
+`docs/issues/github_issue_*.md` 两份报告），据此构造一次定向夜间运行的
 ops 集，与同预算的随机运行对照改动区域产出。
 
 ### 5.5 已落地：算子知识库（2026-10-03）
@@ -354,7 +354,7 @@ token）；`draft` 把锚点和候选值填好，留给模型/人的只有 `valu
 
 **还没做的**：A/B 对照运行（§5.4 的验收本身），以及结构层（覆盖矩阵）。
 
-## 六、验收指标（对齐 PILOT_PROPOSAL 第六节）
+## 六、验收指标（对齐 PROPOSAL 第六节）
 
 | 指标 | 目标 | 由哪阶段交付 |
 |---|---|---|
