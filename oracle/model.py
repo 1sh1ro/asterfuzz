@@ -371,12 +371,12 @@ class Replay:
     # by old callers that never asked for it.
     crash: "CrashState | None" = None
     # Effective uid before each syscall ran: euid_timeline[i] is the euid the
-    # program entered op i with. This is the ownership invariant's only tie
-    # to the model, and it is deliberately mechanical -- the timeline is
-    # arithmetic on the setresuid calls, never a permission rule or a
-    # predicted errno. A model that answers every errno wrong still produces
-    # a correct timeline as long as it applies the uid transitions the
-    # program asked for. Length == len(expects), or None for old callers.
+    # program entered op i with. The ownership invariant (writes) and the
+    # read-side invariant both use this, and it is deliberately mechanical --
+    # the timeline is arithmetic on the setresuid calls, never a permission
+    # rule or a predicted errno. A model that answers every errno wrong still
+    # produces a correct timeline as long as it applies the uid transitions
+    # the program asked for. Length == len(expects), or None for old callers.
     euid_timeline: list | None = None
 
 
@@ -918,8 +918,7 @@ class SysReplay:
 
     def replay(self) -> Replay:
         expects, enabled, stateful = [], [], []
-        euids = []          # euid BEFORE each op: the ownership invariant's
-                            # only model input, and purely arithmetic
+        euids = []          # euid BEFORE each op
         for sc in self.p.syscalls:
             before = self.fingerprint()
             euids.append(self.euid)
