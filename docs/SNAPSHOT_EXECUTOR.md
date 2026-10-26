@@ -1,5 +1,18 @@
 # 快照执行器设计：把 22 s/exec 压到 5-8 s
 
+> **状态：已废弃（2026-10-24 实测封闭）。**两个前提后来都变了：
+> 1. 冷启动基线：本文写的是 v5/TGC 时代的 **22.4 s/exec**；能跑 KVM 之后
+>    冷启动降到 **~8 s/exec**，快照能省的那截本来就小了。
+> 2. 机制实测封闭：QEMU 6.2 下逐项实测 —— `savevm` 0.7 s、`loadvm` 0.53 s
+>    （但要求所有可写盘是 qcow2，raw 驱动被拒）；而 **`loadvm` 只能在 CPU 启动前
+>    （`-S`）用**，对运行中的 guest 执行会挂起 monitor；从 mid-boot 快照 `cont`
+>    后串口 60 s 无输出（guest 不开口）。复现细节见 FINDINGS_LEDGER 的相关条目。
+> 3. 还有一个结构障碍：内部快照把盘状态烘进去，而本 harness 每轮都要换镜像，
+>    真做需要每轮 qcow2 overlay + block-commit —— 那是 executor 重写，不是一个开关。
+>
+> 结论：每轮耗时无法诚实地报出一个收益，冷启动维持 ~8 s。本文保留为**已封闭的设计
+> 记录**：下面的 Phase 1-5 清单不再执行，但它们记录了一个被实测否定的方向及其原因。
+>
 P1 路线图项「接入 QEMU `savevm/loadvm` 快照执行器」的实施方案。现状：每次
 execution 是一次完整 QEMU 冷启动（v5 实测 22.4 s/exec；fk10 campaign 在共享
 负载下 12 s/exec），快照化的收益与代价都写在这里——没测的部分标为待测，
@@ -163,7 +176,7 @@ exec 的 blob 自动携带 mount+LS0 的已花费计数，**语义与现在的 b
 - [ ] baseline 重铸（快照执行器空程序 per fixture）；
 - [ ] canary 35 case 全量过快照执行器，签名与 `known-divergences.json`
       三向对账；
-- [ ] `findkeep_ab.sh` 在新底座重跑一对臂，s/exec 实测分布（≥100 次）
+- [ ] `experiments/findkeep_ab.sh` 在新底座重跑一对臂，s/exec 实测分布（≥100 次）
       进 ledger。
 
 ### Phase 5：入账（半天）

@@ -264,7 +264,7 @@ CFG 基本块；CFG 块/边是已删除的 TCG 插件那一套）。FS 模块 **
 | 离线复核工具 | `tools/fsreplay.py`（函数级并集）、`tools/blobfeatures.py`（特征级，`fn=fn/region/all` 三种模式）、`tools/linecov.py`（行级汇总：FS 模块/可达子集/逐子系统） |
 | 行级覆盖工具 | 宿主机 `llvm-profdata-0707` / `llvm-cov-0707`（2026-07-07 的 1.99.0-nightly llvm-tools，唯一能读 raw profile v10 的一批）+ `kernel/cov_kernel.elf`（= ISO 内内核，md5 一致） |
 | 行级报告 | `/tmp/rep_1.txt`（单 boot）、`/tmp/rep_A.txt`（arm A 整轮）；流水线 `merge → report` |
-| 实验脚本 | `tools/ab_arms.sh`（三臂）、`tools/covfix_ab.sh`（引导 A/B）、`tools/mkgeom.py`+`geom_*.sh`（镜像铸造/校准/扫描/读实验） |
+| 实验脚本 | `tools/experiments/ab_arms.sh`（三臂）、`tools/experiments/covfix_ab.sh`（引导 A/B）、`tools/mkgeom.py`+`geom_*.sh`（镜像铸造/校准/扫描/读实验） |
 | 实验数据（14 上） | `ab_*`（三臂）、`geom*/cal_*/rd_*`（镜像维度）、`cf_*`（引导 A/B，含 n=5）、`nr_A`/`nr_B1..15`/`nr_C1..4`（新引擎 campaign，20 实例 1 小时）+ `nr_collect/`（并集与 319 签名表） |
 | 账本 | `docs/FINDINGS_LEDGER.md`（§1b 信号、§1c 镜像维度、§1d 内容提供者、§1e 引导修复与 n=5、§1f 新引擎 campaign、§1g 行级覆盖） |
 

@@ -24,11 +24,11 @@ flowchart TB
         MUT -.->|"img=N"| DISK["disk.img 镜像维度"]
     end
 
-    subgraph GUEST["QEMU TCG 全量启动 ~22 s"]
+    subgraph GUEST["QEMU KVM 全量启动 ~8 s"]
         WL -->|"virtio-blk"| BOOT["Asterinas 内核<br/>[SXBOOT] 后执行 /bin/sysexec"]
         DISK --> BOOT
         BOOT --> CONSOLE["console: [SX n] name r= e=<br/>逐调用返回值"]
-        BOOT -.->|"TCG 插桩"| COV["cov_edge 插件<br/>512 KiB 边表"]
+        BOOT -.->|"guest minicov + monitor memsave"| COV["profraw blob<br/>llvm-profdata → features"]
     end
 
     subgraph ORACLE["asterfuzz 判定 (Python)"]
@@ -44,11 +44,20 @@ flowchart TB
         end
         subgraph L3["L3 完整性"]
             l3a["重挂载目录树 ≠ 模型树"]
+            l3b["文件内容 md5 ≠ 期望"]
+            l3c["非 root 属主文件变了而无特权写入"]
+            l3d["越权读：数据在非特权 euid 下被服务"]
+        end
+        subgraph L4["L4 泄漏"]
+            l4a["超级块计数 ≠ 位图真值"]
+        end
+        subgraph L5["L5 掉电一致性"]
+            l5a["cut 镜像不落在四 case 合法集合"]
         end
     end
 
-    COV -->|"新边 &gt; 0 才留取（确定性）"| POOL
-    L1 & L2 & L3 --> FINDINGS[("findings.json<br/>dedup 去重")]
+    COV -->|"新 feature &gt; 0 才留取（确定性）"| POOL
+    L1 & L2 & L3 & L4 & L5 --> FINDINGS[("findings.json<br/>dedup 去重")]
 ```
 
 随机与确定的分工：
@@ -58,8 +67,8 @@ flowchart TB
 | 父本选择 / 变异算子 / 变异步数 / splice 供体 | 随机（`-seed` 固定，可复现） |
 | 路径名来源 | **确定**——路径池读镜像真实内容（照 Hydra） |
 | `O_CREAT`/`O_EXCL`/`O_NONBLOCK` 对账 | **确定** |
-| 语料留取（`+edges > 0`） | **确定** |
-| L2 预期 / L3 比对 | **确定**（`model.py` 逐 op 重放） |
+| 语料留取（`+feat &gt; 0` 或新 finding） | **确定** |
+| L2 预期 / L3 比对 / L4 计数 / L5 分类 | **确定**（`model.py` 逐 op 重放 + 纯函数分类器） |
 
 注意 `ops.img` 补齐到 4 KiB 与 `[SXBOOT]` 前 panic 记为启动失败这两处，
 是流程正确性的前提而不是优化——历史上它们分别造成过第一次全量尝试的连环中止和

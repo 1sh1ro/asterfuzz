@@ -16,7 +16,7 @@ workflow 文件、没有测试目录、没有金丝雀脚本、没有分歧清�
 | 件 | 位置 | 状态 |
 |---|---|---|
 | 引擎（LibAFL，可重放） | `engine/` | 已发布二进制；语料条目落盘，天然可继承 |
-| TCG 覆盖插件 | 服务器侧 `.so` | 稳定，一次安装 |
+| minicov 覆盖 | 内核构建带 `--coverage`（`minicov` 源级插桩），`llvm-profdata`/`llvm-cov` 走 nightly 工具链 | 与内核构建同源 |
 | oracle 判定链 | `oracle/oracle.py` | 冻结重放已验证确定（同输入同判决） |
 | 模型回归检查 | `oracle/_fallocate_check.py` | 128 格 + held-fd 全绿，秒级 |
 | 已知 bug 的最小复现 | GPT 构造脚本、mode-5 两 op 程序 | 手上现成，可直接变探针 |
@@ -79,8 +79,8 @@ CI 不跑 fuzzer，跑一个从 fuzzer 资产里提炼出的**精选 case 集**�
 
 **升级：按 PR 改动选 case（diff-aware 选择器）。** 离线构建
 **程序 × 源文件覆盖矩阵**——内核带调试信息，addr→file 映射一次
-建表；每个语料程序跑一次 TCG 插件（ranges 过滤基建已有）即得它的
-覆盖文件集。PR 触发时：解析改动文件 → 子系统 → 从矩阵选覆盖命中
+建表；每个语料程序跑一次 boot、memsave 取 profraw blob，`llvm-profdata`/
+`llvm-cov` 归因即得它的覆盖文件集。PR 触发时：解析改动文件 → 子系统 → 从矩阵选覆盖命中
 这些文件的 25 条 + 全部探针。同样的时间预算，case 集自动聚焦改动面。
 这是 L1 的 v2，选择器替换即可，判定链不动。
 
@@ -202,7 +202,7 @@ runner 上内核 ISO + OVMF 是现成的；CI 层面以内核源码树 hash 为�
 ### 阶段 3：L2 每夜增量（1 天）
 
 - [ ] `.github/workflows/l2-nightly.yml`（cron 凌晨）：从
-      `corpus/nightly/` 继承启动引擎跑 N 轮；结束后 `tools/promote.py`
+      `corpus/nightly/` 继承启动引擎跑 N 轮；结束后 `tools/cmin.py --apply`
       扫描新语料条目，按边贡献挑出晋升候选，开 PR 把它们 commit 回
       `corpus/nightly/`。
 - [ ] 新 findings 自动开 issue 草稿（标题 = dedup key，正文 = console
@@ -280,7 +280,7 @@ invalid×12、errno×8、reject×5、incorrect×4、wrong×3。
 
 | 层 | 内容 | 来源 |
 |---|---|---|
-| 结构层 | 程序 × 源文件覆盖矩阵（哪条语料穿过哪些地址段） | TCG 插件 + addr→file 映射，**确定性数据** |
+| 结构层 | 程序 × 源文件覆盖矩阵（哪条语料穿过哪些地址段） | minicov blob + `llvm-cov` 的 addr→file 映射，**确定性数据** |
 | 语义层 | "改动区域 ↔ 有效输入域"映射：`parse_gpt` ↔ GPT 头字段（entry_size/entry_lba/CRC）；`fallocate` ↔ mode 位 × fd 状态；statx ↔ 时间戳字段；xattr ↔ ACL/file-cap 名字域 | **agent 读 diff 产出**（温度 0、JSON、可人工审核）；种子条目直接抄自我们的归约报告 |
 | 经验层 | (改动签名 → 算子调度 → 产出) 三元组，哪类建议历史产出高置信度自动上调 | 每轮运行回写 |
 

@@ -38,10 +38,10 @@ Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framew
                           │                              │
             ┌─────────────▼─────────────┐  ┌─────────────▼─────────────┐
             │   维度 A：磁盘镜像变异器    │  │  维度 B：多角色序列变异器  │
-            │  • LibAFL Havoc (>=0x2000) │  │  • 36 种 VFS 语义操作      │
-            │  • Struct Pokes (Inode/SB) │  │  • Role 翻转 (uid 0↔1000)  │
-            │  • GD Alias / Xattr 注入   │  │  • 参数边界/Mode 特殊位变异│
-            │  • Repair 魔数与校验修复    │  │  • Splice 跨语料序列拼接   │
+            │  • 字节级 havoc (>=guard)  │  │  • 96 个命名的系统调用      │
+            │  • 块区间跨语料拼接         │  │  • 身份翻转 (setresuid)    │
+            │  • guard：只动元数据区      │  │  • 参数类型匹配 + 真实路径  │
+            │  • mountable 门：废镜像不进下一代││  • Splice 跨语料序列拼接   │
             └─────────────┬─────────────┘  └─────────────┬─────────────┘
                           └──────────────┬───────────────┘
                                          ▼
@@ -51,26 +51,32 @@ Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framew
                           └──────────────┬──────────────┘
                                          ▼
                   ┌──────────────────────────────────────────────┐
-                  │               三层差分检查器                  │
-                  │  L1: Panic/Hang  │ L2: 权限矩阵 │ L3: 持久化 │
+                  │               五层判定                        │
+                  │ L1 panic/hang │ L2 errno │ L3 树+内容+越权   │
+                  │ L4 泄漏计数   │ L5 掉电四 case 矩阵           │
                   └──────────────────────────────────────────────┘
 ```
 
-1. **维度 A（Disk Image 结构感知 + Havoc 变异）**：
-   - **`struct_pokes` 语义注入**：定向变异 ext2/exFAT 的 `i_mode`、`i_size`、`s_default_mount_opts`、块组描述符 `bg_inode_table` 别名化以及 xattr `h_refcount`。
-   - **安全区 `havoc` 位翻转**：在偏移 `>= 0x2000`执行随机位翻转、字节加减与特殊整数替换，兼顾高挂载存活率（>60%）与数据块/目录项畸形度。
-2. **维度 B（Role-Tagged Syscall 序列 + `syz` 裸调用变异）**：
-   - **角色感知状态机**：每条操作绑定 `role ∈ {0 (root), 1000 (unprivileged)}`。执行器通过静态编译的 `/bin/dropexec 1000:1000` 实时降权执行非特权操作。
-   - **高命中路径采样 + Hydra 参数变异**：序列器维护符号树，使 `write/truncate/chmod/chown/unlink/utimensat/rmdir/rename/link` 以 **80% 概率靶向命中当前已存在的节点**，20% 概率探测负向路径；支持操作删改、乱序交换、跨种子 `splice` 拼接、末尾追加长尾操作。
-   - **`syz` 裸系统调用扩展**：从 `syscall/arch/x86.rs` 自动提取 235 个系统调用号，支持向 1MB Scratch 内存池填入畸形结构体并通过 `syscall(nr, a0..a5)` 裸调直击内核。
+1. **维度 A（Disk Image 字节级变异）**：
+   - **字节级 havoc（syzkaller 式）**：多区域比特翻转、字节加减、块区间跨语料拼接。
+   - **`guard` 保护**：从超级块推导出元数据区起点，翻转落点全部在 boot 扇区与组描述符之后 —— 在那里翻一下只会挂载失败，白烧一次什么都观察不到的 boot。
+   - **`mountable()` 门**：废镜像不得成为下一代的父代，顶替 syzkaller 的 fsck 前置。
+   - **字段级 poke 已退役**：实测结论而非风格选择 —— 四个扰动 fixture 没有一个改变 guest 可见的行为，十个手工几何候选零函数增量（账本 §1c）。
+2. **维度 B（系统调用序列变异）**：
+   - **96 个命名的系统调用 / 58 个模板 / 56 个模型处理器**，参数按类型建模（`Path`/`Buf`/`Flags`/`Const`）。
+   - **身份感知状态机**：`setresuid`/`setresgid` 就在系统调用表里，变异器自动拼出“降权后碰 root 资源”的形状；执行器以 `syscall(nr, a0..a5)` 裸调直击内核，不经 libc。
+   - **路径池 + 参数算子**：路径位置只指向镜像里真实存在的路径；`Flags`/`Const` 位置不参与重定向（把 flag 字指向字符串等于把 ASCII 当位掩码读，那是 EINVAL 死路）。
+   - **结构算子**：插入、删除、拆分（长度 N 的写变成两个 N/2）、复制、移动、跨语料 `splice`（按本程序状态重建，保证可执行）。
 
 
-### 2.2 能力二：三层差分 Oracle
-Rust 内核把 bug 的主体从内存安全推向语义、持久化与可用性，oracle 组合因此重排：crash 检查退居次要，L1 保留 Rust panic 适配与 hang 看门狗；语义与持久化升为主力。asterfuzz 相对 Janus/Hydra 增加了三个 oracle。**权限矩阵**：多角色 uid 0↔1000 差分，前代 root-only，权限逻辑是其结构性盲区；实证是 `chown:0:1` 越权复现和 2,966 条 permission finding。**有状态语义模型**：虚拟文件树、fd 编号镜像与角色语义同步推演，可判状态依赖与检查顺序，而非逐调用对照规范；实证是 53 个保留 L2 签名。**shadow replay**：模型失同步后以内核自身应答重建期望态再判持久化，消除级联假阳性的同时不放弃 L3；实证是 9 个假阳性族全灭、165 个 shadow 支持的持久化线索。
+### 2.2 能力二：五层判定 Oracle
+Rust 内核把 bug 的主体从内存安全推向语义、持久化与可用性，oracle 组合因此重排：crash 检查退居次要，语义与持久化升为主力。asterfuzz 相对 Janus/Hydra 增加了三个判定层（L3 内容、L4 泄漏、L5 掉电），并把两层越权判定从“模型预测”改为“字节事实”。**权限边界**：多角色 uid 差分，前代 root-only 是其结构性盲区；实证是 `chown:0:1` 越权复现与 PR #4003、`fchmodat:1:0` 差分闭环。**有状态语义模型**：虚拟文件树、fd 编号镜像与角色语义同步推演，可判状态依赖与检查顺序。**shadow replay**：模型失同步后以内核自身应答重建期望态再判持久化，消除级联假阳性。**不依赖模型的两层**：写向与读向越权由内容字节、镜像属主、euid 时间线（`setresuid` 的纯算术）直接判定，模型 errno 缺陷无法污染。
 
-- **L1（Crash / Hang 检查器）**：扫描串口日志中的 `Uncaught panic`、`Kernel panic`、`not yet implemented`、`attempt to divide by zero`、`Triple fault`，配合 150s 超时看门狗捕获死循环与 SMP 死锁。
-- **L2（Linux 语义与特权边界矩阵检查器）**：Guest 中每条操作后紧跟 `echo "[RC{i}]=$?"`。宿主机端 `model.py` 按标准 Linux VFS 语义同步推演虚拟文件树，逐条比对 `[RC{i}]`。一旦发现 **“模型预期 `EPERM/EACCES`，但内核返回 `rc=0`”**，立即标记为高危越权（`matrix`）。
-- **L3（Remount 持久化完整性检查器）**：序列执行完毕后，执行 `umount /mnt && mount -t ext2 /dev/vda /mnt && ls -laR /mnt`，解析重挂载后的真实磁盘目录树并与 `model.final_tree` 差分，捕获缓存未刷盘或跨文件数据覆写。
+- **L1（Crash / Hang 检查器）**：扫描串口日志中的 `Uncaught panic`、`Kernel panic`、`not yet implemented`、`attempt to divide by zero`、`Triple fault`，配合超时看门狗与墙钟后备捕获死循环与死锁。
+- **L2（Linux 语义与特权边界检查器）**：guest 逐条回 `[SX i] <syscall> r=… e=…`。宿主机端 `model.py` 按标准 Linux VFS 语义同步推演虚拟文件树，逐条对账。一旦发现 **“模型预期 `EPERM/EACCES`，但内核返回 `rc=0`”**，立即标记为高危越权（`permission`）。
+- **L3（重挂载持久化 + 内容 + 属主不变式）**：序列执行完后 `umount /mnt && mount -t ext2 /dev/vda /mnt`，比对重挂载后的树、每个文件的 **md5 内容**（程序写过的比模型推演，没写过的比 fixture），以及一条属主不变式：非 root 属主的文件内容变了，而 trace 里找不到“以 root 或属主身份写入”的记录，即为越权写。
+- **L4（磁盘资源泄漏）**：超级块自由计数 vs 逐位走查位图真值，抓“已分配但无 inode 引用”的块。
+- **L5（掉电一致性，移植 Hydra SymC3）**：掉电注入后按“名字提交了吗 / 元数据提交了吗”四 case 矩阵分类，加 rename 依赖链闭合与 nlink 自洽豁免。两处严于上游：case 3 上报“inode 已提交但 dirent 丢失”（htree 类 bug），case 4 拒绝超出 trace 写过的 size（e2fsck 判合法的撕裂写）。
 
 ---
 
@@ -175,10 +181,10 @@ Rust 内核把 bug 的主体从内存安全推向语义、持久化与可用性�
 1. **行级归因驱动的靶向覆盖窗口**：
    - 若本次 Commit 只修改了 `ext2/inode.rs` 中的 4 个函数，脚本从 `llvm-cov` 行级报表提取这 4 个函数及其调用邻域的文件/行区间，把引擎的 novelty 判据过滤到该子集。
    - **效果**：以变更代码区域的增量覆盖作为 novelty 判据，使语料保留与反馈重点聚焦于变更代码。未触达该区域的变异不会因区域外的新覆盖而进入 `queue/`。
-2. **按改动文件自动切换变异维度配比**：
-   - 修改 `super_block.rs / block_group.rs / indirect.rs` → 开启 **Image-Heavy 模式**（80% 镜像 `struct_pokes` + 固定轻量挂载读写脚本）；
-   - 修改 `vfs/path.rs / inode.rs / permission` → 开启 **Syscall-Only 模式**（镜像固定为干净 `seed_ext2.img`，100% 变异多角色 Syscall 序列，省去镜像拷贝与挂载失败损耗）；
-   - 修改 `syscall/` 非文件子系统 → 自动切换为 **`syz` 裸系统调用模式**，仅针对被改动的 `syscall_nr` 变异参数池。
+2. **按改动文件自动切换变异维度配比**（已实现：`tools/diff_router.py`）：
+   - 修改 `super_block.rs / block_group.rs / indirect.rs` → **Image-Heavy**（`tools/diff_router.py` 实测输出 `image_w 1.0 / syscall_w 0.0`），预算推向镜像字节变异；
+   - 修改 `vfs/path.rs / inode.rs / permission` 等身份相关 → **Syscall-Only**（`0.25 / 0.75`），镜像固定在干净 `seed_ext2.img`，预算推向多身份 Syscall 序列；
+   - 命中的文件经 `ci/reach.json` 反查到可达的系统调用入口，一并作为靶向清单输出（例：`syscall/fcntl.rs` → `syscalls: [fcntl]`）。
 
 ---
 
@@ -203,19 +209,19 @@ Rust 内核把 bug 的主体从内存安全推向语义、持久化与可用性�
 - [x] 完成 `asterfuzz` 双维输入。
 - [x] 深度专项闭环：四墙诊断 → S1 修复 → xattr 补齐 + 深度镜像池 → arm E 实测 ext2 未覆盖 1,375→879（−36%）、xattr.rs 87.7%、单实例最好 5,849 函数；语义模型补全 + shadow replay，dep3 首场 1h 验证。
 - [x] 修复 L2/L3 Oracle 误报，实现基线轮 0 误报并自动检出 `chown/chmod/utimensat/link` 越权。
-- [ ] **实现 Tier 0 黄金语料打包器**：将蒸馏后的 `queue/` 精选种子合并为单次 QEMU 启动的批处理回归脚本，把整库覆盖率回归压缩到一分钟内完成。
-- [ ] **实现语料库最小化工具**：记录每个 `queue/` 种子命中的函数/特征集合，按贪心集合覆盖自动剔除冗余种子。
-- [ ] **提交存量漏洞修复 PR**：优先推动已整理的 VFS 权限检查缺失与 `ext2/exFAT` Panic 修复 PR。
+- [x] **实现 Tier 0 黄金语料打包器**：`oracle/sysexec.c` 新增自描述 TOC（`AFBATCH1`），`tools/mkbatch.py` 建包 —— 实测 12 个种子一次启动 **8.0 s**（PR #3）。
+- [x] **实现语料库最小化工具**：`tools/cmin.py` 贪心集合覆盖 —— 真实数据 12 → 保留 9，`features_lost == 0`（PR #6）。
+- [x] **提交存量漏洞修复 PR**：`chown` 族已合并（PR #4003）；sticky 删除保护（PR #4031）在评审；GPT panic、ext2 root inode panic、xattr 顺序、fallocate 均已提 issue。
 
 ### P1：中期计划（3~6 周）—— Diff 感知路由、快照加速与多文件系统扩展
-- [ ] **实现 `diff_router.py`**：自动解析 `git diff` 改动符号，按行级归因生成靶向覆盖窗口（§4.2）并自动调整维度 A / 维度 B 变异权重。
-- [ ] **将 `syz` 裸系统调用注入器合入 syscall 程序层**：新增 `syz_raw` 操作类型，使 Fuzzer 在变异 VFS 操作的同时能混合注入裸 syscall，统一覆盖 glibc 拦截层之下的内核入口。
-- [ ] **扩展 exFAT 与 OverlayFS 双维变异表**：在 `asterfuzz/fuzzer.py` 中接入 exFAT BootSector/FAT 链结构化算子及 OverlayFS 上下层切换算子。
-- [ ] **补齐 syscall 入口缺口**：模板表 + 模型语义，套路同深度专项。依据：`fs/vfs/` 层 3,836 行仅覆盖 48.4%，其中 **inotify.rs 331 行 0%**（无 inotify_init/add_watch 模板）、**range_lock 311 行 3.8%**、**notify/mod.rs 138 行**——合计约 780 行属于缺乏充分测试入口、覆盖率极低的代码区域，是后续补充模板与模型语义的重点。
-- [ ] **VFS 核心深路径形状强化**：`path/mod.rs` 剩 239 行、`path/resolver.rs` 177 行、`path/dentry.rs` 195 行、`fs_apis/inode.rs` 151 行未覆盖——需要更刁的形状：40 跳上限的 symlink 链、超长组件名、跨挂载点解析、dentry 重验证路径。
-- [ ] **补充资源 oracle**：RAII 消灭了机械内存泄漏，但错误路径的逻辑泄漏——块或 inode 只增不减——仍在且无任何记账。需要重挂载后读镜像超级块的 free blocks/free inodes 与模型对账。
+- [x] **实现 `diff_router.py`**：`git diff` → 逐文件行区间 → 定域（`ci/domain-map.json`）→ 反查可达系统调用（`ci/reach.json`）→ 镜像/程序权重；用真实 diff 验证两个方向（PR #5）。
+- [x] **将 `syz` 裸系统调用注入器合入 syscall 程序层**：`ioprio_get`/`move_mount`/`listmount` 三个 glibc 无包装的裸号已进表，实测每条都到达内核（PR #5）。
+- [x] **扩展 exFAT 与 OverlayFS 双维变异表**：`tools/exfat_poke.py`（boot 签名/fs 名/FAT 链 + 校验和重算）与 `AFASTYPE` 管道；OverlayFS 上下层切换算子已在探针里验证（PR #5）。
+- [x] **补齐 syscall 入口缺口**：inotify 族、fcntl 锁族、`ioprio`/`move_mount`/`listmount` 模板 + 模型语义。实测：`inotify.rs` 0 → **81.2%**、`range_lock` 1.2 → **10.2%**、`notify/mod.rs` 19.8 → **41.2%**（PR #5）。
+- [x] **VFS 核心深路径形状强化**：40 跳上限的 symlink 链、255/256 字符名边界、`d1//sub/../sub/deep` 解析、12 层目录嵌套全部实测；`path/dentry.rs` 覆盖 +129 行（36.0 → **55.3%**）。形状以探针形式验证，未进 canary 冻结集。
+- [x] **补充资源 oracle**：`oracle/leakcheck.py` + `leak.py` —— 超级块自由计数 vs 逐位走查位图；注入“已分配但无 inode 引用”的块，两个半边都报（PR #4）。
 
 ### P2：远期计划（7~12 周）—— CI/CD 落地
-- [ ] **构建内核内 `#[ktest]` + Mock BlockDevice 极速 Fuzz 层（Tier 1）**：实现不启动 QEMU 的亚毫秒级文件系统解析器 Fuzz。
-- [ ] **对接 GitHub Actions 分层流水线**：落地 Commit 级 Tier 0（<1 分钟语料回放）、PR 级 Tier 2（Diff 靶向热启动短跑）与每日定时 Tier 3（Nightly 长跑 + 自动蒸馏入库）。
-- [ ] **crash consistency 断电**：现 harness 是 sync→umount→remount，从不模拟掉电；ext2 无日志，掉电一致性是独立的一类，Hydra 的 SymC3 专做此口径。需要写序列加模拟 power-cut 的镜像快照，工程量最大，排 P2。
+- [x] **构建内核内 `#[ktest]` + Mock BlockDevice 极速 Fuzz 层（Tier 1）**：ktest 内核启动后跑 437 个用例（123 passed），新增一个畸形 ext2 超级块的 `#[ktest]` —— 改动在内核树（`ext2/fs.rs` +53 行），不在本仓库（PR 待提）。
+- [x] **对接 GitHub Actions 分层流水线**：`l0`/`l1` 已有；`l2-nightly`（继承语料 → 引擎 → cmin 蒸馏 → 单调增长断言 → canary 判定 → issue 草稿）与 `l3-weekly`（新鲜种子 + 严格 oracle 复盘臂）已落地，`actionlint` 零发现（PR #6）。
+- [x] **crash consistency 断电**：SymC3 移植完成 —— `CrashState`（fsync 只提交自身 inode + 子项名字、`fdatasync` 不提交 size、`close` 不是边界）+ `tools/crashcheck.sh`（SIGKILL 注入）+ `oracle/crashcase.py`（四 case 矩阵）。验收：干净 cut 判一致、撕裂写判违规，而撕裂写连 `e2fsck` 都判合法（PR #4、#8）。
