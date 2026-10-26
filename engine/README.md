@@ -264,7 +264,7 @@ forgotten env var used to change what every number means:
   way, which the coverage rule alone never did.
 
 Neither is measured yet. The adjudication protocol is §1e's — n ≥ 20 paired
-instances per arm on the parallel lever — and `tools/findkeep_ab.sh` runs the
+instances per arm on the parallel lever — and `tools/experiments/findkeep_ab.sh` runs the
 one-pair smoke version of it.
 
 ## Building without network

@@ -271,9 +271,10 @@ the committed baseline. The nightly and weekly workflows (`l2-nightly.yml`,
 which writes one Markdown draft per new signature — drafts only; opening an
 issue stays a human decision.
 
-**`tools/priv_acceptance.py`** and **`tools/item15_crashcheck.sh`** — the
-three-way acceptance harnesses for the two privilege checks and the crash-case
-classifier. Each runs real boots and prints its own verdict.
+**`tools/priv_acceptance.py`**, **`tools/privread_acceptance.py`**, and
+**`tools/crashcheck.sh`** (with `tools/checkboot.sh` for the guest-recovery
+half) — the acceptance harnesses behind the privilege and crash-consistency
+layers. Each runs real boots and prints its own verdict.
 
 ## Where the code lives
 

@@ -70,7 +70,7 @@
 12 条手写单 boot 探针 × 配对镜像，度量 = 相对**同镜像空程序 boot** 的
 llvm-cov 行级增量（block_ptr_tree.rs / inode/dir/mod.rs / xattr.rs /
 ext2/fs.rs 四个目标文件 + ext2 聚合 + 新函数数）。每条探针先在模型里
-replay 校验再执行。`tools/depthprobe.sh`（探针与执行）、
+replay 校验再执行。`tools/experiments/depthprobe.sh`（探针与执行）、
 `tools/depthcov.py`（报告汇总）。
 
 | # | 探针 | 镜像 | 目标形状 |
@@ -135,7 +135,7 @@ ext2 聚合 71.3%、fs 模块 33.1%。S0 的关键读数（每条机制都由 SX
 工程备注（探针脚本的坑）：引擎的 auto-baseline 会在每个 run 里先跑一次
 空程序 boot，脚本必须取**最后一个** dump（或设
 `ASTERFUZZ_COV_AUTOBASELINE=0`）。第一版取 `mc/1.raw` 拿到的正是自动基线
-的空 boot blob，结果全表 +0——已修进 `tools/depthprobe.sh`。
+的空 boot blob，结果全表 +0——已修进 `tools/experiments/depthprobe.sh`。
 
 **结论**：四个目标文件各自的深矿都有一条 3-27 op 的形状直达，而这些形状
 在当前 corpus 里物理不存在（墙 1-3）；S1 的优先级按实测重排为——可携带
@@ -164,7 +164,7 @@ ext2 聚合 71.3%、fs 模块 33.1%。S0 的关键读数（每条机制都由 SX
 getdents64 的字节数不再被当 fd 塞给后续调用）；`pick_int` 字典 16→29
 （加入 12288/49152/4243456 边界族与 2^31/2^32−1/2^63−1 稀疏偏移）；
 getdents64 补 `count`，主机表行改为 `dbi`。pytest 273 通过；主机引擎
-重编（13.7 s）；`findkeep_campaign.sh` 增加 `SEEDS` 覆盖。
+重编（13.7 s）；`experiments/findkeep_campaign.sh` 增加 `SEEDS` 覆盖。
 
 种子重建：mkseeds 对 v2 镜像重生成 10 条 × 24 op（旧 `ab_seeds` 是
 1–4 op 的种子），外加 `churn_many.prog`（83 op：/many 上 30 create +
@@ -205,14 +205,14 @@ arm D 已启动（`TAG=dep1 SEEDS=depth_seeds SEEDBASE=100`，10 对 × 3600 s�
 - 用 `tools/mkgeom.py` 铸"深度池"：nearfull（ENOSPC）、碎片空闲、大目录、
   6MB/20MB 实块、大 xattr、边界尺寸组（已有 `sizes.img`）。
 - 池子的选择门从"命名字段变了"换成**深度探针覆盖率增量**——§1c 自己给出
-  的结论，现成机制：`geom_calib.sh` + `ASTERFUZZ_COV_BASELINE` 的
+  的结论，现成机制：`experiments/geom_calib.sh` + `ASTERFUZZ_COV_BASELINE` 的
   per-image 预扣。
 - A/B 用的 fixture 池从"5 个无内容扰动"换成 pristine + 内容池（arm C 已
   验证过该配置能付钱）。
 
 ### S2 执行结果（2026-10-12）
 
-池已铸（`tools/mkdepth_pool.sh`），关键设计是**同树**：四个变体全部从
+池已铸（`tools/experiments/mkdepth_pool.sh`），关键设计是**同树**：四个变体全部从
 campaign 实际启动的 `seed_ext2.img` 生成，语料里的路径参数不失效——arm C
 的教训是异树镜像会把大多数程序变成 ENOENT：
 

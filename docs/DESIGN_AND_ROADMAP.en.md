@@ -54,34 +54,41 @@ To address these challenges, I designed and implemented **`asterfuzz`** from scr
                           +----------------+----------------+
                                            |
                  +-------------------------v------------------------+
-                 |         Three Layers of Differential Checking    |
-                 | L1: Panic/Hang | L2: Permissions | L3: Persistence |
+                 |             Five Judgement Layers                    |
+                 | L1 panic/hang | L2 errno | L3 tree+content+owner |
+                 | L4 leak counters | L5 power-cut case matrix     |
                  +--------------------------------------------------+
 ```
 
-1. **Dimension A: Structure-aware disk image mutation and havoc**
-   - **Targeted semantic mutations through `struct_pokes`**: Mutate ext2/exFAT metadata, including `i_mode`, `i_size`, and `s_default_mount_opts`; introduce aliasing through the block group descriptor's `bg_inode_table`; and mutate the extended attribute field `h_refcount`.
-   - **`havoc` mutations in a safe region**: Apply random bit flips, byte increments/decrements, and substitutions with special integer values at offsets `>= 0x2000`. This balances a high mount success rate (>60%) with malformed data blocks and directory entries.
-2. **Dimension B: Role-tagged syscall sequences and raw `syz` syscall mutation**
-   - **Role-aware state machine**: Each operation carries a role, `role ∈ {0 (root), 1000 (unprivileged)}`. The executor uses the statically linked `/bin/dropexec 1000:1000` to drop privileges at execution time for unprivileged operations.
-   - **Path sampling with a high hit rate and Hydra-style argument mutation**: The sequence generator maintains a symbolic file tree. Operations such as `write/truncate/chmod/chown/unlink/utimensat/rmdir/rename/link` target **currently existing nodes with 80% probability**, while the remaining 20% probe negative cases. Supported mutations include deleting or modifying operations, swapping their order, cross-seed `splice` operations, and appending long-tail operations.
-   - **Raw `syz` syscall extension**: Automatically extract 235 syscall numbers from `syscall/arch/x86.rs`, populate a 1 MB scratch memory pool with malformed structures, and invoke the kernel directly through `syscall(nr, a0..a5)`.
+1. **Dimension A: byte-level disk image mutation**
+   - **Byte-level havoc, in the syzkaller mold**: multi-region bit flips, byte arithmetic, and block-region splice from another corpus image.
+   - **The `guard`**: derived from the superblock, it keeps every flip past the boot sector and the group descriptors, where a flip only breaks the mount and spends a boot that observes nothing.
+   - **The `mountable()` gate**: a wrecked image must not become the next generation's parent — the stand-in for the fsck pass syzkaller runs before spending an execution.
+   - **Field-level pokes are retired**, by measurement rather than taste: four perturbed fixtures changed nothing the guest could see, and ten hand-built geometry candidates added zero functions (FINDINGS_LEDGER §1c).
+2. **Dimension B: syscall sequence mutation**
+   - **96 named syscalls, 58 templates, 56 model handlers**, with per-argument type models (`Path`/`Buf`/`Flags`/`Const`).
+   - **Identity-aware state machine**: `setresuid`/`setresgid` sit in the syscall table, so the mutator assembles "drop privilege, then touch a root-owned object" by itself. The guest executor issues raw `syscall(nr, a0..a5)`, never through libc.
+   - **Path pool and argument operators**: path positions are re-pointed only at paths that exist in the image; `Flags`/`Const` positions are pinned (a flag word pointed at a string is ASCII read as a bitmask — EINVAL, a dead end).
+   - **Structural operators**: insert, delete, split (a length-N write becomes two of N/2), duplicate, move, and cross-seed `splice` rebuilt against this program's own state so the result stays executable.
 
-### 2.2 Capability 2: Three Layers of Differential Oracles
+### 2.2 Capability 2: Five Judgement Layers
 
-A Rust kernel shifts the main bug classes from memory safety toward semantics, persistence, and availability, changing the priorities of the oracle suite. Crash checking becomes secondary, while L1 retains Rust panic detection and a hang watchdog. Semantic and persistence checking take the leading roles.
+A Rust kernel shifts the main bug classes from memory safety toward semantics, persistence, and availability, changing the priorities of the oracle suite. Crash checking becomes secondary; semantic and persistence checking take the leading roles.
 
-Compared with Janus/Hydra, asterfuzz adds three oracle mechanisms:
+Compared with Janus/Hydra, asterfuzz adds three layers (L3 content, L4 leak, L5 power-cut) and rebuilds the two privilege checks on byte facts rather than model predictions:
 
-- **Permission matrix**: Differential checking across UID 0 and UID 1000 addresses the permission logic blind spot of earlier root-only approaches. Evidence includes a reproduced `chown:0:1` authorization bypass and 2,966 permission findings.
-- **Stateful semantic model**: A virtual file tree, mirrored file descriptor numbers, and role semantics evolve together, allowing the oracle to reason about state dependencies and the order of checks instead of comparing individual calls against a specification in isolation. This produced 53 retained L2 signatures.
-- **Shadow replay**: After the model falls out of sync, the kernel's own responses are used to reconstruct the expected state before checking persistence. This eliminates cascading false positives while retaining L3 checks. Results include the elimination of all nine false-positive families and 165 persistence leads supported by shadow replay.
+- **Privilege boundary**: differential checking across uids; earlier work ran root-only, which is a structural blind spot for permission logic. Evidence: the reproduced `chown:0:1` bypass (fixed upstream in PR #4003) and the `fchmodat:1:0` differential closure.
+- **Stateful semantic model**: A virtual file tree, mirrored file descriptor numbers, and uid state evolve together, so the oracle reasons about state dependencies and check order rather than comparing individual calls against a specification in isolation.
+- **Shadow replay**: After the model falls out of sync, the kernel's own responses rebuild the expected state before persistence is checked — this is what eliminated the cascading false positives without giving up L3.
+- **Two layers deliberately do not trust the model**: write-side and read-side privilege checks judge from content bytes, the image's recorded owner, and an euid timeline that is arithmetic on `setresuid` calls. A wrong errno rule in the model cannot contaminate them.
 
-The three checking layers are:
+The five layers are:
 
-- **L1: Crash / Hang Checker**: Scan serial logs for `Uncaught panic`, `Kernel panic`, `not yet implemented`, `attempt to divide by zero`, and `Triple fault`. A 150-second watchdog detects infinite loops and SMP deadlocks.
-- **L2: Linux Semantics and Privilege Boundary Matrix Checker**: In the guest, each operation is immediately followed by `echo "[RC{i}]=$?"`. On the host, `model.py` evolves a virtual file tree according to standard Linux VFS semantics and compares each `[RC{i}]` with the expected result. Whenever **the model expects `EPERM/EACCES` but the kernel returns `rc=0`**, the result is immediately flagged as a high-severity authorization bypass (`matrix`).
-- **L3: Persistence Integrity Checker After Remounting**: After the sequence finishes, execute `umount /mnt && mount -t ext2 /dev/vda /mnt && ls -laR /mnt`. Parse the actual on-disk directory tree after remounting and compare it with `model.final_tree` to detect unflushed cached state or data overwrites across files.
+- **L1: Crash / Hang Checker**: Scan serial logs for `Uncaught panic`, `Kernel panic`, `not yet implemented`, `attempt to divide by zero`, and `Triple fault`. A timeout watchdog plus a wall-clock backstop catch infinite loops and deadlocks.
+- **L2: Linux Semantics and Privilege Boundary Checker**: The guest reports `[SX i] <syscall> r=… e=…` per call. On the host, `model.py` replays the whole filesystem state per standard Linux VFS semantics and compares each line. Whenever **the model expects `EPERM/EACCES` but the kernel returns `rc=0`**, it is flagged as a high-severity authorization bypass (`permission`).
+- **L3: Persistence, Content, and Ownership**: After the sequence, `umount /mnt && mount -t ext2 /dev/vda /mnt`. Compare the remounted tree, the **md5 of every file's content** (written files against the model's write replay, untouched files against the fixture), and an ownership invariant: a file owned by a non-root uid whose content changed, with no write at euid 0 or the owner in the trace, is a write-side escalation.
+- **L4: Disk Resource Leak**: superblock free counters against a bit-by-bit walk of the group bitmaps — catches a block marked allocated with no inode referencing it.
+- **L5: Crash Consistency (Hydra/SymC3 port)**: after a power-cut injection, classify by (name committed, metadata committed) into the four-case matrix, plus rename dependency-chain closure and the link-count self-consistency exemption. Two deliberate strictness upgrades over upstream: case 3 reports an inode committed but dirent lost (the htree bug class), and case 4 rejects an image size beyond anything the trace wrote (the torn write `e2fsck` calls legal).
 
 ---
 
@@ -191,10 +198,10 @@ On each commit or PR, a lightweight script first parses `git diff --name-only` a
 1. **Targeted coverage windows based on line-level attribution**:
    - If a commit changes only four functions in `ext2/inode.rs`, the script extracts file and line ranges for those functions and their call neighborhoods from the `llvm-cov` line-level report. The engine's novelty criterion is then restricted to this subset.
    - **Effect**: Incremental coverage in the changed code regions serves as the novelty criterion, focusing corpus retention and feedback on changed code. Mutations that do not reach those regions do not enter `queue/` solely because they add coverage elsewhere.
-2. **Automatically adjust the balance between mutation dimensions based on changed files**:
-   - Changes to `super_block.rs / block_group.rs / indirect.rs` → enable **Image-Heavy mode**: 80% image `struct_pokes`, with a fixed lightweight script that mounts the image and performs reads and writes.
-   - Changes to `vfs/path.rs / inode.rs / permission` → enable **Syscall-Only mode**: keep the image fixed as a clean `seed_ext2.img` and spend the entire mutation budget on multi-role syscall sequences, avoiding image-copying overhead and failed mounts.
-   - Changes to non-file subsystems under `syscall/` → switch automatically to **raw `syz` syscall mode**, mutating the argument pool only for the affected `syscall_nr` values.
+2. **Automatically adjust the balance between mutation dimensions based on changed files** (implemented: `tools/diff_router.py`):
+   - Changes to image structures (`super_block.rs / block_group.rs / indirect.rs`) → **Image-Heavy** (measured output: `image_w 1.0 / syscall_w 0.0`), budget pushed to image byte mutation;
+   - Changes to identity-relevant code (`vfs/path.rs / inode.rs / permission`) → **Syscall-Only** (`0.25 / 0.75`), image pinned to a clean `seed_ext2.img`, budget pushed to multi-identity syscall sequences;
+   - Changed files are resolved through `ci/reach.json` to the syscall entry points that reach them and reported alongside (e.g. `syscall/fcntl.rs` → `syscalls: [fcntl]`).
 
 ---
 
@@ -218,21 +225,21 @@ On each commit or PR, a lightweight script first parses `git diff --name-only` a
 - [x] Complete the two-dimensional input design for `asterfuzz`.
 - [x] Complete the focused depth-improvement cycle: diagnose the four coverage barriers → apply S1 fixes → fill xattr gaps and add an image pool for deeper exploration. In Arm E, uncovered ext2 lines fell from 1,375 to 879 (−36%), `xattr.rs` reached 87.7% coverage, and the best single instance covered 5,849 functions. Complete the semantic model and shadow replay, followed by the first one-hour dep3 validation campaign.
 - [x] Fix L2/L3 oracle false positives, achieving zero false positives in baseline iterations and automatically detecting authorization bypasses involving `chown/chmod/utimensat/link`.
-- [ ] **Implement the Tier 0 golden corpus packager**: Combine selected seeds from the minimized `queue/` into a batch regression script that runs within a single QEMU boot, reducing full-corpus coverage regression testing to under one minute.
-- [ ] **Implement a corpus minimization tool**: Record the function and feature sets covered by each seed in `queue/`, then automatically remove redundant seeds using greedy set cover.
-- [ ] **Submit PRs for outstanding bug fixes**: Prioritize the identified missing VFS permission checks and `ext2/exFAT` panic fixes.
+- [x] **Implement the Tier 0 golden corpus packager**: `oracle/sysexec.c` gained a self-describing TOC (`AFBATCH1`) and `tools/mkbatch.py` builds it — measured 12 seeds in one boot at **8.0 s** (PR #3).
+- [x] **Implement a corpus minimization tool**: `tools/cmin.py`, greedy set cover — 12 seeds → 9 kept with `features_lost == 0` (PR #6).
+- [x] **Submit PRs for outstanding bug fixes**: the `chown` family is merged (PR #4003); sticky-directory removal protection (PR #4031) is under review; the GPT and ext2-root-inode panics, the xattr check order, and `fallocate` are all filed as issues.
 
 ### P1: Medium Term (Weeks 3–6) — Diff-Aware Routing, Snapshot Acceleration, and Additional File Systems
 
-- [ ] **Implement `diff_router.py`**: Automatically parse changed symbols from `git diff`, generate targeted coverage windows using line-level attribution (§4.2), and adjust the mutation weights for Dimensions A and B.
-- [ ] **Integrate the raw `syz` syscall injector into the syscall program layer**: Add a `syz_raw` operation type so that raw syscalls can be injected alongside mutated VFS operations, providing unified coverage of kernel entry points below glibc's interception layer.
-- [ ] **Extend the two-dimensional mutation tables to exFAT and OverlayFS**: Add structured exFAT BootSector/FAT-chain operators and operators for switching between OverlayFS upper and lower layers in `asterfuzz/fuzzer.py`.
-- [ ] **Fill gaps in syscall entry-point coverage**: Add templates and model semantics using the same approach as the focused depth-improvement effort. The `fs/vfs/` layer has 3,836 lines with only 48.4% coverage. In particular, **`inotify.rs` has 331 lines at 0% coverage** because there are no `inotify_init/add_watch` templates; **`range_lock` has 311 lines at 3.8%**; and **`notify/mod.rs` has 138 lines**. Together, roughly 780 lines lie in code regions with insufficient test entry points and very low coverage, making them priorities for additional templates and model semantics.
-- [ ] **Strengthen inputs for deeper VFS path handling**: There are still 239 uncovered lines in `path/mod.rs`, 177 in `path/resolver.rs`, 195 in `path/dentry.rs`, and 151 in `fs_apis/inode.rs`. These require more challenging input shapes: symlink chains reaching the 40-hop limit, excessively long path components, resolution across mount points, and dentry revalidation paths.
-- [ ] **Add a resource oracle**: RAII eliminates mechanical memory leaks, but logical leaks on error paths—where blocks or inodes are allocated without being released—remain unaccounted for. After remounting, read the image superblock's free-block and free-inode counts and compare them with the model.
+- [x] **Implement `diff_router.py`**: `git diff` → per-file line ranges → domains (`ci/domain-map.json`) → reachable syscalls (`ci/reach.json`) → image/program mutation weights; verified in both directions on real kernel diffs (PR #5).
+- [x] **Integrate the raw `syz` syscall injector**: three raw numbers with no glibc wrapper (`ioprio_get`, `move_mount`, `listmount`) are in the table and measured reaching the kernel (PR #5).
+- [x] **Extend the mutation tables to exFAT and OverlayFS**: `tools/exfat_poke.py` (boot signature / fs name / FAT chain, with boot-region checksum recompute) plus the `AFASTYPE` plumbing; the OverlayFS upper/lower switch operator was demonstrated in a probe (PR #5).
+- [x] **Fill gaps in syscall entry-point coverage**: inotify family, fcntl locks, and `ioprio`/`move_mount`/`listmount` templates with model semantics. Measured: `inotify.rs` 0 → **81.2%**, `range_lock` 1.2 → **10.2%**, `notify/mod.rs` 19.8 → **41.2%** (PR #5).
+- [x] **Strengthen inputs for deeper VFS path handling**: 40-hop symlink chains against the SYMLINKS_MAX boundary, 255/256-character name limits, doubled-slash and dotdot collapse, and a 12-level directory nest were all measured; `path/dentry.rs` gained 129 covered lines (36.0 → **55.3%**). The shapes were validated as probes; they are not in the frozen canary set.
+- [x] **Add a resource oracle**: `oracle/leakcheck.py` + `leak.py` — superblock free counters against a bit-by-bit bitmap walk; an injected block marked allocated with no inode referencing it is caught by both halves (PR #4).
 
 ### P2: Long Term (Weeks 7–12) — CI/CD Integration
 
-- [ ] **Build the high-speed fuzzing layer using in-kernel `#[ktest]` and a mock BlockDevice (Tier 1)**: Enable sub-millisecond file system parser fuzzing without booting QEMU.
-- [ ] **Integrate a tiered GitHub Actions pipeline**: Implement commit-level Tier 0 corpus replay in under one minute, PR-level Tier 2 short campaigns from an existing corpus with diff-based targeting, and scheduled Tier 3 nightly campaigns with automatic corpus minimization and check-in.
-- [ ] **Test crash consistency through simulated power loss**: The current harness follows `sync → umount → remount` and never simulates power failure. Since ext2 has no journal, power-loss consistency is a separate bug class; Hydra's SymC3 specifically targets this class. Supporting it requires write sequences and image snapshots that simulate power cuts. This is the largest engineering effort and is therefore scheduled for P2.
+- [x] **Build the high-speed fuzzing layer using in-kernel `#[ktest]` and a mock BlockDevice (Tier 1)**: the ktest kernel runs 437 cases (123 passed) and a new `#[ktest]` on a malformed ext2 superblock was added. The change lives in the kernel tree (`ext2/fs.rs`, +53 lines), not in this repository (PR pending).
+- [x] **Integrate a tiered GitHub Actions pipeline**: `l0`/`l1` already existed; `l2-nightly` (inherit corpus → engine → cmin distill → must-not-shrink assertion → canary verdict → issue drafts) and `l3-weekly` (fresh seed plus a strict-oracle replay arm) are in place, actionlint-clean (PR #6).
+- [x] **Test crash consistency through simulated power loss**: the SymC3 port is complete — `CrashState` (fsync commits the inode plus a directory's children's names, fdatasync not the size, close is not a boundary), `tools/crashcheck.sh` (SIGKILL injection), and `oracle/crashcase.py` (the four-case matrix). Acceptance: a clean cut classifies consistent, the torn write classifies as a violation — and that torn write passes `e2fsck` (PR #4, #8).

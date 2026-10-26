@@ -10,15 +10,13 @@
 
 这也正是 LibAFL 的输入是 `Prog`（`src/input.rs`）而不是 `BytesInput` 的原因。变异器可以对单个系统调用做增、删、**拆分**和改指向；对线格式做字节级变异只能碰巧做到这些事，而且它完全不知道哪四个字节是 `mode` 参数。
 
-## LibAFL 在这里负责什么
+## 什么决定下一个输入
 
-`MaxMapFeedback` 架在 `StdMapObserver` 上，observer 持有 QEMU TCG 插件写进 `/dev/shm` 的覆盖率位图，`StdState` 保存新颖性历史。这就是"把覆盖率映射回 LibAFL 位图、让它决定下一步"那个循环，而且是真正的 LibAFL 反馈，不是自己重写一遍。
+guest 自己的 minicov 插桩（内核用 LLVM 源码级覆盖构建）。每次启动通过 QEMU monitor 导出 profile，`llvm-profdata show --all-functions --counts` 把它变成计数器，引擎保两份集合：**函数**（文档里的数字用）与**特征** —— 每个函数的入口计数加每个块/区域的计数器，各自量化进 AFL 的 `count_class_lookup8` 桶。一个特征是新的，条件是没有更早的启动产出过那个（计数器，桶）组合；这就是 keep 规则，也是 AFL 边图加命中计数分桶的 minicov 等价物。分桶在这里是可靠的，因为覆盖是确定性的：同一程序在同一镜像上的两次启动，零特征差异。
 
-QEMU 循环本身是手写的，没有走 LibAFL 的 `Executor` trait。那个 trait 要求把 observer 元组、事件管理器和退出类型一路穿过 target，而这里的 target 只做一件事——把一坨 blob 写进磁盘、启动、读回位图。直接调 `feedback.is_interesting` 和 LibAFL 自己的 fuzzer 做的是同一个判定，只是省掉了泛型。
+引擎最早用的 **QEMU TCG 插件路径已经删除**：它的回调在 KVM 下从不触发（而这正是这些运行唯一使用的加速器），它需要一个构建机上没安装的插件二进制，而选中它的运行会打印 "running blind" 同时给出一条平坦但看着合理的覆盖曲线。`ASTERFUZZ_MINICOV` 不设时，运行现在是*显式*盲跑 —— 不采 profile、不以新颖性留取任何东西 —— 这就是对照臂，而且它在第一行就这么说。
 
-### 覆盖率位图是 512 KiB，不是 64 KiB
-
-Python run 里的 `config.MAP_SIZE` 是 65536，而插件的共享内存是 `MAP_SIZE * 8` **字节**。run 把这 524288 字节全读进来。引擎的早期版本只读 65536，于是报出来的覆盖率冻在 294 条边、而 run 那边是 2366 条——比例几乎正好是 8，这就是全部的故事。现在 observer 按真实位图宽度定尺寸，进度行报的是到目前为止见过的所有边的并集，而不是最后一次加载的那张 map，这样一次早死的启动不会再让 run 看起来像"覆盖率全丢了"。
+QEMU 循环本身是手写的，没有走 LibAFL 的 `Executor` trait。那个 trait 要求把 observer 元组、事件管理器和退出类型一路穿过 target，而这里的 target 只做一件事——把一坨 blob 写进磁盘、启动、读回 profile。从 LibAFL 只借词汇
 
 ## 两个值得写下来的工具链问题
 

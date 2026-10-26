@@ -155,9 +155,9 @@ queue 条目不可复现。
 （`l2-nightly.yml`、`l3-weekly.yml`）把它与引擎、cmin、`tools/draft_issues.py` 串起来，后者
 为每个新签名写一份 Markdown 草稿 —— 只出草稿；开 issue 是人的决定。
 
-**`tools/priv_acceptance.py`** 和 **`tools/privread_acceptance.py`** 以及
-**`tools/item15_crashcheck.sh`** —— 两个越权检查和掉电分类器的三向验收脚本。各自跑真实启动
-并打印自己的结论。
+**`tools/priv_acceptance.py`**、**`tools/privread_acceptance.py`** 和
+**`tools/crashcheck.sh`**（配 `tools/checkboot.sh` 做 guest 恢复半边）—— 越权与掉电一致性
+两层的验收脚本。各自跑真实启动并打印自己的结论。
 
 ## 代码在哪里
 

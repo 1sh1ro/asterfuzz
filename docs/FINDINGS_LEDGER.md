@@ -258,7 +258,7 @@ What the numbers say:
 
 Artifacts: `/home/ubuntu/af14/ab_{mo,fs,whole}/{log,mc,out,fsreplay.log}`.
 The arms as actually run were driven by `ab_run.sh` (`ab_mo`) and `ab_run2.sh`
-(`ab_fs`, `ab_whole`); `tools/ab_arms.sh` is the same three-arm sequence in one
+(`ab_fs`, `ab_whole`); `tools/experiments/ab_arms.sh` is the same three-arm sequence in one
 file. The offline build all of this needs is described in `engine/README.md`
 ("Building without network").
 
@@ -312,8 +312,8 @@ coverage growth.
 So a searched image dimension must be minted and gated *on coverage* rather
 than on "a named field changed" — one empty-program boot per candidate measures
 the image's own coverage, which is the number §1b's baseline machinery already
-isolates. That machinery exists now (`tools/mkgeom.py`, `geom_calib.sh`,
-`geom_sweep.sh`; engine side: `ASTERFUZZ_NO_FIXBUILD` reads a pre-minted pool,
+isolates. That machinery exists now (`tools/mkgeom.py`, `experiments/geom_calib.sh`,
+`experiments/geom_sweep.sh`; engine side: `ASTERFUZZ_NO_FIXBUILD` reads a pre-minted pool,
 and `ASTERFUZZ_COV_BASELINE` takes a colon-separated blob list so a whole
 pool's coverage is pre-spent before the program phase).
 
@@ -351,7 +351,7 @@ Mount + `ls -laR` walks metadata only, so the images that *carry* content (6 MB
 file, 20 MB file, xattr blocks) covered less than pristine. But the syscall
 table has `read`, `lseek`, `getxattr`, `listxattr`, `getdents64`; a program that
 uses them unlocks exactly the code the content lives behind. Five hand-built
-one-program runs (`tools/geom_read.sh`), each one boot, validated by replaying
+one-program runs (`tools/experiments/geom_read.sh`), each one boot, validated by replaying
 through the model first:
 
 | program | image | fs coverage | Δ vs that image's empty boot | new functions |
@@ -539,7 +539,7 @@ rather than left to memory.
 
 Artifacts: `/home/ubuntu/af14/nr_{A,B1..B15,C1..C4}/` (logs, blobs, out),
 `/home/ubuntu/af14/nr_collect/` (per-instance and merged unions,
-`campaign_sigs.txt`), runners `tools/newrun_campaign.sh` + `tools/newrun_collect.sh`.
+`campaign_sigs.txt`), runners `tools/experiments/newrun_campaign.sh` + `tools/experiments/newrun_collect.sh`.
 
 ## 1g. Line-level coverage from minicov (the pipeline and what it costs)
 
@@ -651,7 +651,7 @@ finding new to the run; blind and measure-only arms excluded by definition)
 plus the auto-baseline ran its first campaign: 10 paired instances × 1 h,
 same ISO, same 5-fixture pool, same 10 seeds, `-seed` matched within each
 pair, both arms auto-minting identical baselines. Runner:
-`tools/findkeep_campaign.sh` (launch/status/summarize).
+`tools/experiments/findkeep_campaign.sh` (launch/status/summarize).
 
 Mechanism first, because a knob that does not do what it says cannot be
 adjudicated: across the 10 off-arms, 56 boots had a novel finding and zero new
@@ -698,7 +698,7 @@ load-sensitive; memsave 0.55 s with the single-connection monitor protocol) —
 `tools/exec_decomp.py`, written down in `docs/SNAPSHOT_EXECUTOR.md` §五.
 
 Artifacts: `/home/ubuntu/af14/fk10_{on,off}{1..10}/{log,mc,out}` (4,983 blobs,
-~71 GB), summarizer `tools/findkeep_campaign.sh summarize`; paired
+~71 GB), summarizer `tools/experiments/findkeep_campaign.sh summarize`; paired
 mean±min-max curves for both samples, functions and features:
 `docs/img/campaign_ab_samples.png`.
 
@@ -829,7 +829,7 @@ kept corpus.
 | the case builder passed `AT_FDCWD` to syscalls with no dirfd (`chown`, `symlinkat`, `truncate`, all four `*xattr`) | guest answered `EFAULT` before reaching the code under test | `tests/test_case_args.py` |
 | the case builder passed one dirfd to `renameat`/`linkat`, which take two | second path landed in the wrong slot | `tests/test_case_args.py` |
 | `verify_seed.py` only checked that expected paths exist | a probe loop-mounted the seed read-write, left `/d1/lnk` behind, and every later run answered `EEXIST` where it meant to create the symlink | `verify_seed.py` now also reports unexpected entries |
-| `_has_operand` mapped `FD_ANY` to `FD_NONE`, and `Program.fds` filters by equality | eight `FD_ANY` calls — `lseek`, `fchmod`, `fchown`, `flock`, and the four `f*` xattr calls — were never generated into any seed; census: `lseek` 0 in 603 kept programs | `tools/depthprobe.sh` (S0) |
+| `_has_operand` mapped `FD_ANY` to `FD_NONE`, and `Program.fds` filters by equality | eight `FD_ANY` calls — `lseek`, `fchmod`, `fchown`, `flock`, and the four `f*` xattr calls — were never generated into any seed; census: `lseek` 0 in 603 kept programs | `tools/experiments/depthprobe.sh` (S0) |
 | engine `FD_CONSUMERS` (`mutator.rs`) omitted `lseek` | split could never create the one shape that jumps past the direct blocks — with the seed door shut too, `lseek` was unreachable in the whole loop | same |
 | `pick_int`'s dictionary tops out at 4097 | no op could ever carry a size or offset past 48 KB (12 direct blocks) or 4.05 MB (single→double indirect boundary) | same |
 | `getdents64`'s template omitted its `count` argument (`oracle/syscalls.py:319`; engine table `217 getdents64 db`) | every `getdents64` call passed a garbage third register and never succeeded; census: 0 occurrences | same |
