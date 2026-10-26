@@ -1,14 +1,60 @@
+<div align="center">
+
 # asterfuzz
 
-Coverage-guided, two-dimension fuzzing for the [Asterinas](https://github.com/asterinas/asterinas) kernel,
-with a five-layer oracle that judges *semantics*, not just crashes.
+Semantic fuzzing for the [Asterinas](https://github.com/asterinas/asterinas) kernel —
+a syscall program and a filesystem image, mutated together, judged on five layers.
+
+[![tests](https://img.shields.io/badge/tests-358%20passed-brightgreen)](#-tests)
+[![oracle](https://img.shields.io/badge/oracle-5%20layers-blue)](#judgement--five-layers)
+[![findings](https://img.shields.io/badge/kernel%20bugs-9%20confirmed%20%2B%202%20fixed%20upstream-orange)](#what-it-found)
+[![license](https://img.shields.io/badge/license-MIT-black)](#license)
+
+**[中文文档](README.zh-CN.md)**
+
+</div>
+
+---
 
 A test case here is **a syscall program, not a byte blob**. A complete case is an
 ext2 image mounted in the guest, plus an ordered list of raw syscalls issued
 against it. The fuzzer mutates both dimensions and judges every round on a real
-QEMU boot against a Linux-semantics reference.
+QEMU boot against a Linux-semantics reference — including privilege escalation
+and crash consistency, which a crash-only fuzzer cannot see.
 
-> 中文版见 [README.zh-CN.md](README.zh-CN.md)
+```text
+                    ┌────────────────────────────────────────┐
+                    │               one round                │
+ corpus ─► mutate ─►│ image (fixture, frozen) + program      │
+ (AFL queue) splice │    │                                   │
+                    │    ▼                                   │
+                    │ QEMU: mount → ls/md5 → syscalls →      │
+                    │       sync → umount → remount → ls/md5 │
+                    │    │                                   │
+                    │    ▼            ┌──────────────────┐   │
+                    │ console + images │  five-layer oracle│   │
+                    │    │             │ L1 crash / hang  │   │
+                    │    │             │ L2 errno vs model│   │
+                    │    │             │ L3 tree+content  │   │
+                    │    │             │ L4 leak counters │   │
+                    │    │             │ L5 power-cut     │   │
+                    │    │             └────┬─────────────┘   │
+                    │    └─ findings ───────┼─ novelty (cov)  │
+                    └───────────────────────┼─────────────────┘
+       keep on new finding ────────────────┴── keep on new coverage
+```
+
+## Documentation
+
+| Read | For |
+|---|---|
+| [docs/FINDINGS_LEDGER.md](docs/FINDINGS_LEDGER.md) | **Start here.** Every finding, what was withdrawn and why — the accounting the rest points at |
+| [docs/DESIGN_AND_ROADMAP.md](docs/DESIGN_AND_ROADMAP.md) | Why the oracle has five layers, the mutation design, the roadmap ([English](docs/DESIGN_AND_ROADMAP.en.md)) |
+| [docs/ORACLE_DESIGN.md](docs/ORACLE_DESIGN.md) | The judgement layers in detail |
+| [engine/README.md](engine/README.md) | The Rust engine: invocation, throughput, reproducing a finding |
+| [docs/CI_ROADMAP.md](docs/CI_ROADMAP.md) | The tiered CI (l0/l1 now, l2-nightly/l3-weekly) |
+
+## Repository layout
 
 ```
 engine/   Rust fuzzing engine (LibAFL 0.13). Mutations, corpus, coverage, QEMU.
@@ -233,12 +279,12 @@ classifier. Each runs real boots and prints its own verdict.
 
 | Path | What it is |
 |---|---|
-| `oracle/model.py` | the Linux-semantics model: symbolic tree, descriptor table, uid/capability state, 96 syscall handlers, and the sync-boundary persistence layer |
+| `oracle/model.py` | the Linux-semantics model: symbolic tree, descriptor table, uid/capability state, 96 syscall handlers, and the sync-boundary persistence layer
 | `oracle/oracle.py` | `check()` and its per-layer helpers |
 | `oracle/crashcase.py` | SymC3's four-case classifier (pure function, no I/O) |
 | `oracle/sysexec.c` | the guest executor: raw syscalls, the batch TOC, per-op md5 digests |
 | `engine/src/` | the Rust engine: mutators, corpus, executor, oracle bridge |
-| `tests/` | 345 tests: model semantics, operator distributions, checker gates, the crash matrix, both privilege invariants |
+| `tests/` | 358 tests: model semantics, operator distributions, checker gates, the crash matrix, both privilege invariants
 
 ## Note on configuration
 
@@ -246,3 +292,14 @@ classifier. Each runs real boots and prints its own verdict.
 the machine this was developed on (`/home/ubuntu/...`). Every path can be
 overridden by flag or by `ASTERFUZZ_WORKDIR`; expect to adjust them on a
 different box.
+
+## Contributing
+
+The contribution path is the canary: a claim becomes a case, a case becomes
+part of the frozen set, and `tools/canary.py` replays it on every run. Bring
+the evidence (a console, a Linux differential, or a reproduction program), not
+just the claim — that is the rule every existing entry had to meet.
+
+## License
+
+[MIT](LICENSE)

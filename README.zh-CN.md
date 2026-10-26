@@ -1,7 +1,22 @@
+<div align="center">
+
 # asterfuzz
 
-面向 [Asterinas](https://github.com/asterinas/asterinas) 内核的覆盖率引导双维度模糊测试工具，
-配一个五层 oracle —— 它判定的是*语义*，不只是崩溃。
+面向 [Asterinas](https://github.com/asterinas/asterinas) 内核的语义模糊测试 ——
+一个系统调用程序加一个文件系统镜像，一起变异，五层判定。
+
+[![tests](https://img.shields.io/badge/tests-358%20passed-brightgreen)](#代码在哪里)
+[![oracle](https://img.shields.io/badge/oracle-5%20层-blue)](#判定--五层)
+[![findings](https://img.shields.io/badge/内核%20bug-9%20确认%20%2B%202%20已上游修复-orange)](#它找到了什么)
+[![license](https://img.shields.io/badge/license-MIT-black)](#许可证)
+
+**[English](README.md)**
+
+</div>
+
+---
+
+
 
 这里的测试用例是**一个系统调用程序，而不是一坨字节**。一个完整用例 = 一个在 guest 里挂载好的 ext2
 镜像，加上一串对它发出的裸系统调用。模糊测试器同时变异这两个维度，然后每一轮都在真实的 QEMU
@@ -19,6 +34,16 @@ ci/       机器可读的表：系统调用可达性、算子知识、域映射�
 docs/      FINDINGS_LEDGER.md 是其他所有文档指向的那份账本 —— 找到了什么、
           撤回了什么、为什么。先读它。
 ```
+
+## 文档导航
+
+| 读什么 | 为了什么 |
+|---|---|
+| [docs/FINDINGS_LEDGER.md](docs/FINDINGS_LEDGER.md) | **从这里开始。** 每条发现、撤回了什么以及为什么 —— 其他文档指向的那份账本 |
+| [docs/DESIGN_AND_ROADMAP.md](docs/DESIGN_AND_ROADMAP.md) | oracle 为什么五层、变异设计、路线图（[英文](docs/DESIGN_AND_ROADMAP.en.md)）|
+| [docs/ORACLE_DESIGN.md](docs/ORACLE_DESIGN.md) | 判定层详解 |
+| [engine/README.md](engine/README.md) | Rust 引擎：调用方式、吞吐、复现一条发现 |
+| [docs/CI_ROADMAP.md](docs/CI_ROADMAP.md) | 分层 CI（l0/l1 现有，l2-nightly/l3-weekly）|
 
 ## 它找到了什么
 
@@ -149,3 +174,13 @@ queue 条目不可复现。
 
 `oracle/config.py` 和 `engine/src/main.rs` 都默认使用开发机上的绝对路径
 （`/home/ubuntu/...`）。每个路径都能用参数或 `ASTERFUZZ_WORKDIR` 覆盖；换机器请自行调整。
+
+## 贡献
+
+贡献路径就是 canary：一个声明变成一个用例，用例进入冻结集合，`tools/canary.py`
+每次运行都回放它。带上证据（console、Linux 差分、或一个复现程序），而不只是声明 ——
+这是每条现存条目都必须满足的规则。
+
+## 许可证
+
+[MIT](LICENSE)
