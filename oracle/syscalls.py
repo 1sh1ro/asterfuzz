@@ -306,6 +306,13 @@ _add(_sc("writev", [ArgSpec("fd", "FD_FILE"), ArgSpec("iov", "BUF"),
                     ArgSpec("iovcnt", "IOVEC_CNT")], ret="count"))
 _add(_sc("lseek", [ArgSpec("fd", "FD_ANY"), ArgSpec("offset", "OFF"),
                    ArgSpec("whence", "TABLE", table="WHENCE")], ret="off"))
+_add(_sc("pwrite64", [ArgSpec("fd", "FD_FILE"), ArgSpec("buf", "BUF"),
+                      ArgSpec("count", "LEN"), ArgSpec("offset", "OFF")],
+         ret="count"))
+_add(_sc("pread64", [ArgSpec("fd", "FD_FILE"), ArgSpec("buf", "BUF"),
+                     ArgSpec("count", "LEN"), ArgSpec("offset", "OFF")],
+         ret="count"))
+
 _add(_sc("ftruncate", [ArgSpec("fd", "FD_FILE"), ArgSpec("length", "LEN")]))
 _add(_sc("truncate", [ArgSpec("path", "PATH"), ArgSpec("length", "LEN")]))
 _add(_sc("fallocate", [ArgSpec("fd", "FD_FILE"), ArgSpec("mode", "TABLE",
@@ -425,6 +432,7 @@ KNOWN = [
     "openat", "close", "read", "write", "readv", "writev", "lseek",
     "getdents64", "readlinkat", "ftruncate", "truncate", "fallocate",
     "fsync", "fdatasync", "sendfile", "statx", "faccessat2", "flock",
+    "pwrite64", "pread64",
     "mkdirat", "unlinkat", "renameat2", "linkat", "symlinkat", "mknodat",
     "fchmod", "fchmodat", "fchown", "fchownat", "utimensat",
     "setxattr", "fsetxattr", "getxattr", "fgetxattr", "listxattr",
