@@ -16,9 +16,31 @@ ISO = Path("/home/ubuntu/asterfuzz/asterfuzz.iso")
 KERNEL_ELF_ISO = Path("/home/ubuntu/asterinas/target/osdk/iso_root/boot/asterinas-osdk-bin")
 OVMF = Path("/root/ovmf/release/OVMF.fd")
 CONSOLE_LOG = WORKDIR / "console.log"
-COV_PLUGIN = Path("/home/ubuntu/qemu-plugin-cov/libcov_edge_nogate.so")
-COV_RANGES = Path("/home/ubuntu/hydra-asterinas/fs_ranges.txt")
-COV_SHM = Path("/dev/shm/asterfuzz_cov")
+
+# Coverage is the kernel's own minicov instrumentation -- the same mechanism
+# the Rust engine uses, and the ONLY one: the QEMU TCG-plugin path was deleted
+# (its callbacks never fired under KVM and the plugin is not on this host).
+# One mechanism means the Python driver and the engine report the same feature
+# count for the same program, which is the cross-check that the two really
+# are one. Every setting mirrors the engine's (engine/src/executor.rs):
+#   ACCEL      ASTERFUZZ_ACCEL      QEMU accelerator, kvm by default
+#   MON_SOCK   ASTERFUZZ_MON_SOCK    HMP socket the blob is read through
+#   MINICOV    ASTERFUZZ_MINICOV     blob dump dir; UNSET means blind
+#   LLVM_PROFDATA / LD_LIBRARY_PATH  the profraw toolchain, nightly build
+import os
+ACCEL = os.environ.get("ASTERFUZZ_ACCEL", "kvm")
+MON_SOCK = Path(os.environ.get("ASTERFUZZ_MON_SOCK", str(WORKDIR / "mon.sock")))
+_minicov = os.environ.get("ASTERFUZZ_MINICOV")
+MINICOV = Path(_minicov) if _minicov else None
+LLVM_PROFDATA = os.environ.get(
+    "ASTERFUZZ_LLVM_PROFDATA",
+    str(Path.home() / ".rustup/toolchains/"
+        "nightly-2026-07-21-x86_64-unknown-linux-gnu/lib/rustlib/"
+        "x86_64-unknown-linux-gnu/bin/llvm-profdata"))
+LD_LIBRARY_PATH = os.environ.get(
+    "ASTERFUZZ_LD_LIBRARY_PATH",
+    str(Path.home() / ".rustup/toolchains/"
+        "nightly-2026-07-21-x86_64-unknown-linux-gnu/lib"))
 
 # Hydra-asterinas inheritance: its libafl havoc sidecar (bytes -> bytes, image
 # length preserved) and its 72-image boot-survivor anomaly corpus.
@@ -40,5 +62,3 @@ ROLES = (UID_ROOT, UID_USER)
 BOOT_TIMEOUT_S = 150
 # Grace for process teardown after `timeout` fires.
 BOOT_TIMEOUT_GRACE_S = 3
-
-MAP_SIZE = 65536
