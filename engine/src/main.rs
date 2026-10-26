@@ -125,6 +125,7 @@ fn main() {
         eprintln!("[afl] seed image: {}", exec.cfg.seed_image.display());
     }
     let mut oracle = Oracle::new(&oracle_script, &out_dir);
+    oracle.set_post_image(exec.cfg.target_image.clone());
     let mut dedup = Dedup::default();
     let mut all_findings: Vec<Finding> = Vec::new();
 

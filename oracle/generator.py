@@ -31,7 +31,7 @@ import random
 
 from . import operators as ops_mod
 from . import syscalls as S
-from .program import (Arg, Program, Syscall, LONG, STRING, PUCHAR, PVOID,
+from .program import (Arg, Program, Syscall, LONG, STRING, PUCHAR,
                       FD_FILE, FD_DIR, FD_NONE,
                       FO_FILE, FO_DIR, FO_SYMLINK, FO_FIFO)
 
@@ -416,7 +416,6 @@ class Generator:
         wrong kind, and the source of a whole family of meaningless EFAULTs
         and EAGAINs).
         """
-        rng = self.rng
         name = name or self._draw_name(p)
         spec = S.SYSCALLS.get(name)
         if spec is None:
@@ -809,7 +808,6 @@ class Generator:
             the second write's offset arithmetic is exactly where partial
             state shows up.
         """
-        rng = self.rng
         sc = p.syscalls[i]
         spec = S.SYSCALLS.get(sc.name)
         if spec is None:

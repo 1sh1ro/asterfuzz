@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 import re
 
 from . import ext2fmt
-from .program import LONG, STRING, PUCHAR, PVOID, Arg
+from .program import STRING, PUCHAR, PVOID, Arg
 
 # --- errno numbers, Linux's --------------------------------------------------
 E_OK = 0
@@ -366,6 +366,165 @@ class Replay:
     # from here when the replay itself desynced -- the final_tree past that
     # point is fiction, but the base never is.
     base: Tree | None = None
+    # Crash-consistency state after the last syscall: what a power cut at this
+    # point could leave on disk. See CrashState. None only for replays built
+    # by old callers that never asked for it.
+    crash: "CrashState | None" = None
+    # Effective uid before each syscall ran: euid_timeline[i] is the euid the
+    # program entered op i with. This is the ownership invariant's only tie
+    # to the model, and it is deliberately mechanical -- the timeline is
+    # arithmetic on the setresuid calls, never a permission rule or a
+    # predicted errno. A model that answers every errno wrong still produces
+    # a correct timeline as long as it applies the uid transitions the
+    # program asked for. Length == len(expects), or None for old callers.
+    euid_timeline: list | None = None
+
+
+class CrashState:
+    """The two states Hydra/SymC3 keeps, on top of this model's single Tree.
+
+    Upstream (`src/emulator/syscalls.py`) keeps `c.MEM` and `c.DISK` as two
+    dicts of inode objects and moves them between each other:
+
+      * every mutation applies to MEM immediately (and `_unsync_inode_by_id`
+        moves a DISK-resident inode back into MEM before mutating it);
+      * `sync()` deep-copies *all* of MEM into DISK;
+      * `fsync(fd)` deep-copies one inode into DISK, and for a directory also
+        calls `persist_children()`, which commits the *names* of its children
+        (and drops the rename history those names close);
+      * `fdatasync(fd)` commits the data but deliberately not the size.
+
+    Two facts upstream keeps apart and this class must too:
+
+      * a **name** (dirent) is persisted -- `p_children` / our `names`;
+      * an **inode** (metadata) is persisted -- `DISK` / our `nodes`.
+
+    fsync(file) commits the inode but *not* the dirent: POSIX is explicit
+    that the containing directory needs its own fsync. fsync(dir) commits the
+    dirents of its children but not their inodes. sync() commits both for
+    everything. That asymmetry is what makes Hydra's four-case matrix
+    non-trivial, so collapsing it (one path-keyed dict) would make case 2 and
+    case 3 unreachable and the classifier vacuous.
+
+    Deliberately NOT modelled (stated rather than faked):
+
+      * block-level ordering and data-block persistence. ext2 has no journal;
+        the classifier judges names/types/sizes/modes/link counts, not bytes.
+      * inode numbers across renames: a rename is tracked as (old, new) path
+        pairs, not as a shared inode number, because the tree has no inodes.
+      * timestamps and block allocation.
+    """
+
+    # Fields a sync boundary copies. `flags`/`pos` are descriptor state and
+    # never reach the disk; `xattrs` are copied because ext2 stores them in
+    # the inode (and in an EA block) and a sync commits both.
+    DISK_FIELDS = ("type", "size", "mode", "uid", "gid", "nlink",
+                   "target", "xattrs")
+
+    def __init__(self, tree: Tree):
+        self.names: set[str] = set(tree.nodes)          # dirents on disk
+        self.nodes: dict[str, dict] = {                  # inodes on disk
+            p: self._copy_node(n) for p, n in tree.nodes.items()
+        }
+        # Paths mutated since the last sync boundary (`_unsync_inode_by_id`).
+        self.unsync: set[str] = set()
+        # Paths removed from memory since the last boundary: the name may
+        # still be on disk, so their absence from the tree is not evidence.
+        self.removed: set[str] = set()
+        # Renames whose names may have diverged between memory and disk.
+        self.renames: list[tuple[str, str]] = []
+
+    @classmethod
+    def _copy_node(cls, n: dict) -> dict:
+        c = dict(n)
+        c["xattrs"] = dict(n.get("xattrs") or {})
+        return c
+
+    # --- mutation notifications -------------------------------------------
+    def touch(self, path: str) -> None:
+        """Record that `path`'s inode was mutated in memory."""
+        self.unsync.add(path)
+
+    def note_rename(self, old: str, new: str) -> None:
+        """Record a rename for the dependency-chain closure check."""
+        self.renames.append((old, new))
+        self.unsync.add(old)
+        self.unsync.add(new)
+
+    def note_unlink(self, path: str) -> None:
+        self.unsync.discard(path)
+        self.removed.add(path)
+
+    # --- sync boundaries (Hydra's fsync/fdatasync/sync) -------------------
+    def sync_all(self, tree: Tree) -> None:
+        """sync()/syncfs(): every name and inode in memory reaches disk."""
+        self.names = set(tree.nodes)
+        self.nodes = {p: self._copy_node(n) for p, n in tree.nodes.items()}
+        self.unsync.clear()
+        self.removed.clear()
+        self.renames.clear()
+
+    def sync_inode(self, tree: Tree, path: str, data_only: bool = False) -> None:
+        """fsync(path) / fdatasync(path) on one object.
+
+        fsync: the inode's metadata, and if it is a directory, the *names*
+        of its direct children (Hydra's `persist_children`). The file's own
+        dirent is NOT committed -- that is the containing directory's fsync.
+
+        fdatasync: everything except the size. Hydra marks the data block
+        synced and leaves the inode in MEM; the observable consequence is
+        "the bytes may be on disk, the size may not". Modelled by copying
+        the inode but keeping the previously-synced size (0 for an inode
+        that was never on disk: the metadata that would make the data
+        reachable was never committed).
+        """
+        n = tree.nodes.get(path)
+        if n is None:
+            return
+        if data_only:
+            c = self._copy_node(n)
+            old = self.nodes.get(path)
+            c["size"] = old["size"] if old is not None else 0
+            self.nodes[path] = c
+            return
+        self.nodes[path] = self._copy_node(n)
+        self.unsync.discard(path)
+        if n["type"] == "dir":
+            prefix = path + "/" if path else ""
+            for child in [p for p in tree.nodes if p.startswith(prefix)]:
+                rel = child[len(prefix):]
+                if not rel or "/" in rel:
+                    continue
+                self.names.add(child)         # dirent persisted, inode not
+        # A rename whose new name is now on disk closes its history entry.
+        self.renames = [(o, nw) for (o, nw) in self.renames if nw != path]
+
+    def snapshot(self) -> dict[str, dict]:
+        """A crash image: what a power cut now could leave on disk."""
+        return {p: self._copy_node(n) for p, n in self.nodes.items()}
+
+    def legal_states(self, tree: Tree) -> dict[str, list[dict]]:
+        """Per path, the states a crash may legally leave for it.
+
+        The classifier intersects this with what the image actually shows;
+        a state outside it is a violation. Cases:
+
+          name+inode synced : exactly the disk copy;
+          name only         : the name resolves, metadata may be old or new;
+          inode only        : the name may be missing (case 3, judged
+                              separately) or resolve to the disk copy;
+          neither           : absent, or the memory copy if the write landed.
+        """
+        out: dict[str, list[dict]] = {}
+        for p in (set(self.names) | set(self.nodes) | set(tree.nodes)
+                  | self.removed):
+            states: list[dict] = []
+            if p in self.nodes:
+                states.append(self.nodes[p])
+            if p in tree.nodes and (p in self.unsync or p not in self.nodes):
+                states.append(tree.nodes[p])
+            out[p] = states
+        return out
 
 
 class _FdFault(Exception):
@@ -407,6 +566,11 @@ class SysReplay:
         self.gids = (0, 0, 0)
         self.uid = 0
         self.notes: list[str] = []
+        # The two-state (memory vs disk) view a power cut is judged against.
+        # It starts as a copy of the base tree: before the program runs, the
+        # disk and memory agree. See CrashState for what is and is not
+        # modelled.
+        self.crash = CrashState(self.t)
 
     def _alloc_fd(self, var_index: int | None, fd: Fd) -> None:
         """Record a freshly opened descriptor under the kernel's number.
@@ -754,8 +918,11 @@ class SysReplay:
 
     def replay(self) -> Replay:
         expects, enabled, stateful = [], [], []
+        euids = []          # euid BEFORE each op: the ownership invariant's
+                            # only model input, and purely arithmetic
         for sc in self.p.syscalls:
             before = self.fingerprint()
+            euids.append(self.euid)
             handler = getattr(self, "sc_" + sc.name, None)
             if handler is None:
                 # No semantics encoded. Report success and mark the op
@@ -780,7 +947,8 @@ class SysReplay:
             stateful.append(self.fingerprint() != before)
         return Replay(expects=expects, final_tree=self.t.nodes,
                       base=self.base,
-                      notes=self.notes, enabled=enabled, stateful=stateful)
+                      notes=self.notes, enabled=enabled, stateful=stateful,
+                      crash=self.crash, euid_timeline=euids)
 
     def _args(self, sc):
         return [self._arg(a) for a in sc.args]
@@ -812,6 +980,8 @@ class SysReplay:
         # really produces drw-r--r--.
         self.t.nodes[p] = self.t._node("dir", uid=self.uid, mode=mode, nlink=2)
         parent["nlink"] += 1
+        self.crash.touch(p)
+        self.crash.touch(self.t.parent_of(p))
         return E_OK
 
     def sc_unlinkat(self, sc):
@@ -856,6 +1026,8 @@ class SysReplay:
             # names; only this name goes away, so the node is not freed.
             node["nlink"] -= 1
         del self.t.nodes[p]
+        self.crash.note_unlink(p)
+        self.crash.touch(self.t.parent_of(p))
         return E_OK
     def sc_renameat2(self, sc):
         old = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
@@ -918,6 +1090,9 @@ class SysReplay:
         for k in [k for k in list(self.t.nodes) if k.startswith(src.rstrip("/") + "/")]:
             self.t.nodes[new + k[len(src):]] = self.t.nodes.pop(k)
         self._repath_fds(src, new)
+        self.crash.note_rename(src, new)
+        self.crash.touch(self.t.parent_of(src))
+        self.crash.touch(self.t.parent_of(new))
         return E_OK
 
     def sc_linkat(self, sc):
@@ -949,6 +1124,8 @@ class SysReplay:
         # leave the other with the wrong link count.
         self.t.nodes[new] = snode
         snode["nlink"] += 1
+        self.crash.touch(new)
+        self.crash.touch(canon(old))
         return E_OK
 
     def sc_symlinkat(self, sc):
@@ -971,6 +1148,8 @@ class SysReplay:
         if not self._parent_writable(parent):
             return E_ACCES
         self.t.nodes[new] = self.t._node("symlink", uid=self.uid, target=target)
+        self.crash.touch(new)
+        self.crash.touch(self.t.parent_of(new))
         return E_OK
 
     def sc_mknodat(self, sc):
@@ -1012,6 +1191,8 @@ class SysReplay:
             # Device nodes need CAP_MKNOD; the guest runs as root so it has
             # them, and creating one is harmless on a scratch image.
             self.t.nodes[p] = self.t._node("file", uid=self.uid, mode=mode)
+        self.crash.touch(p)
+        self.crash.touch(self.t.parent_of(p))
         return E_OK
 
     # ---- open / close -------------------------------------------------------
@@ -1080,16 +1261,18 @@ class SysReplay:
                 return E_ACCES
             node["size"] = 0
             node["pos"] = 0
+            self.crash.touch(p)
         return self._open_ret(sc, Fd("file", p, flags, 0))
 
     def _create_for_open(self, sc, p, flags, mode):
         e, parent = self._parent(p)
         if e:
             return e
-        acc = flags & O_ACCMODE
         node = self.t._node("file", uid=self.uid, mode=mode or 0o644, size=0)
         node["flags"] = flags
         self.t.nodes[p] = node
+        self.crash.touch(p)
+        self.crash.touch(self.t.parent_of(p))
         return self._open_ret(sc, Fd("file", p, flags, 0))
 
     def _open_ret(self, sc, fd: Fd) -> int:
@@ -1105,6 +1288,13 @@ class SysReplay:
         k, v = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
+        # close(2) does NOT sync: Hydra leaves the inode in MEM (it never
+        # implements close at all), and POSIX only promises that a close on a
+        # *later* fsync/sync boundary will reach disk. The task's plan named
+        # close as a sync point; upstream does not do that, and doing it would
+        # make every crash look consistent by construction. So: no boundary
+        # here, but record the object as touched if its data changed, which
+        # `_rw_common` already did via crash.touch.
         self._drop_fd(v)
         return E_OK
 
@@ -1161,6 +1351,7 @@ class SysReplay:
                 fd.pos = node["size"]
             node["size"] = max(node["size"], fd.pos + eff)
             fd.pos += eff
+            self.crash.touch(canon(fd.path))
             return E_OK, fd, eff
         if acc == O_WRONLY:
             return E_BADF, fd, 0
@@ -1187,6 +1378,47 @@ class SysReplay:
 
     def sc_writev(self, sc):
         return self._rw_common(sc, True)[0]
+
+    def sc_pwrite64(self, sc):
+        k, fd = self._arg(self._a(sc, 0), fd=True)
+        if k != "fd":
+            return E_BADF
+        off = self._int(self._a(sc, 3))
+        if off is not None and off < 0:
+            return E_INVAL
+        count = self._int(self._a(sc, 2))
+        if count is not None and count < 0:
+            return E_INVAL
+        if fd.kind == "char":
+            return E_OK
+        acc = fd.flags & O_ACCMODE
+        if acc == 0 or fd.kind == "dir":
+            return E_BADF
+        node = self.t.nodes.get(fd.path)
+        if node is None:
+            return E_BADF
+        eff = min(count if count is not None else 0, BUF_MAX)
+        base = off if off is not None else fd.pos
+        node["size"] = max(node["size"], base + max(0, eff))
+        self.crash.touch(canon(fd.path))
+        return E_OK
+
+    def sc_pread64(self, sc):
+        k, fd = self._arg(self._a(sc, 0), fd=True)
+        if k != "fd":
+            return E_BADF
+        off = self._int(self._a(sc, 3))
+        if off is not None and off < 0:
+            return E_INVAL
+        if fd.kind == "char":
+            return 0
+        acc = fd.flags & O_ACCMODE
+        if acc == O_WRONLY or fd.kind == "dir":
+            return E_BADF
+        node = self.t.nodes.get(fd.path)
+        if node is None:
+            return E_BADF
+        return E_OK
 
     def sc_lseek(self, sc):
         k, fd = self._arg(self._a(sc, 0), fd=True)
@@ -1241,6 +1473,7 @@ class SysReplay:
         # ftruncate succeeds where a path-based truncate would say EACCES.
         # Measured on the control kernel; this was the ftruncate:13:0 finding.
         node["size"] = length
+        self.crash.touch(canon(fd.path))
         return E_OK
 
     def sc_truncate(self, sc):
@@ -1256,6 +1489,7 @@ class SysReplay:
         if length < 0:
             return E_INVAL
         node["size"] = length
+        self.crash.touch(canon(path))
         return E_OK
 
     def sc_fallocate(self, sc):
@@ -1337,9 +1571,26 @@ class SysReplay:
         # the model said EBADF.
         if fd.kind == "char":
             return E_INVAL
+        # Hydra's fsync(fd): this one inode, and if it is a directory also
+        # its children's names (persist_children). The descriptor's path is
+        # the object the kernel would commit, even after a rename, because
+        # `_repath_fds` keeps it pointing at the same object.
+        if fd.path is not None:
+            self.crash.sync_inode(self.t, canon(fd.path))
         return E_OK
 
-    sc_fdatasync = sc_fsync
+    def sc_fdatasync(self, sc):
+        k, fd = self._arg(self._a(sc, 0), fd=True)
+        if k != "fd":
+            return E_BADF
+        if fd.kind == "char":
+            return E_INVAL
+        # Hydra's fdatasync: the data block is synced, the size/metadata is
+        # not. Modelled as "copy the node but keep the disk's size", so a
+        # crash may show the old length with the new bytes behind it.
+        if fd.path is not None:
+            self.crash.sync_inode(self.t, canon(fd.path), data_only=True)
+        return E_OK
 
     def sc_sendfile(self, sc):
         ko, out = self._arg(self._a(sc, 0), fd=True)
@@ -1363,6 +1614,7 @@ class SysReplay:
             onode["size"] = max(onode["size"], out.pos + n)
             out.pos += n
             inp.pos += n
+            self.crash.touch(canon(out.path))
         return E_OK
 
     def sc_getdents64(self, sc):
@@ -1400,33 +1652,38 @@ class SysReplay:
         node = self.t.nodes.get(fd.path)
         if node is None:
             return E_BADF
-        return self._chmod(node, self._int(self._a(sc, 1)))
+        return self._chmod(node, self._int(self._a(sc, 1)),
+                           canon(fd.path))
 
-    def _chmod(self, node, mode):
+    def _chmod(self, node, mode, path=None):
         # Only the owner or root may change the mode. This is the check the
         # first sticky-bit bug got wrong, so it is spelled out rather than
         # folded into a helper.
         if self.uid != 0 and self.uid != node["uid"]:
             return E_PERM
         node["mode"] = (node["mode"] & ~0o7777) | (mode & 0o7777)
+        if path is not None:
+            self.crash.touch(path)
         return E_OK
 
     def sc_fchmodat(self, sc):
         path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         flags = self._int(self._a(sc, 3))
         follow = not (flags & AT_SYMLINK_NOFOLLOW)
-        e, node, _ = self._lookup(path, follow)
+        e, node, p = self._lookup(path, follow)
         if e:
             return e
-        return self._chmod(node, self._int(self._a(sc, 2)))
+        return self._chmod(node, self._int(self._a(sc, 2)), p)
 
-    def _chown(self, node, uid, gid):
+    def _chown(self, node, uid, gid, path=None):
         if self.uid != 0:
             return E_PERM
         if uid >= 0:
             node["uid"] = uid
         if gid >= 0:
             node["gid"] = gid
+        if path is not None:
+            self.crash.touch(path)
         return E_OK
 
     def sc_fchown(self, sc):
@@ -1439,16 +1696,16 @@ class SysReplay:
         if node is None:
             return E_BADF
         return self._chown(node, self._int(self._a(sc, 1)),
-                           self._int(self._a(sc, 2)))
+                           self._int(self._a(sc, 2)), canon(fd.path))
 
     def sc_fchownat(self, sc):
         path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         flags = self._int(self._a(sc, 4))
-        e, node, _ = self._lookup(path, not (flags & AT_SYMLINK_NOFOLLOW))
+        e, node, p = self._lookup(path, not (flags & AT_SYMLINK_NOFOLLOW))
         if e:
             return e
         return self._chown(node, self._int(self._a(sc, 2)),
-                           self._int(self._a(sc, 3)))
+                           self._int(self._a(sc, 3)), p)
 
     def sc_renameat(self, sc):
         # renameat is renameat2 with no flags word; `_a` defaults the missing
@@ -1480,11 +1737,11 @@ class SysReplay:
         else:
             path = self._abs(Arg_lit(AT_FDCWD), self._str(self._a(sc, base)))
             u, g = base + 1, base + 2
-        e, node, _ = self._lookup(path, follow)
+        e, node, p = self._lookup(path, follow)
         if e:
             return e
         return self._chown(node, self._int(self._a(sc, u)),
-                           self._int(self._a(sc, g)))
+                           self._int(self._a(sc, g)), p)
 
     def sc_chown(self, sc):
         # chown(2) follows a final symlink; lchown(2) does not.  Both exist in
@@ -1641,10 +1898,10 @@ class SysReplay:
     # ---- xattr --------------------------------------------------------------
     def sc_setxattr(self, sc):
         path = self._path_of(self._a(sc, 0))
-        e, node, _ = self._lookup(path)
+        e, node, p = self._lookup(path)
         if e:
             return e
-        return self._set_xattr(node, sc, 1, 2, flag_i=4, size_i=3)
+        return self._set_xattr(node, sc, 1, 2, flag_i=4, size_i=3, path=p)
 
     sc_lsetxattr = sc_setxattr
 
@@ -1655,9 +1912,11 @@ class SysReplay:
         node = self.t.nodes.get(fd.path)
         if node is None:
             return E_BADF
-        return self._set_xattr(node, sc, 1, 2, flag_i=4, size_i=3)
+        return self._set_xattr(node, sc, 1, 2, flag_i=4, size_i=3,
+                               path=canon(fd.path))
 
-    def _set_xattr(self, node, sc, name_i, val_i, flag_i=None, size_i=None):
+    def _set_xattr(self, node, sc, name_i, val_i, flag_i=None, size_i=None,
+                   path=None):
         name = self._str(self._a(sc, name_i))
         val = self._bytes_of(self._a(sc, val_i))
         if size_i is not None:
@@ -1702,6 +1961,8 @@ class SysReplay:
         if flags & 2 and name not in xa:
             return E_NODATA
         xa[name] = val
+        if path is not None:
+            self.crash.touch(path)
         return E_OK
 
     def _bytes_of(self, a):
@@ -1898,11 +2159,17 @@ class SysReplay:
 
     # ---- misc ---------------------------------------------------------------
     def sc_sync(self, sc):
+        # Hydra's sync(): every in-memory inode reaches disk.
+        self.crash.sync_all(self.t)
         return E_OK
 
     def sc_syncfs(self, sc):
         k, _ = self._arg(self._a(sc, 0))
-        return E_OK if k in ("fd", "lit") else E_BADF
+        if k not in ("fd", "lit"):
+            return E_BADF
+        # syncfs(fd): validate the fd, then behave exactly like sync().
+        self.crash.sync_all(self.t)
+        return E_OK
 
     # --- helpers -------------------------------------------------------------
     def _str(self, a) -> str:
@@ -2296,5 +2563,3 @@ def shadow_tree(prog, base: "Tree", trace) -> "Tree | None":
     return sh.t
 
 
-def replay(prog, base: "Tree | None" = None) -> Replay:
-    return SysReplay(prog, base).replay()

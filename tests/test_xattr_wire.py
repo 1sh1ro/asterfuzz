@@ -16,7 +16,7 @@ Three separate faults hid here, and none of them was covered:
 These tests fail if any of the three comes back.
 """
 from oracle import syscalls as S
-from oracle.model import (SysReplay, Tree, POSIX_ACL_NAMES, E_OK, E_INVAL,
+from oracle.model import (SysReplay, Tree, POSIX_ACL_NAMES, E_OK,
                           E_NOENT, E_ERANGE, E_OPNOTSUPP)
 from oracle.program import Program, Arg, Syscall
 

@@ -374,7 +374,9 @@ def main():
         verdict = oracle.check(console, prog, replay,
                                strict_image=not image_dirty,
                                dur=dur, timeout_s=config.BOOT_TIMEOUT_S,
-                               timed_out=timed_out)
+                               timed_out=timed_out,
+                               base_image=bytes(img_data),
+                               post_image=config.TARGET_IMAGE.read_bytes())
         new_edges = feedback.absorb(edges)
 
         # A parent that only re-reports findings the run already has has

@@ -30,10 +30,10 @@ from asterfuzz import config, model as M, oracle as OR, program as P
 
 
 def main(argv):
-    if len(argv) not in (3, 4, 5, 6, 7):
+    if len(argv) not in (3, 4, 5, 6, 7, 8):
         sys.stderr.write(
             "usage: _oracle_bridge.py <prog> <console> [timed_out] [dur]"
-            " [image] [dirty]\n")
+            " [image] [dirty] [post_image]\n")
         return 2
 
     timed_out = len(argv) >= 4 and argv[3] == "1"
@@ -45,6 +45,12 @@ def main(argv):
         except OSError as e:
             sys.stderr.write("unreadable image %s: %s\n" % (argv[5], e))
     dirty = len(argv) >= 7 and argv[6] == "1"
+    post_image = None
+    if len(argv) >= 8 and argv[7] not in ("", "-"):
+        try:
+            post_image = open(argv[7], "rb").read()
+        except OSError as e:
+            sys.stderr.write("unreadable post image %s: %s\n" % (argv[7], e))
     blob = open(argv[1], "rb").read()
     console = open(argv[2], "r", errors="replace").read()
 
@@ -78,6 +84,8 @@ def main(argv):
         dur=dur,
         timeout_s=config.BOOT_TIMEOUT_S,
         timed_out=timed_out,
+        base_image=image,
+        post_image=post_image,
     )
     print(json.dumps([dict(f) for f in out.get("findings", [])]))
     return 0

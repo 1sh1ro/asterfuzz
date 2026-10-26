@@ -19,6 +19,7 @@ import re
 import hashlib
 
 from . import config
+from .imageread import Reader
 from .model import E_NOSYS, E_PERM, STRING, canon, shadow_tree
 
 PANIC_SIGNS = ["Uncaught panic", "Kernel panic", "not yet implemented",
@@ -72,6 +73,375 @@ def _integrity_finding_due(hung: bool, crashed: bool, stop_at: int,
     if stop_at >= 0:
         return bool(strict_image and shadowed and mism)
     return bool(strict_image and mism)
+
+
+def _untouched_content_mismatches(console, prog, base_image):
+    """Content mismatches for files the program never wrote.
+
+    Two ends. Within one boot, the pre-program md5 walk vs the post-remount
+    walk catches the kernel losing a file it listed itself. Against the
+    fixture, served vs fixture bytes catches a corrupt image: a mutator's
+    flip in a data block is served identically before and after the
+    program, so only the fixture comparison can see it. The fixture is also
+    what the model parsed, so this is the model-derived expectation, not a
+    second opinion. The writable-set exclusion has to be at least every
+    STRING variable: a write through a descriptor names its file
+    indirectly, so an over-wide exclusion can only miss findings, never
+    manufacture one.
+    """
+    if "[CT0_START]" not in console or "[CT_START]" not in console:
+        return []
+    pre_ct = parse_md5(console, "[CT0_START]", "[CT0_END]")
+    post_ct = parse_md5(console, "[CT_START]", "[CT_END]")
+    writable = {"/" + canon(v.as_str() or "") for v in prog.variables
+                if v.type == STRING}
+    fixture = Reader(base_image) if base_image is not None else None
+    mism = []
+    for path_, digest in pre_ct.items():
+        if path_ in writable or path_ not in post_ct:
+            continue
+        if post_ct[path_] != digest:
+            mism.append(f"content {path_}: {digest[:8]}.. != "
+                        f"{post_ct[path_][:8]}..")
+            continue
+        if fixture is not None:
+            try:
+                want = hashlib.md5(fixture.read_file(
+                    path_.lstrip("/"))).hexdigest()
+            except ValueError:
+                continue       # not model-readable: no expectation
+            if post_ct[path_] != want:
+                mism.append(
+                    f"fixture {path_}: served {post_ct[path_][:8]}.., "
+                    f"fixture has {want[:8]}..")
+    return mism
+
+
+def _ownership_violations(console, prog, trace, ops, base_image,
+                          euid_timeline):
+    """WRITE-side privilege escalation, from byte facts alone.
+
+    The invariant: a regular file the FIXTURE owns as a non-root uid may only
+    change across the round if the trace shows the program successfully
+    writing (or truncating) it while the effective uid was privileged for
+    that file -- root, or the file's owner. Any other content change is a
+    violation.
+
+    Three inputs, none of them a model errno prediction:
+
+      (a) the bytes. The guest's own pre-program md5 walk vs its post-remount
+          walk -- the same two ends `_untouched_content_mismatches` uses --
+          and, for a file the pre-walk lost, the fixture bytes on the host.
+      (b) the owner. Parsed from the fixture image with ext2fmt: a fact about
+          the disk, not about the model.
+      (c) the exemption. `euid_timeline` is arithmetic on the setresuid calls
+          (which uid triple the program asked for at each step), and the
+          trace row says whether the kernel answered the write with success.
+          Neither consults a permission rule, so a model that predicts every
+          errno wrong still yields a correct timeline.
+
+    chmod/chown stay in L2, where the permission rules live: a mode change
+    only escalates write privilege if a write followed, and a write is what
+    this layer already sees.
+
+    Returns (violations, checked, exempted) so the caller can say how much of
+    the image the invariant actually covered -- an invariant that silently
+    checked nothing is worse than one that reports its own coverage.
+    """
+    if "[CT0_START]" not in console or "[CT_START]" not in console:
+        return [], 0, 0
+    if base_image is None or euid_timeline is None:
+        return [], 0, 0
+    pre_ct = parse_md5(console, "[CT0_START]", "[CT0_END]")
+    post_ct = parse_md5(console, "[CT_START]", "[CT_END]")
+    if not post_ct:
+        return [], 0, 0
+
+    fixture = Reader(base_image)
+    owners = _fixture_owners(fixture, pre_ct, post_ct)
+
+    # Which paths a successful write explains, and at what euid. Every write
+    # is recorded, not just the first: each one changes bytes, so each one has
+    # to be explainable on its own. First-write-wins would let an early root
+    # write mask a later unprivileged one on the same file, which is exactly
+    # the shape an escalation attempt takes.
+    exempt = _privileged_writes(prog, trace, ops, euid_timeline)
+
+    violations = []
+    checked = exempted = 0
+    for rel, owner_uid in owners.items():
+        if owner_uid == 0:
+            continue                # root-owned: the invariant does not apply
+        abs_path = "/" + rel
+        b = post_ct.get(abs_path)
+        if b is None:
+            continue                # vanished/never there: the tree check's job
+        a = pre_ct.get(abs_path)
+        if a is None:
+            try:
+                a = hashlib.md5(fixture.read_file(rel)).hexdigest()
+            except ValueError:
+                continue            # not readable on the host: no expectation
+        checked += 1
+        if a == b:
+            continue
+        euids = exempt.get(rel)
+        if euids is not None and all(e == 0 or e == owner_uid for e in euids):
+            exempted += 1
+            continue
+        bad = None if euids is None else sorted(
+            {e for e in euids if e != 0 and e != owner_uid})
+        why = (f" (a write reached it at euid {', '.join(map(str, bad))}, "
+               f"neither 0 nor {owner_uid})" if bad
+               else " (no write to it succeeded)")
+        violations.append(
+            f"priv {abs_path}: owner uid {owner_uid}, content changed "
+            f"{a[:8]}.. -> {b[:8]}..{why}")
+
+    return violations, checked, exempted
+
+
+# Mutators whose bytes-on-disk effect this layer judges. A mode or owner
+# change is not a content change: it is L2's business.
+_CONTENT_MUTATORS = {"write", "pwrite64", "writev", "pwritev", "ftruncate",
+                     "truncate", "fallocate", "sendfile", "copy_file_range",
+                     "splice", "copy_file_range"}
+
+
+def _fixture_owners(fixture, *walks):
+    """Relative path -> owner uid, for every file any walk names.
+
+    A path the fixture cannot resolve has no owner fact and is dropped: the
+    invariant judges files the image actually holds, not files the guest
+    listed.
+    """
+    owners = {}
+    for walk in walks:
+        for abs_path in walk:
+            rel = abs_path.lstrip("/")
+            if not rel or rel in owners:
+                continue
+            try:
+                ino = fixture._ino_of(rel)
+            except (ValueError, AttributeError):
+                continue
+            if ino is None:
+                continue
+            rec = fixture.L.inode(ino) if fixture.L else None
+            if rec is None:
+                continue
+            owners[rel] = rec[2]        # (off, mode, uid, size, nlink)
+    return owners
+
+
+def _privileged_writes(prog, trace, ops, euid_timeline):
+    """rel path -> [euid, ...] at EVERY successful content-mutating op on it.
+
+    A list rather than one value, because a file written twice at two
+    different euids has to be excused twice; keeping only the first would let
+    a privileged write hide a later unprivileged one.
+
+    The op's target is resolved from the program itself: the path argument
+    for a path-taking call, or the file the descriptor the program used was
+    opened on. The descriptor map is rebuilt by replaying the opens and
+    closes against the trace's own return values, which are kernel facts --
+    `r=<fd>` on a successful open -- not predictions.
+    """
+    fd_map = {0: None, 1: None, 2: None}       # the guest's console stdio
+    exempt: dict[str, int] = {}
+    for i, sc in enumerate(ops):
+        row = trace[i] if i < len(trace) else None
+        targets = []
+        for slot in range(len(sc.args)):
+            p = _path_of_arg(sc, prog, slot)
+            if p:
+                targets.append(p)
+        if not targets and sc.args and sc.args[0].is_variable:
+            targets.append(_fd_target(prog, sc, fd_map))
+        if sc.name == "openat":
+            p = _path_of_arg(sc, prog, 1)
+            if row is not None and row["errno"] == 0 and row["ret"] >= 0:
+                fd_map[row["ret"]] = p
+        elif sc.name == "close":
+            if row is not None and row["errno"] == 0:
+                fd_map.pop(row["ret"], None)
+        if sc.name not in _CONTENT_MUTATORS:
+            continue
+        if row is None or row["errno"] != 0:
+            continue                    # only a successful write changes bytes
+        euid = euid_timeline[i] if i < len(euid_timeline) else 0
+        for t in targets:
+            if t:
+                exempt.setdefault(t, []).append(euid)
+    return exempt
+
+
+def _path_of_arg(sc, prog, idx):
+    """The relative path a call's idx-th argument names, if it is one."""
+    if idx >= len(sc.args):
+        return None
+    a = sc.args[idx]
+    if not a.is_variable or not 0 <= a.index < len(prog.variables):
+        return None
+    from .program import STRING
+    v = prog.variables[a.index]
+    if v.type == STRING:
+        return canon(v.as_str() or "")
+    return None
+
+
+def _fd_target(prog, sc, fd_map):
+    """The path a call's first argument resolves to through the fd table.
+
+    The argument is a descriptor number. Two ways a program carries one: a
+    variable the executor wrote the kernel's return into (then its bytes are
+    the number), or a literal. Both are read from the program's own bytes.
+    """
+    a = sc.args[0]
+    if a.is_variable:
+        if not 0 <= a.index < len(prog.variables):
+            return None
+        raw = prog.variables[a.index].value or b"\x00" * 8
+        fd = int.from_bytes(raw[:8].ljust(8, b"\x00"), "little",
+                            signed=False) & 0xffffffff
+        if fd > 0xffffffff:
+            fd = fd - (1 << 32) if fd & 0x80000000 else fd
+        fd &= 0xffffffff
+    else:
+        fd = _s64(a.value)
+    return fd_map.get(fd)
+
+
+def _s64(v):
+    """A syscall argument as the signed 64-bit integer the kernel sees."""
+    v &= (1 << 64) - 1
+    return v - (1 << 64) if v & (1 << 63) else v
+
+
+def _written_readback_mismatches(console, ops, trace, prog, base_image):
+    """Content mismatches for files the program DID write.
+
+    Did the bytes the program wrote actually reach the disk? The model
+    replays the program's write effects onto the pre-image
+    (expect.Expected), the guest's own post-remount md5sum walk supplies
+    what the kernel serves, and the two digests must agree. This is the
+    check that catches a write the kernel acknowledged and then dropped:
+    the size is right (the tree check passes), the bytes are not.
+
+    The descriptor walk mirrors the guest's executor: a call's return value
+    is stored into the variable ret_index names before anything else runs,
+    so a write(fd) names its file through the fd openat left behind.
+    """
+    if "[CT_START]" not in console or base_image is None:
+        return []
+    from .expect import Expected, buffer_of
+    from .program import STRING as _STRING
+    exp = Expected(base_image)
+    post_ct = parse_md5(console, "[CT_START]", "[CT_END]")
+    fdmap = {}          # fd number -> absolute path
+    pos = {}            # fd number -> model's file position
+    wrote = set()
+    varval = [int.from_bytes(v.value or b"", "little")
+              for v in prog.variables]
+    for i, sc in enumerate(ops):
+        row = trace[i]
+        if row is None:
+            break
+        name = sc.name
+        ok = row["errno"] == 0
+        if ok and sc.ret_index >= 0 and sc.ret_index < len(varval):
+            varval[sc.ret_index] = row["ret"]
+        if name == "openat" and ok:
+            pth = None
+            if len(sc.args) > 1 and sc.args[1].is_variable:
+                j = sc.args[1].index
+                if 0 <= j < len(prog.variables) \
+                        and prog.variables[j].type == _STRING:
+                    pth = "/" + (prog.variables[j].as_str() or "").lstrip("/")
+            fdno = row["ret"]
+            if pth is not None and fdno >= 0:
+                fdmap[fdno] = pth
+                pos[fdno] = 0
+                # O_TRUNC empties the file at open, before any write:
+                # a rewrite that shrinks the file keeps the old tail in
+                # the expectation otherwise, and the served bytes then
+                # differ from a fiction we wrote ourselves.
+                flags = sc.args[2].value if len(sc.args) > 2 \
+                    and not sc.args[2].is_variable else 0
+                if flags & 0o1000:            # O_TRUNC
+                    exp.note_truncate(pth, 0)
+                exp.note_open(pth)
+        elif name in ("close",) and ok:
+            fdno = varval[sc.args[0].index] \
+                if sc.args and sc.args[0].is_variable \
+                and 0 <= sc.args[0].index < len(varval) else None
+            fdmap.pop(fdno, None)
+            pos.pop(fdno, None)
+        elif name in ("write", "writev", "pwrite64", "pwritev") and ok:
+            fdno = varval[sc.args[0].index] \
+                if sc.args and sc.args[0].is_variable \
+                and 0 <= sc.args[0].index < len(varval) else None
+            pth = fdmap.get(fdno)
+            if pth is None:
+                continue
+            off = 0
+            if name in ("pwrite64", "pwritev") and len(sc.args) > 3:
+                a = sc.args[3]
+                off = (a.value - (1 << 64) if getattr(a, "value", 0) >= (1 << 63)
+                       else getattr(a, "value", 0)) if not a.is_variable else 0
+            buf = buffer_of(prog, sc.args[1]) if len(sc.args) > 1 else b""
+            n = row["ret"]
+            if name == "write" and 0 < n <= len(buf):
+                exp.note_write(pth, buf[:n], pos.get(fdno, 0) + off)
+                pos[fdno] = pos.get(fdno, 0) + n
+                wrote.add(pth)
+    mism = []
+    for pth in sorted(wrote):
+        d = exp.digest(pth)
+        if d is None:
+            continue
+        got = post_ct.get(pth)
+        if got is None:
+            continue       # file vanished: the tree check owns that
+        if got != d:
+            mism.append(
+                f"readback {pth}: served {got[:8]}.., model says {d[:8]}..")
+    return mism
+
+
+def _leak_findings(pre_image, post_image):
+    """L4 findings for a judgeable round, [] otherwise.
+
+    leak-sb only: the post image's superblock tally against its own bitmap
+    walk is self-consistent evidence -- a kernel that allocates without
+    freeing leaves the bit set while the tally moves elsewhere, and nothing
+    a legitimate round does produces that disagreement. leak-bmp stays out
+    of the automatic stream on purpose: a round that legitimately leaves
+    files behind shrinks the bitmaps too, and telling that from a leak
+    needs the trace's structural delta, which only the caller has. See
+    leak.check_leak for the raw pair.
+
+    The pre image must itself reconcile before anything is reported: a
+    fixture whose tally and bitmaps already disagree was damaged before the
+    guest ever ran, and reporting that would blame the kernel for the
+    fuzzer's own poke.
+    """
+    if pre_image is None or post_image is None:
+        return []
+    from . import leak, leakcheck
+    pre_sb = leakcheck.sb_counters(pre_image)
+    if pre_sb is None or pre_sb != leakcheck.bitmap_counters(pre_image):
+        return []
+    out = []
+    for f in leak.check_leak(pre_image, post_image):
+        if f["kind"] != "leak-sb":
+            continue
+        sb, bm = f["sb"], f["bm"]
+        out.append({
+            "kind": "leak", "layer": "L4",
+            "dedup": f"leak-sb:{bm[0] - sb[0]}/{bm[1] - sb[1]}",
+            "detail": f["detail"]})
+    return out
 
 # Calls whose effect is a persistent attribute of an inode rather than a
 # descriptor or a return value. A divergence in one of these desyncs the
@@ -154,9 +524,38 @@ def parse_ls(console: str, begin: str = "[LS_START]", end: str = "[LS_END]") -> 
 L3_SIZE_TOLERANCE = 512  # one block; anything larger hides wrong-length writes
 
 
+def parse_md5(console: str, begin: str, end: str) -> dict:
+    """Parse `md5sum` output between two markers into {abs_path: hex}.
+
+    `find -exec md5sum` prints one line per regular file,
+        <32 hex>  /mnt/d1/x
+    with two spaces separating the digest from a path that may itself
+    contain spaces, so the split is on the first run of whitespace and the
+    path is whatever remains, verbatim. Paths are normalised to the same
+    absolute form parse_ls produces (mount point stripped), so the two
+    views of the same file can be joined on a key.
+    """
+    out = {}
+    if begin not in console:
+        return out
+    body = console.split(begin, 1)[1].split(end, 1)[0]
+    for line in body.splitlines():
+        line = line.strip()
+        if not line or len(line) < 34 or line[32] != " ":
+            continue
+        digest, path = line[:32], line[33:].lstrip()
+        if not path.startswith("/mnt"):
+            continue
+        rel = path[len("/mnt"):].rstrip() or "/"
+        out[("/" + rel).replace("//", "/")] = digest.lower()
+    return out
+
+
 def check(console: str, ops, model_replay, strict_image: bool,
           dur: float | None = None, timeout_s: int | None = None,
-          timed_out: bool = False) -> dict:
+          timed_out: bool = False, base_image: bytes | None = None,
+          post_image: bytes | None = None,
+          crash_state=None) -> dict:
     """Returns findings + per-op verdicts.
 
     strict_image: True when the guest mounted a filesystem the symbolic model
@@ -308,6 +707,116 @@ def check(console: str, ops, model_replay, strict_image: bool,
                        + "; ".join(lost[:6])
                        + ("; ..." if len(lost) > 6 else ""))})
 
+    # L3 read-back: file contents, not just the tree. The listing above can
+    # only say a path exists and how long it is, so a write that landed in
+    # the wrong block -- or a mutator's byte flip that survived the sync --
+    # reads as "persisted fine" to every check so far. The pre-op md5 walk
+    # and the post-remount md5 walk give the kernel's own before/after view
+    # of every regular file's bytes.
+    #
+    # Sound on any fixture, model-free in the same way the preservation
+    # check is: paths the program did not successfully write to must carry
+    # byte-identical contents across the program. A file the program did
+    # write is excluded (its bytes are expected to differ); a file that
+    # disappeared is the tree check's job, not this one.
+    content_mism = []
+    if not hung and not crashed:
+        content_mism.extend(_untouched_content_mismatches(console, prog,
+                                                          base_image))
+    if content_mism:
+        findings.append({
+            "kind": "integrity", "layer": "L3",
+            "dedup": "content:" + _digest(content_mism),
+            "detail": (f"{len(content_mism)} file(s) the program never wrote "
+                       f"changed content across the program: "
+                       + "; ".join(content_mism[:6])
+                       + ("; ..." if len(content_mism) > 6 else ""))})
+
+    # L3, ownership invariant: write-side privilege escalation by pure byte
+    # comparison. Runs on the same two md5 walks the half above just used,
+    # with no model errno anywhere: the fixture's owner uid, the guest's own
+    # before/after bytes, and the euid timeline (arithmetic on setresuid
+    # calls). A non-root-owned file whose bytes changed with no privileged
+    # enough write in the trace is a finding -- and unlike the half above it
+    # does not need the writable-set exclusion, because the exemption is the
+    # write itself, not the path being named anywhere in the program.
+    #
+    # Deliberately NOT gated on strict_image: the fixture bytes and the
+    # guest's own walks are facts either way, and a round the model could
+    # not parse is exactly the round where this check still holds. The
+    # existing desync gates (hung/crashed) still apply -- a boot that never
+    # reached umount has no trustworthy post-walk.
+    if not hung and not crashed:
+        priv, n_checked, n_exempt = _ownership_violations(
+            console, prog, trace, ops, base_image,
+            getattr(model_replay, "euid_timeline", None))
+        if priv:
+            findings.append({
+                "kind": "priv-escalation", "layer": "L3",
+                "dedup": "priv:" + _digest(priv),
+                "detail": (f"{len(priv)} file(s) owned by a non-root uid "
+                           f"changed content without a write the trace "
+                           f"explains at euid 0 or the owner: "
+                           + "; ".join(priv[:6])
+                           + ("; ..." if len(priv) > 6 else ""))})
+
+    # L3 read-back, written half: did the bytes the program wrote actually
+    # reach the disk? See _written_readback_mismatches. The strict-image
+    # guard matches the errno matrix: on a perturbed image the model parsed
+    # different bytes from the ones the guest mounted, so its write
+    # expectation is fiction. Entries that begin "readback " are split out
+    # from content_mism so each half keeps its own finding and dedup key.
+    if not hung and not crashed and strict_image:
+        content_mism.extend(_written_readback_mismatches(
+            console, ops, trace, prog, base_image))
+    rb = [m for m in content_mism if m.startswith("readback ")]
+    if rb:
+        findings.append({
+            "kind": "integrity", "layer": "L3",
+            "dedup": "readback:" + _digest(rb),
+            "detail": (f"{len(rb)} written file(s) whose bytes "
+                       f"the kernel served after the remount differ from "
+                       f"what the model's own write bookkeeping says: "
+                       + "; ".join(rb[:6])
+                       + ("; ..." if len(rb) > 6 else ""))})
+
+    # L4, disk-resource leak: run only on rounds the oracle can judge (no
+    # hang, no crash, strict image) with both images in hand.
+    if not hung and not crashed and strict_image:
+        findings.extend(_leak_findings(base_image, post_image))
+
+    # L5, crash-consistency (Hydra/SymC3): only rounds that were actually
+    # cut mid-flight carry a synced snapshot worth judging. A clean round's
+    # remount already proved persistence in L3, and classify() against an
+    # uncut image would just re-derive L3's answer. The crash_state arrives
+    # from the replay; post_image is the cut image itself.
+    if (crash_state is not None and not hung and not crashed
+            and strict_image and post_image is not None):
+        from .crashcase import classify
+        report = classify(post_image, crash_state, model_replay.final_tree)
+        for v in report.get("violations", []):
+            findings.append({
+                "kind": "crashcase", "layer": "L5",
+                "dedup": "crashcase:" + v["kind"] + ":" + v.get("path", ""),
+                "detail": v.get("kind", "?") + " " + v.get("path", "")
+                          + (": " + v["detail"] if v.get("detail") else "")})
+
+    # L5, crash-consistency (Hydra/SymC3): only rounds that were actually
+    # cut mid-flight carry a synced snapshot worth judging. A clean round's
+    # remount already proved persistence in L3, and classify() against an
+    # uncut image would just re-derive L3's answer. The crash_state arrives
+    # from the replay; post_image is the cut image itself.
+    if (crash_state is not None and not hung and not crashed
+            and strict_image and post_image is not None):
+        from .crashcase import classify
+        report = classify(post_image, crash_state, model_replay.final_tree)
+        for v in report.get("violations", []):
+            findings.append({
+                "kind": "crashcase", "layer": "L5",
+                "dedup": "crashcase:" + v["kind"] + ":" + v.get("path", ""),
+                "detail": v.get("kind", "?") + " " + v.get("path", "")
+                          + (": " + v["detail"] if v.get("detail") else "")})
+
     # L3: persistence/integrity — compare the remounted tree with the tree
     # the program should have produced. Two sources for "should": the model's
     # own replay when it never desynced from the kernel, and, past a
@@ -373,7 +882,7 @@ def check(console: str, ops, model_replay, strict_image: bool,
                          "shadow": shadowed})
 
     return {"findings": findings, "matrix_divergences": n_matrix,
-            "integrity_mismatches": len(mism),
+            "integrity_mismatches": len(mism) + len(content_mism),
             "l2_skipped": not strict_image,
             "l2_desynced_at": stop_at if stop_at >= 0 else None,
             "executed_all": executor_reached_end(console),

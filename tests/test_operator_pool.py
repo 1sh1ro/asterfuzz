@@ -11,8 +11,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from oracle.operators import Operators, load, GENERIC_VALUES  # noqa: E402
-from oracle import operators as ops_mod  # noqa: E402
+from oracle.operators import Operators, load  # noqa: E402
 
 
 def entry(op_id, value, weight=1, syscall="fallocate", arg=1, status="candidate"):
@@ -42,7 +41,6 @@ def test_the_generic_pool_is_still_reachable():
     """
     o = Operators([entry("a", 7, weight=6, arg=1)])
     draws = [o.pick(random.Random(i), "fallocate", 1) for i in range(400)]
-    generic = [v for v in draws if v in GENERIC_VALUES or v >= 0]
     assert len(set(draws)) > 1
 
 

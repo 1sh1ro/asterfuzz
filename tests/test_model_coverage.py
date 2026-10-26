@@ -15,7 +15,7 @@ were missing.
 import pytest
 
 from oracle import syscalls as S
-from oracle.model import (SysReplay, Tree, E_OK, E_NOENT, E_PERM, E_INVAL)
+from oracle.model import (SysReplay, Tree, E_OK, E_NOENT, E_PERM)
 from oracle.program import Program, Arg, Syscall
 
 AT_FDCWD = (1 << 64) - 100

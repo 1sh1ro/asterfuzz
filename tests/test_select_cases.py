@@ -5,7 +5,6 @@ and a selector that silently returns a small wrong list is worse than one that
 runs everything. Both failure modes are invisible from the outside, because the
 output is just a list of case ids, so they are pinned here.
 """
-import json
 import os
 import subprocess
 import sys
