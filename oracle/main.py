@@ -45,7 +45,16 @@ export PATH=/bin:/sbin
 /bin/busybox mount -t sysfs none /sys
 /bin/busybox mount -t devtmpfs devtmpfs /dev
 echo "[X0] up"
-if /bin/busybox mount -t ext2 /dev/vda /mnt; then echo "[X1] MOUNT_OK"; else
+# The filesystem under test is named on the kernel command line (AFASTYPE=),
+# default ext2: an exFAT round boots the same ISO with AFASTYPE=exfat and the
+# same sysexec vocabulary. Everything downstream of the mount speaks paths
+# and bytes, so it is type-agnostic by construction.
+AFASTYPE=ext2
+for kv in $(/bin/busybox cat /proc/cmdline); do
+  case "$kv" in AFASTYPE=*) AFASTYPE=${kv#AFASTYPE=};; esac
+done
+echo "[X0] AFASTYPE=$AFASTYPE"
+if /bin/busybox mount -t "$AFASTYPE" /dev/vda /mnt; then echo "[X1] MOUNT_OK"; else
   echo "[X1] MOUNT_FAIL"; /bin/busybox poweroff -f; fi
 # The kernel's own view of the filesystem BEFORE the program runs. This is the
 # reference the model-free preservation check compares against: what the
@@ -54,6 +63,15 @@ if /bin/busybox mount -t ext2 /dev/vda /mnt; then echo "[X1] MOUNT_OK"; else
 echo "[LS0_START]"
 /bin/busybox ls -laR /mnt
 echo "[LS0_END]"
+# The contents of every regular file BEFORE the program runs. This is the
+# read-back half of L3: the tree listing above can only say a file exists and
+# how long it is, so a write that landed in the wrong block -- or a byte
+# flipped by a mutator after the last sync -- reads as "persisted fine".
+# md5sum over find(1) rather than ls parsing, so a name with a space in it
+# still lands in the table keyed by the same path the listing uses.
+echo "[CT0_START]"
+/bin/busybox find /mnt -type f -exec /bin/busybox md5sum {} \;
+echo "[CT0_END]"
 # The workload is a syscall program, not a shell script: it is read off vdb
 # and issued as raw syscalls by sysexec. The old relay wrote vdb out as
 # /tmp/w.sh and ran it with `sh`, which meant the sequence under test was
@@ -73,10 +91,13 @@ cd /mnt
 cd /
 /bin/busybox sync
 /bin/busybox umount /mnt
-if /bin/busybox mount -t ext2 /dev/vda /mnt; then
+if /bin/busybox mount -t "$AFASTYPE" /dev/vda /mnt; then
   echo "[LS_START]"
   /bin/busybox ls -laR /mnt
   echo "[LS_END]"
+  echo "[CT_START]"
+  /bin/busybox find /mnt -type f -exec /bin/busybox md5sum {} ';'
+  echo "[CT_END]"
   /bin/busybox umount /mnt
 fi
 echo "[FDONE]"
@@ -127,6 +148,16 @@ def build_guest_iso(sysexec: Path):
                    shell=True, check=True)
     subprocess.run(f"cp {workdir}/initramfs.cpio.gz {iso_root}/boot/initramfs.cpio.gz",
                    shell=True, check=True)
+    # AFASTYPE on the kernel command line picks the filesystem under test
+    # (default ext2). Written into grub.cfg here rather than patched per run:
+    # one ISO per type, no in-place edits of a built image.
+    fstype = os.environ.get("AFASTYPE", "ext2")
+    cfg = (iso_root / "boot/grub/grub.cfg")
+    if cfg.exists():
+        t = cfg.read_text()
+        if "AFASTYPE=" not in t:
+            t = t.replace("loglevel=", f"AFASTYPE={fstype} loglevel=", 1)
+            cfg.write_text(t)
     subprocess.run(f"cd {workdir} && grub-mkrescue -o {config.ISO} iso_root "
                    f">/dev/null 2>&1", shell=True, check=True)
     print("[af] guest ISO built")

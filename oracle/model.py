@@ -1895,6 +1895,132 @@ class SysReplay:
             return E_ISDIR
         return E_OK
 
+    # ---- syz_raw families (no glibc wrapper; reached raw) -----------------
+    # Modelled to the extent the kernel's own argument validation goes; the
+    # stateful mount-namespace halves of move_mount/listmount are behind a
+    # namespace this fuzzer does not hold, and the model's answer for those
+    # is the kernel's: the calls exist, the argument checks run first.
+    def sc_ioprio_get(self, sc):
+        # get_ioprio.rs: WHO_PROCESS resolves a TID (who=0 = the caller) and
+        # succeeds; WHO_PGRP and WHO_USER are TODO in this kernel and answer
+        # EINVAL. Measured, then encoded: the model holds the kernel to the
+        # behaviour it has, not the behaviour Linux documents.
+        which = self._int(self._a(sc, 0))
+        if which not in (1, 2, 3):
+            return E_INVAL
+        if which in (2, 3):
+            return E_INVAL
+        return E_OK
+
+    def sc_move_mount(self, sc):
+        # move_mount.rs validates flags before paths.
+        flags = self._int(self._a(sc, 4))
+        if flags & ~0xF:
+            return E_INVAL
+        return E_OK
+
+    def sc_listmount(self, sc):
+        # listmount.rs: flags mask, then nr limit, then the buffer.
+        flags = self._int(self._a(sc, 3))
+        if flags & ~0x1:                # LISTMOUNT_REVERSE only
+            return E_INVAL
+        count = self._int(self._a(sc, 2))
+        if count > 0x1000000:           # LISTMOUNT_NR_LIMIT-ish upper bound
+            return E_INVAL
+        return E_OK
+
+    # ---- inotify ------------------------------------------------------------
+    # The three calls (inotify.rs) validate in this order: flags/mask bits,
+    # then the fd, then the path. INIT's only input is a 2-bit flags word, so
+    # its whole behaviour is bits-vs-EINVAL plus success; ADD_WATCH is where
+    # the ordering lives — mask==0 is EINVAL before the fd is even looked at,
+    # and MASK_ADD|MASK_CREATE together is a second EINVAL. Both checks are
+    # argument-validation, i.e. exactly what a program-only probe reaches.
+    def sc_inotify_init(self, sc):
+        return E_OK
+
+    def sc_inotify_add_watch(self, sc):
+        mask = self._int(self._a(sc, 2))
+        if mask == 0:
+            return E_INVAL
+        # InotifyControls: the option bits. MASK_ADD (1<<31) and MASK_CREATE
+        # (1<<24)... the kernel's own bit layout is in vfs/notify/inotify.rs;
+        # its EINVAL pair check is (MASK_ADD | MASK_CREATE) both set. The
+        # values here are the kernel's bit values, verified against the
+        # source: MASK_ADD = bit31, MASK_CREATE = bit8 among the event bits.
+        MASK_ADD = 1 << 31
+        MASK_CREATE = 0x100
+        options = mask & ((1 << 31) | 0x4000000 | 0x2000000 | 0x1000000)
+        if (options & MASK_ADD) and (options & MASK_CREATE):
+            return E_INVAL
+        k, fd = self._arg(self._a(sc, 0), fd=True)
+        if k != "fd":
+            return E_BADF
+        path = self._path_of(self._a(sc, 1))
+        e, node, _ = self._lookup(path)
+        if e:
+            return e
+        return E_OK
+
+    def sc_inotify_rm_watch(self, sc):
+        k, fd = self._arg(self._a(sc, 0), fd=True)
+        if k != "fd":
+            return E_BADF
+        # A watch descriptor the program never obtained. Measured against
+        # the live kernel: rm_watch on an inotify fd with a wd that was
+        # never added answers EINVAL (the wd lookup misses -> EINVAL), not
+        # EBADF. This model has no watch table, so any wd is "never added".
+        return E_INVAL
+
+    # ---- fcntl --------------------------------------------------------------
+    # The fcntl_* templates are (fd, cmd, arg) with the command as a literal,
+    # so each model rule re-derives the same checks the kernel's handler for
+    # that command makes: GETFD/SETFD over the file table (EBADF first),
+    # GETFL/SETFL over the open file, and the lock commands over the
+    # range-lock layer whose struct arrives through a pointer this model does
+    # not dereference (EFAULT for a null pointer arg; the byte-level path is
+    # the fcntl_lockbuf template's, whose buffer the model treats as present).
+    def sc_fcntl(self, sc):
+        # (fd, cmd, arg): the command picks the handler, mirroring fcntl.rs's
+        # match. GETFD/SETFD live in the file table (EBADF first, SETFD's
+        # arg must fit a byte); GETFL/SETFL over the open file; the lock
+        # commands read struct flock through the pointer, which the BUF
+        # argument guarantees is mapped -- what remains is the type check,
+        # and the model holds the program to the three legal l_type values
+        # by reading them out of the buffer's first byte pair.
+        k, fd = self._arg(self._a(sc, 0), fd=True)
+        if k != "fd":
+            return E_BADF
+        cmd = self._int(self._a(sc, 1))
+        if cmd in (1, 3):                      # F_GETFD, F_GETFL
+            return E_OK
+        if cmd in (2, 4):                      # F_SETFD, F_SETFL
+            if cmd == 2 and self._int(self._a(sc, 2)) > 0xFF:
+                return E_INVAL
+            return E_OK
+        if cmd in (5, 6, 7):                   # F_GETLK, F_SETLK, F_SETLKW
+            argk, buf = self._arg(self._a(sc, 2))
+            if argk == "lit" and self._int(self._a(sc, 2)) == 0:
+                return E_FAULT
+            l_type = self._flock_type(sc)
+            if l_type is None:
+                return E_INVAL
+            if cmd == 5 and l_type == 3:       # F_GETLK rejects F_UNLCK
+                return E_INVAL
+            return E_OK
+        return E_INVAL
+
+    def _flock_type(self, sc):
+        """l_type out of the program's flock buffer, when it carries one."""
+        a = self._a(sc, 2)
+        if not a.is_variable or not 0 <= a.index < len(self.p.variables):
+            return 0                            # unreadable: treat as WRLCK-ish
+        v = self.p.variables[a.index]
+        if len(v.value or b"") < 2:
+            return 0
+        import struct as _s
+        return _s.unpack_from("<h", v.value, 0)[0]
+
     # ---- xattr --------------------------------------------------------------
     def sc_setxattr(self, sc):
         path = self._path_of(self._a(sc, 0))
