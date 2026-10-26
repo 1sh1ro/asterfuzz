@@ -27,7 +27,7 @@ engine keeps two sets: the **functions** entered (for the numbers in the docs)
 and the **features** — every function's entry count and every block/region
 counter, each quantized into AFL's `count_class_lookup8` bucket. A feature is
 novel if no earlier boot produced that (counter, bucket); that is the keep
-rule, and it is the minicov analogue of AFL's edge map with hit-count
+rule, and it is the minicov analogue of AFL's coverage map with hit-count
 bucketing. Bucketing is sound here because the coverage is deterministic: two
 boots of the same program on the same image differ in zero features.
 
@@ -233,7 +233,7 @@ is; measurements are in `docs/FINDINGS_LEDGER.md` §1b.
 
 Coverage is counted in **features**: every function's entry count and every
 block/region counter, each quantized into AFL's `count_class_lookup8` bucket
-(`parse_profraw_features`). This is the minicov analogue of AFL's edge map with
+(`parse_profraw_features`). This is the minicov analogue of AFL's coverage map with
 hit-count bucketing, and it is what the keep rule reads. Functions are reported
 beside it because every earlier number in the docs is a function count.
 
@@ -264,7 +264,7 @@ forgotten env var used to change what every number means:
   way, which the coverage rule alone never did.
 
 Neither is measured yet. The adjudication protocol is §1e's — n ≥ 20 paired
-instances per arm on the parallel lever — and `tools/experiments/findkeep_ab.sh` runs the
+instances per arm on the parallel lever — and `tools/findkeep_ab.sh` runs the
 one-pair smoke version of it.
 
 ## Building without network
@@ -392,8 +392,8 @@ from the corpus entry that produced it. The `*xattr` syscalls parse and
 namespace-check the attribute name *before* resolving the path, so a missing
 path combined with a name in no namespace reports `EOPNOTSUPP` where Linux
 reports `ENOENT` — the path is never reached. Same class as the `openat` one.
-Report and patch: `../docs/issues/github_issue_xattr_name_before_path.md` and
-`../docs/issues/asterafl_xattr_order.patch` (verified to apply with `git apply --check`).
+Report and patch: `../docs/github_issue_xattr_name_before_path.md` and
+`../docs/asterafl_xattr_order.patch` (verified to apply with `git apply --check`).
 Not applied here: rebuilding the kernel is out of scope for the fuzzer.
 
 **Findings that are the oracle's fault, not the kernel's.** The run's

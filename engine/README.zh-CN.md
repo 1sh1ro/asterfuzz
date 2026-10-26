@@ -10,13 +10,17 @@
 
 这也正是 LibAFL 的输入是 `Prog`（`src/input.rs`）而不是 `BytesInput` 的原因。变异器可以对单个系统调用做增、删、**拆分**和改指向；对线格式做字节级变异只能碰巧做到这些事，而且它完全不知道哪四个字节是 `mode` 参数。
 
-## 什么决定下一个输入
+## LibAFL 在这里负责什么
 
-guest 自己的 minicov 插桩（内核用 LLVM 源码级覆盖构建）。每次启动通过 QEMU monitor 导出 profile，`llvm-profdata show --all-functions --counts` 把它变成计数器，引擎保两份集合：**函数**（文档里的数字用）与**特征** —— 每个函数的入口计数加每个块/区域的计数器，各自量化进 AFL 的 `count_class_lookup8` 桶。一个特征是新的，条件是没有更早的启动产出过那个（计数器，桶）组合；这就是 keep 规则，也是 AFL 边图加命中计数分桶的 minicov 等价物。分桶在这里是可靠的，因为覆盖是确定性的：同一程序在同一镜像上的两次启动，零特征差异。
+反馈来自 guest 内建的 minicov：内核在退出时打印覆盖率缓冲区指针，引擎通过 QEMU HMP Monitor 的 `memsave` 取回 profraw，再用 `llvm-profdata` 解析成 feature（函数入口计数 + 区域计数，各按 AFL `count_class_lookup8` 分桶）。`StdState` 保存新颖性历史。这就是"把覆盖率映射回 LibAFL 反馈、让它决定下一步"那个循环，而且是真正的 LibAFL 反馈。
 
-引擎最早用的 **QEMU TCG 插件路径已经删除**：它的回调在 KVM 下从不触发（而这正是这些运行唯一使用的加速器），它需要一个构建机上没安装的插件二进制，而选中它的运行会打印 "running blind" 同时给出一条平坦但看着合理的覆盖曲线。`ASTERFUZZ_MINICOV` 不设时，运行现在是*显式*盲跑 —— 不采 profile、不以新颖性留取任何东西 —— 这就是对照臂，而且它在第一行就这么说。
+QEMU 循环本身是手写的，没有走 LibAFL 的 `Executor` trait。那个 trait 要求把 observer 元组、事件管理器和退出类型一路穿过 target，而这里的 target 只做一件事——把一坨 blob 写进磁盘、启动、读回位图。直接调 `feedback.is_interesting` 和 LibAFL 自己的 fuzzer 做的是同一个判定，只是省掉了泛型。
 
-QEMU 循环本身是手写的，没有走 LibAFL 的 `Executor` trait。那个 trait 要求把 observer 元组、事件管理器和退出类型一路穿过 target，而这里的 target 只做一件事——把一坨 blob 写进磁盘、启动、读回 profile。从 LibAFL 只借词汇
+### 覆盖率位图是 512 KiB，不是 64 KiB
+
+### 覆盖率来自 guest 的 minicov，不是 TCG 插件
+
+旧的 TCG 插件路径已删除：它的回调只在 TCG 下触发、KVM 下从不触发，而且本机没有安装该插件。现在唯一的覆盖率机制是内核自带的 minicov——引擎与 Python driver 用同一套 `llvm-profdata` 解析规则（函数入口计数 + 区域计数，各按 AFL `count_class_lookup8` 分桶），因此同一个程序在两边报出相同的 feature 数。
 
 ## 两个值得写下来的工具链问题
 
@@ -122,7 +126,7 @@ python3 -m oracle.mkseeds /home/ubuntu/asterfuzz/seed_ext2_v2.img /home/ubuntu/a
 
 **一个新确认的：** `lgetxattr:2:95`。从产出它的语料条目归约到四个系统调用。所有带路径的 `*xattr` 变体先解析并命名空间检查**属性名**，然后才解析**路径**；Linux 相反，wrapper 先解析 dentry，失败就直接返回 `ENOENT`，根本不看名字。两种顺序在几乎所有调用上结果一致，只有当路径缺失**且**名字不在已识别命名空间里才分岔——那时 Linux 说 `ENOENT`、Asterinas 说 `EOPNOTSUPP`。和 `openat` 那个同类。
 
-报告和补丁：[../docs/issues/github_issue_xattr_name_before_path.md](../docs/issues/github_issue_xattr_name_before_path.md) 和 [../docs/issues/asterafl_xattr_order.patch](../docs/issues/asterafl_xattr_order.patch)（已用 `git apply --check` 验证可应用）。这里不直接打上：重新构建内核超出了模糊测试器的范围。
+报告和补丁：[../docs/github_issue_xattr_name_before_path.md](../docs/github_issue_xattr_name_before_path.md) 和 [../docs/asterafl_xattr_order.patch](../docs/asterafl_xattr_order.patch)（已用 `git apply --check` 验证可应用）。这里不直接打上：重新构建内核超出了模糊测试器的范围。
 
 ### 模型自己的错，不是内核的
 

@@ -6,7 +6,7 @@ Dimension B: syscall programs -- a mountable image plus a sequence of raw
     program is a parsed list of calls with named arguments, not a byte blob,
     so it can be edited structurally: calls added, deleted, split, reordered,
     spliced from another corpus entry, or have one argument redrawn.
-Feedback:    QEMU TCG plugin edge bitmap -> new-edge-driven corpus admission.
+Feedback:    minicov coverage features -> novelty-driven corpus admission.
 Oracles:     L1 crash markers, L2 per-syscall errno matrix, L3 persistence.
 
 The two dimensions are equally first-class and the round boots exactly one
@@ -301,7 +301,9 @@ def main():
     ap.add_argument("--poc", choices=["none"], default="none")
     ap.add_argument("--ops", type=int, default=None,
                     help="syscalls per fresh program (default: 4..24)")
-    ap.add_argument("--no-cov", action="store_true")
+    ap.add_argument("--no-cov", action="store_true",
+                    help="run blind: skip the minicov dump even if "
+                         "ASTERFUZZ_MINICOV is set")
     args = ap.parse_args()
 
     workdir = str(config.WORKDIR)
@@ -340,11 +342,12 @@ def main():
     qdir = config.WORKDIR / "queue"
     subprocess.run(f"rm -rf {qdir} && mkdir -p {qdir}", shell=True, check=True)
     curve_csv = config.WORKDIR / "cov_curve.csv"
-    curve_csv.write_text("round,new_edges,cov_total,queue_size,findings,"
+    curve_csv.write_text("round,new_feats,cov_total,queue_size,findings,"
                          "matrix_div,integrity,dur_s,hung,fixture,image_dirty,"
                          "l2_skipped,n_syscalls,ops_run,labels,verdict\n")
 
-    print(f"[af] start n={args.n} cov={use_cov} seed={args.seed} "
+    print(f"[af] start n={args.n} cov={'minicov' if use_cov and config.MINICOV else 'blind'} "
+          f"accel={config.ACCEL} seed={args.seed} "
           f"seed_ops={len(seed_prog.syscalls)}", flush=True)
     total_findings = 0
     unique_dedups = set()
@@ -398,7 +401,7 @@ def main():
         ex.write_workload(serialize(prog))
 
         t0 = time.time()
-        console, edges, timed_out = ex.boot()
+        console, blob, timed_out = ex.boot()
         dur = time.time() - t0
 
         replay = model.replay(prog, base=base_tree)
@@ -408,20 +411,20 @@ def main():
                                timed_out=timed_out,
                                base_image=bytes(img_data),
                                post_image=config.TARGET_IMAGE.read_bytes())
-        new_edges = feedback.absorb(edges)
+        new_feats = feedback.absorb(blob)
 
         # A parent that only re-reports findings the run already has has
-        # stopped paying for a boot, even if it trickles new edges.
+        # stopped paying for a boot, even if it trickles new features.
         corpus.mark_findings(entry, [f["dedup"] for f in verdict["findings"]],
                              unique_dedups)
 
-        if new_edges > 0:
+        if new_feats > 0:
             entry["rounds_since_new"] = 0
-            added = corpus.add(prog, new_edges, it)
+            added = corpus.add(prog, new_feats, it)
 
             if added or it == 1:
                 qid = len(corpus.entries) - 1
-                stem = f"id_{qid:04d}_r{it:03d}_edges{new_edges}"
+                stem = f"id_{qid:04d}_r{it:03d}_feats{new_feats}"
                 (qdir / f"{stem}.prog").write_bytes(serialize(prog))
                 (qdir / f"{stem}.txt").write_text(prog.show())
                 # Keep the image next to the program it was paired with.
@@ -430,7 +433,7 @@ def main():
                 if image_dirty:
                     (qdir / f"{stem}.img").write_bytes(bytes(img_data))
                 (qdir / f"{stem}_meta.json").write_text(json.dumps({
-                    "id": qid, "round": it, "new_edges": new_edges,
+                    "id": qid, "round": it, "new_features": new_feats,
                     "cov_total": len(feedback.seen),
                     "fixture": fx, "image_dirty": image_dirty,
                     "l2_skipped": verdict["l2_skipped"],
@@ -447,14 +450,14 @@ def main():
         for f in verdict["findings"]:
             unique_dedups.add(f["dedup"])
         with curve_csv.open("a") as cf:
-            cf.write(f"{it},{new_edges},{len(feedback.seen)},{len(corpus.entries)},"
+            cf.write(f"{it},{new_feats},{len(feedback.seen)},{len(corpus.entries)},"
                      f"{len(verdict['findings'])},{verdict['matrix_divergences']},"
                      f"{verdict['integrity_mismatches']},{dur:.2f},"
                      f"{int(verdict['hung'])},{fx},{int(image_dirty)},"
                      f"{int(verdict['l2_skipped'])},{len(prog.syscalls)},"
                      f"{verdict['ops_executed']},"
                      f"{'|'.join(labels)},{kinds}\n")
-        print(f"[{it:03d}] {kinds:16s} new_edges={new_edges:4d} "
+        print(f"[{it:03d}] {kinds:16s} new_feats={new_feats:5d} "
               f"cov_total={len(feedback.seen):4d} queue={len(corpus.entries):2d} "
               f"dur={dur:.1f}s ops={verdict['ops_executed']}/{len(prog.syscalls)} "
               f"matrix={verdict['matrix_divergences']} "
