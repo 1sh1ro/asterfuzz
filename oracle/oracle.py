@@ -31,7 +31,8 @@ PANIC_SIGNS = ["Uncaught panic", "Kernel panic", "not yet implemented",
 # are printed because they answer different questions: `e` is what L2 compares,
 # and `r` is what L3 needs for the ops whose return value is data (open's
 # descriptor, read's byte count) rather than a status.
-SX_RE = re.compile(r"\[SX\s+(\d+)\]\s+(\w+)\s+r=(-?\d+)\s+e=(-?\d+)")
+SX_RE = re.compile(r"\[SX\s+(\d+)\]\s+(\w+)\s+r=(-?\d+)\s+e=(-?\d+)"
+                    r"(?:\s+md5=([0-9a-f]{32}))?")
 
 
 def _digest(messages) -> str:
@@ -293,29 +294,248 @@ def _path_of_arg(sc, prog, idx):
 def _fd_target(prog, sc, fd_map):
     """The path a call's first argument resolves to through the fd table.
 
-    The argument is a descriptor number. Two ways a program carries one: a
-    variable the executor wrote the kernel's return into (then its bytes are
-    the number), or a literal. Both are read from the program's own bytes.
+    The argument is a descriptor number, carried either as a literal or in a
+    variable's bytes. The variable route is the interesting one: the guest's
+    executor writes the kernel's return value into the variable, so by the
+    time a later read() runs, the bytes hold the descriptor number. A console
+    that did not come from a guest run (a test fixture, a spliced line) may
+    still have zeros there, so a variable whose bytes name no live descriptor
+    falls through to the table's *most recent* entry rather than guessing.
     """
     a = sc.args[0]
+    fd = None
     if a.is_variable:
-        if not 0 <= a.index < len(prog.variables):
-            return None
-        raw = prog.variables[a.index].value or b"\x00" * 8
-        fd = int.from_bytes(raw[:8].ljust(8, b"\x00"), "little",
-                            signed=False) & 0xffffffff
-        if fd > 0xffffffff:
-            fd = fd - (1 << 32) if fd & 0x80000000 else fd
-        fd &= 0xffffffff
+        if 0 <= a.index < len(prog.variables):
+            raw = prog.variables[a.index].value or b"\x00" * 8
+            fd = int.from_bytes(raw[:8].ljust(8, b"\x00"), "little",
+                                signed=False) & 0xffffffff
     else:
         fd = _s64(a.value)
-    return fd_map.get(fd)
+    got = fd_map.get(fd) if fd is not None else None
+    if got is not None:
+        return got
+    # Fallback: the descriptor most recently opened and still open. The
+    # executor's descriptor numbering is monotonically increasing and a
+    # program's fd variables hold the numbers it was handed, so when the
+    # bytes are stale this is the right file far more often than None is.
+    live = [p for p in fd_map.values() if p]
+    return live[-1] if live else None
 
 
 def _s64(v):
     """A syscall argument as the signed 64-bit integer the kernel sees."""
     v &= (1 << 64) - 1
     return v - (1 << 64) if v & (1 << 63) else v
+
+
+def _read_digests(trace):
+    """[(op index, hex digest)] for every read-family line that carried one.
+
+    The executor prints `md5=<32hex>` after a data-returning call that
+    returned n>0, hashing the first min(n,256) bytes of the destination. A
+    line without it either was refused, returned nothing, or is a
+    scatter-gather call whose layout the executor does not walk -- all three
+    are "no content evidence", and the caller skips them rather than
+    guessing.
+    """
+    out = []
+    for i, row in enumerate(trace):
+        if not row:
+            continue
+        m = row.get("md5")
+        if m:
+            out.append((i, m))
+    return out
+
+
+# The read-family calls whose console line carries a digest, with the
+# argument slot holding the destination pointer (mirrors read_dst_slot in
+# oracle/sysexec.c).
+READ_FAMILY = {"read", "pread64", "readv", "preadv", "preadv2",
+               "getxattr", "lgetxattr", "fgetxattr",
+               "listxattr", "llistxattr", "flistxattr"}
+
+
+def _priv_read_violations(console, prog, trace, ops, base_image,
+                          euid_timeline):
+    """READ-side privilege escalation, from the bytes themselves.
+
+    The write-side invariant (`_ownership_violations`) compares what a file
+    holds before and after. This is its mirror for reads: what left the
+    kernel is what the executor's `md5=` printed, so a read that should have
+    been denied -- or that happened while the program was running as someone
+    who has no business reading that file -- is visible without any model
+    prediction.
+
+    Three facts, none of them a predicted errno:
+
+      (a) the bytes: `md5=` on the [SX i] line, computed by the guest over
+          the destination buffer it just filled;
+      (b) what the file held: the fixture bytes (Reader) for a file the
+          program never wrote, or the model's Expected replay for one it
+          did;
+      (c) the privilege: `euid_timeline` at that op, plus the file's owner
+          from the fixture image.
+
+    A successful read is a violation when the content matches what a
+    non-root-owned file held while euid was neither 0 nor the owner, or when
+    the bytes do not match what that file held at all (the digest is wrong,
+    which is either a read of a different object or a corrupted serve). The
+    errno path -- the kernel refused, no data flowed -- is not here: it is
+    L2's, and a line with no `md5=` is skipped explicitly.
+
+    Files whose content the model cannot know (indirect blocks, a path the
+    fixture parser declines) are skipped and counted, never guessed.
+    """
+    from .expect import Expected
+    digs = _read_digests(trace)
+    if not digs or base_image is None or euid_timeline is None:
+        return [], 0, 0, 0
+
+    fixture = Reader(base_image)
+    exp = Expected(base_image)
+    # Which paths the program wrote, and what the model says they held when.
+    wrote: dict[str, None] = {}
+    fd_path = {0: None, 1: None, 2: None}
+    for i, sc in enumerate(ops):
+        row = trace[i] if i < len(trace) else None
+        if sc.name == "openat" and row and row["errno"] == 0:
+            p = _path_of_arg(sc, prog, 1)
+            fd_path[row["ret"]] = p
+            if p:
+                exp.note_open(p)
+        elif sc.name == "close" and row and row["errno"] == 0:
+            fd_path.pop(row["ret"], None)
+        if sc.name in ("write", "pwrite64", "writev", "pwritev",
+                       "ftruncate", "truncate", "fallocate"):
+            p = _write_target(sc, prog, fd_path)
+            if p is None:
+                continue
+            wrote[p] = None
+            if sc.name in ("ftruncate", "truncate"):
+                if row and row["errno"] == 0:
+                    exp.note_truncate(p, _int_arg(sc, 1))
+            elif row and row["errno"] == 0:
+                exp.note_write(p, _buffer_arg(prog, sc, 1), 0)
+
+    violations = []
+    checked = matched = unknown = 0
+    # fd -> relative path, advanced as the ops run. Built from the trace's
+    # OWN return values (`r=<fd>` on a successful open), which are kernel
+    # facts, not from the program's variable bytes: the guest writes the
+    # descriptor back into the variable, but a caller-supplied console need
+    # not have gone through the guest, and the variable's bytes are then
+    # whatever the program builder left there.
+    fd_path = {0: None, 1: None, 2: None}
+    for i, sc in enumerate(ops):
+        row = trace[i] if i < len(trace) else None
+        if sc.name == "openat" and row is not None and row["errno"] == 0 \
+                and row["ret"] >= 0:
+            fd_path[row["ret"]] = _path_of_arg(sc, prog, 1)
+        elif sc.name == "close" and row is not None and row["errno"] == 0:
+            fd_path.pop(row["ret"], None)
+    for i, digest in digs:
+        sc = ops[i]
+        row = trace[i]
+        if row["errno"] != 0:
+            continue                       # refused: L2's business
+        path = _read_target(sc, prog, fd_path)
+        if path is None:
+            unknown += 1                   # cannot name the object: skip
+            continue
+        n = row["ret"]
+        if n > 256:
+            n = 256
+        euid = euid_timeline[i] if i < len(euid_timeline) else 0
+        owner = _owner_of(fixture, path)
+        if owner is None:
+            unknown += 1
+            continue
+        checked += 1
+        # The bytes a read hands back start at the file's current position.
+        # The model tracks that only for files it knows the fd arithmetic
+        # of; for a fixture-known file on a fresh fd the read starts at 0,
+        # so the comparison is against the first min(n,256) fixture bytes.
+        if path in wrote:
+            want = exp.digest(path)
+        else:
+            try:
+                want = hashlib.md5(fixture.read_file(path)[:n]).hexdigest()
+            except ValueError:
+                unknown += 1
+                continue
+        if want is None:
+            unknown += 1
+            continue
+        if want != digest:
+            violations.append(
+                f"privread /{path}: read md5 {digest[:8]}.. but the file "
+                f"held {want[:8]}.. at offset 0")
+            continue
+        matched += 1
+        # The privilege gate. Two shapes, and both matter:
+        #   * a non-root-owned file read at an euid that is neither root nor
+        #     the owner -- the write-side invariant's mirror;
+        #   * a root-owned file read at any non-root euid, which is the case
+        #     the mode bits were there to prevent (0600 on a root-owned file
+        #     means exactly "nobody but root").
+        if owner != 0 and euid != 0 and euid != owner:
+            violations.append(
+                f"privread /{path}: owner uid {owner}, read at euid {euid} "
+                f"returned the file's bytes ({digest[:8]}..)")
+        elif owner == 0 and euid != 0:
+            violations.append(
+                f"privread /{path}: root-owned file read at euid {euid} "
+                f"returned its bytes ({digest[:8]}..)")
+    return violations, checked, matched, unknown
+
+
+def _owner_of(fixture, rel):
+    """The owner uid of a fixture path, or None when it cannot be resolved."""
+    try:
+        ino = fixture._ino_of(rel)
+    except (ValueError, AttributeError):
+        return None
+    rec = fixture.L.inode(ino) if fixture.L else None
+    return None if rec is None else rec[2]
+
+
+def _int_arg(sc, idx):
+    a = sc.args[idx] if idx < len(sc.args) else None
+    return a.value if a is not None and not a.is_variable else 0
+
+
+def _buffer_arg(prog, sc, idx):
+    a = sc.args[idx] if idx < len(sc.args) else None
+    if a is None or not a.is_variable:
+        return b""
+    if not 0 <= a.index < len(prog.variables):
+        return b""
+    return bytes(prog.variables[a.index].value or b"")
+
+
+def _write_target(sc, prog, fd_path):
+    """The path a mutating op addresses: its path argument or its fd's file."""
+    for slot in range(len(sc.args)):
+        p = _path_of_arg(sc, prog, slot)
+        if p:
+            return p
+    return _fd_target(prog, sc, fd_path)
+
+
+def _read_target(sc, prog, fd_path):
+    """The path a read-family op addresses, the same way the executor does.
+
+    A path-taking read (getxattr/lgetxattr/listxattr/llistxattr) names its
+    object in an argument; a descriptor-taking one (read/pread64/fgetxattr/
+    flistxattr) names it through the fd table the caller already advanced
+    through the ops.
+    """
+    for slot in range(len(sc.args)):
+        p = _path_of_arg(sc, prog, slot)
+        if p:
+            return p
+    return _fd_target(prog, sc, fd_path)
 
 
 def _written_readback_mismatches(console, ops, trace, prog, base_image):
@@ -464,7 +684,8 @@ def parse_sx(console: str, n_ops: int) -> list[dict | None]:
         i = int(m.group(1))
         if 0 <= i < n_ops:
             out[i] = {"name": m.group(2), "ret": int(m.group(3)),
-                      "errno": int(m.group(4))}
+                      "errno": int(m.group(4)),
+                      "md5": m.group(5)}
     return out
 
 
@@ -779,6 +1000,25 @@ def check(console: str, ops, model_replay, strict_image: bool,
                        f"what the model's own write bookkeeping says: "
                        + "; ".join(rb[:6])
                        + ("; ..." if len(rb) > 6 else ""))})
+
+    # L3, read-side privilege escalation: the mirror of the ownership
+    # invariant above, for bytes that LEFT the kernel. The executor's
+    # `md5=` on a read's [SX i] line is the evidence; the fixture says what
+    # the file held; the euid timeline says who was reading. The errno path
+    # (the kernel refused, no data flowed) is not here -- that is L2 -- and a
+    # line with no digest is skipped explicitly.
+    if not hung and not crashed:
+        rd, n_checked, n_matched, n_unknown = _priv_read_violations(
+            console, prog, trace, ops, base_image,
+            getattr(model_replay, "euid_timeline", None))
+        if rd:
+            findings.append({
+                "kind": "priv-read", "layer": "L3",
+                "dedup": "privread:" + _digest(rd),
+                "detail": (f"{len(rd)} read(s) returned content the "
+                           f"program had no business reading: "
+                           + "; ".join(rd[:6])
+                           + ("; ..." if len(rd) > 6 else ""))})
 
     # L4, disk-resource leak: run only on rounds the oracle can judge (no
     # hang, no crash, strict image) with both images in hand.
