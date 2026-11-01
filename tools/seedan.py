@@ -8,12 +8,13 @@ setuid/sticky bits, hardlinks, symlinks, deep directories, and free space to
 create into. An image that is uniform reads as uniform no matter how it is
 flipped, so this prints the histogram that decides it.
 """
+import os
 import sys
 from collections import Counter
 from pathlib import Path
 
-sys.path.insert(0, "/home/ubuntu/asterfuzz")
-from analyze_img import Ext2, u16, u32, S_IFMT
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from oracle.analyze_img import Ext2, u16, u32, S_IFMT
 
 S_IFSOCK, S_IFLNK, S_IFREG, S_IFBLK, S_IFDIR, S_IFCHR, S_IFIFO = (
     0xC000, 0xA000, 0x8000, 0x6000, 0x4000, 0x2000, 0x1000)
