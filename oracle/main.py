@@ -430,6 +430,24 @@ def main():
                                post_image=config.TARGET_IMAGE.read_bytes())
         new_feats = feedback.absorb(blob)
 
+        # A crash's evidence is the console and the pair it ran on, and both
+        # are otherwise overwritten by the next round: the boot that panicked
+        # leaves WORKDIR/console.log, which round N+1 truncates. Keep them the
+        # moment the verdict says the guest died, so the panic site can be read
+        # afterwards without re-running the campaign and hoping the same
+        # mutation comes out (the run is deterministic under a fixed seed, but
+        # a stored artifact beats a re-run as evidence).
+        if any(f["kind"] in ("crash", "hang") for f in verdict["findings"]):
+            cdir = config.WORKDIR / "crashes"
+            cdir.mkdir(exist_ok=True)
+            stem_c = f"r{it:04d}_{fx}"
+            (cdir / f"{stem_c}.console").write_text(console)
+            (cdir / f"{stem_c}.prog").write_bytes(serialize(prog))
+            (cdir / f"{stem_c}.txt").write_text(prog.show())
+            (cdir / f"{stem_c}.img").write_bytes(bytes(img_data))
+            (cdir / f"{stem_c}.json").write_text(json.dumps(
+                verdict["findings"], indent=2))
+
         # A parent that only re-reports findings the run already has has
         # stopped paying for a boot, even if it trickles new features.
         corpus.mark_findings(entry, [f["dedup"] for f in verdict["findings"]],
