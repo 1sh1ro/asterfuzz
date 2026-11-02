@@ -11,15 +11,15 @@ handle, write then truncate then read).
       variables   [Variable]     named storage: ints, path strings, buffers
       syscalls    [Syscall]      nr + args + where the return value lands
       file_objects[FileObject]   what the initial image contains
-      active_file_fds / active_dir_fds   descriptors the generator believes
-                                        are live, as (var index, path) pairs
+      active_fds  [(var index, path, kind)]   descriptors the generator
+                                 believes are live
 
 An argument is a union: either a literal, or an index into `variables`. That
 is what makes sequencing possible -- `openat` writes its return value into a
 variable and the next `write` refers to that variable as its fd.
 
 The generator's belief about which descriptors are live lives here, in
-`active_*_fds`, and is maintained by `Program.track()`. The oracle's belief
+`active_fds`, and is maintained by `Generator.track()`. The oracle's belief
 lives in the model, which replays the same program independently. They are
 deliberately separate: a generator that "knows" the answer cannot report a
 divergence, and every confirmed bug in this run came from the two
