@@ -385,7 +385,7 @@ class Corpus:
     def _vitality(e):
         """Decay for entries that have stopped paying off.
 
-        Two independent ways an entry goes stale, decayed separately:
+        Three independent ways an entry goes stale, decayed separately:
 
         * no new coverage for N rounds -- the usual AFL ageing.
         * re-reporting a finding the run has already seen. Coverage ageing
@@ -395,10 +395,19 @@ class Corpus:
           boot to learn nothing. That is how one bad op held a third of a
           run's findings -- 15 repeats of the same chmod divergence in 14
           rounds.
+        * crashing. A crash also costs a boot and, unlike a repeated errno
+          finding, yields no coverage at all (the guest dies before the
+          profile is dumped), so a parent that crashes is penalised harder
+          and immediately rather than one round at a time. Without this the
+          campaign that found the out-of-memory task spawn spent 40 s per
+          round re-deriving it from the same parent.
         """
         cov_stale = e.get("rounds_since_new", 0)
         find_stale = e.get("rounds_since_novel_finding", 0)
-        return max(0.05, 0.72 ** cov_stale) * max(0.02, 0.45 ** find_stale)
+        crashes = e.get("crashes", 0)
+        return (max(0.05, 0.72 ** cov_stale)
+                * max(0.02, 0.45 ** find_stale)
+                * max(0.02, 0.2 ** crashes))
 
     def splice_donor(self):
         return self.rng.choice(self.entries) if self.entries else None
@@ -417,6 +426,15 @@ class Corpus:
             entry["rounds_since_novel_finding"] = \
                 entry.get("rounds_since_novel_finding", 0) + 1
         return novel
+
+    def mark_crash(self, entry):
+        """Record that this parent killed the guest.
+
+        Separate from mark_findings because a crash is not just another
+        repeated finding: the boot cost the same wall clock and returned no
+        coverage profile, so the parent must fall out of rotation faster.
+        """
+        entry["crashes"] = entry.get("crashes", 0) + 1
 
     def add(self, prog, new_features, generation):
         if new_features <= 0:

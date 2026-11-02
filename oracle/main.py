@@ -368,6 +368,8 @@ def main():
           f"seed_ops={len(seed_prog.syscalls)}", flush=True)
     total_findings = 0
     unique_dedups = set()
+    booted = set()
+    duplicates = 0
 
     for it in range(1, args.n + 1):
         entry = corpus.sample()
@@ -414,6 +416,18 @@ def main():
                 if donor is not None and donor["prog"] is not prog:
                     labels.append(g.splice(prog, donor["prog"]))
 
+        # A program already booted this run costs a full boot and teaches
+        # nothing: the run is deterministic, so the verdict and the profile
+        # are the same ones already in hand. The engine has had this guard
+        # (`keys.insert(inp.key())`) since the first version; the Python
+        # driver did not, and mutation re-derives duplicates often enough to
+        # matter at 10 s a boot.
+        prog_key = Corpus._hash(prog)
+        if prog_key in booted:
+            duplicates += 1
+            continue
+        booted.add(prog_key)
+
         ex.write_image(bytes(img_data))
         ex.write_workload(serialize(prog))
 
@@ -437,16 +451,45 @@ def main():
         # afterwards without re-running the campaign and hoping the same
         # mutation comes out (the run is deterministic under a fixed seed, but
         # a stored artifact beats a re-run as evidence).
-        if any(f["kind"] in ("crash", "hang") for f in verdict["findings"]):
+        crash_findings = [f for f in verdict["findings"]
+                          if f["kind"] in ("crash", "hang")]
+        if crash_findings:
             cdir = config.WORKDIR / "crashes"
             cdir.mkdir(exist_ok=True)
-            stem_c = f"r{it:04d}_{fx}"
-            (cdir / f"{stem_c}.console").write_text(console)
-            (cdir / f"{stem_c}.prog").write_bytes(serialize(prog))
-            (cdir / f"{stem_c}.txt").write_text(prog.show())
-            (cdir / f"{stem_c}.img").write_bytes(bytes(img_data))
-            (cdir / f"{stem_c}.json").write_text(json.dumps(
-                verdict["findings"], indent=2))
+            # One line per crash, always: the log is how a campaign answers
+            # "how many times, from which parent, at what cost" without
+            # re-reading consoles. The first occurrence of a signature also
+            # keeps the artifacts; later ones would be 8 MB apiece of the same
+            # thing, and the first is the reproducer.
+            entry["crashes_seen"] = entry.get("crashes_seen", 0) + 1
+            for f in crash_findings:
+                first = f["dedup"] not in unique_dedups
+                with (cdir / "crashes.jsonl").open("a") as cf:
+                    cf.write(json.dumps({
+                        "round": it,
+                        "signature": f["dedup"],
+                        "detail": f["detail"],
+                        "parent": entry["id"],
+                        "parent_generation": entry.get("generation", 0),
+                        "parent_crashes": entry.get("crashes", 0),
+                        "fixture": fx,
+                        "image_dirty": image_dirty,
+                        "ops": len(prog.syscalls),
+                        "dur": round(dur, 1),
+                        "timed_out": timed_out,
+                        "artifacts": first,
+                    }) + "\n")
+                if first:
+                    stem_c = "first_" + f["dedup"].replace("/", "_").replace(":", "-")[:60]
+                    (cdir / f"{stem_c}.console").write_text(console)
+                    (cdir / f"{stem_c}.prog").write_bytes(serialize(prog))
+                    (cdir / f"{stem_c}.txt").write_text(prog.show())
+                    (cdir / f"{stem_c}.img").write_bytes(bytes(img_data))
+                    (cdir / f"{stem_c}.json").write_text(json.dumps(
+                        verdict["findings"], indent=2))
+            # The parent that killed the guest leaves rotation faster than one
+            # that merely repeats a finding: same boot cost, no coverage back.
+            corpus.mark_crash(entry)
 
         # A parent that only re-reports findings the run already has has
         # stopped paying for a boot, even if it trickles new features.
@@ -503,7 +546,8 @@ def main():
             print(f"      -> [{f['layer']}] {f['detail'][:110]}", flush=True)
 
     print(f"[af] done. findings={total_findings} unique_bugs={len(unique_dedups)} "
-          f"cov={len(feedback.seen)} queue={len(corpus.entries)}", flush=True)
+          f"cov={len(feedback.seen)} queue={len(corpus.entries)} "
+          f"boots={len(booted)} dup_skipped={duplicates}", flush=True)
 
 
 if __name__ == "__main__":
