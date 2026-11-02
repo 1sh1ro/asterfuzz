@@ -5,7 +5,7 @@
 面向 [Asterinas](https://github.com/asterinas/asterinas) 内核的语义模糊测试 ——
 一个系统调用程序加一个文件系统镜像，一起变异，五层判定。
 
-[![tests](https://img.shields.io/badge/tests-358%20passed-brightgreen)](#代码在哪里)
+[![tests](https://img.shields.io/badge/tests-378%20passed-brightgreen)](#代码在哪里)
 [![oracle](https://img.shields.io/badge/oracle-5%20层-blue)](#判定--五层)
 [![findings](https://img.shields.io/badge/内核%20bug-9%20确认%20%2B%202%20已上游修复-orange)](#它找到了什么)
 [![license](https://img.shields.io/badge/license-MIT-black)](#许可证)
@@ -216,12 +216,15 @@ queue 条目不可复现。
 | `oracle/crashcase.py` | SymC3 的四 case 分类器（纯函数，无 I/O）|
 | `oracle/sysexec.c` | guest 执行器：裸系统调用、批处理 TOC、逐调用 md5 摘要 |
 | `engine/src/` | Rust 引擎：变异器、语料、执行器、oracle 桥 |
-| `tests/` | 358 个测试：模型语义、算子分布、各层检查器的门控、掉电矩阵、两个越权不变式 |
+| `tests/` | 378 个测试（另 17 个在缺 fixture 时跳过）：模型语义、算子分布、各层检查器的门控、掉电矩阵、两个越权不变式 |
 
 ## 关于配置的说明
 
-`oracle/config.py` 和 `engine/src/main.rs` 都默认使用开发机上的绝对路径
-（`/home/ubuntu/...`）。每个路径都能用参数或 `ASTERFUZZ_WORKDIR` 覆盖；换机器请自行调整。
+`oracle/config.py` 的默认值是开发机上的路径（`/home/ubuntu/...`），每一个都能用环境变量
+覆盖：`ASTERFUZZ_WORKDIR`、`_QEMU`、`_CPU`、`_ACCEL`、`_ISO`、`_SEED_IMAGE`、`_OVMF`、
+`_ASTERINAS`、`_MINICOV`、`_MON_SOCK`、`_LLVM_PROFDATA`、`_KERNEL_ELF`、`_LD_LIBRARY_PATH`、
+`_HYDRA_CORPUS`、`_HYDRA_MUTATOR`。`ASTERFUZZ_SKIP_BUILD=1` 让 oracle 用预构建的 ISO，不需要
+本机有内核源码树。
 
 ## 贡献
 

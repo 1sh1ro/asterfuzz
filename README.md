@@ -647,7 +647,9 @@ check, and make the check part of the tree.
 
 ## Note on configuration
 
-`oracle/config.py` and `engine/src/main.rs` both default to absolute paths for
-the machine this was developed on (`/home/ubuntu/...`). Every path can be
-overridden by flag or by `ASTERFUZZ_WORKDIR`; expect to adjust them on a
-different box.
+`oracle/config.py` defaults to paths on the machine this was developed on
+(`/home/ubuntu/...`), and every one of them is overridable: `ASTERFUZZ_WORKDIR`,
+`_QEMU`, `_CPU`, `_ACCEL`, `_ISO`, `_SEED_IMAGE`, `_OVMF`, `_ASTERINAS`, `_MINICOV`,
+`_MON_SOCK`, `_LLVM_PROFDATA`, `_KERNEL_ELF`, `_LD_LIBRARY_PATH`, `_HYDRA_CORPUS`,
+`_HYDRA_MUTATOR`. `ASTERFUZZ_SKIP_BUILD=1` makes the oracle use a prebuilt ISO,
+so a box without a kernel source tree can still run campaigns.
