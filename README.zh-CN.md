@@ -138,6 +138,8 @@ python -m oracle.main --help
 
 ## 让声明保持诚实的工具链
 
+**`tools/minimize.py`** —— 把一个发现的程序做 delta-debugging 缩减：删一条 op、boot、只有签名还在才保留这次删除。实测 40 → 2 条 op（真实 fchmodat 案例，79 次 boot），落盘后重读再 boot 验证保留。账本里"人工先缩减再提交"的那一步现在有工具了。
+
 **`tools/verify_seed.py`** —— 种子镜像对着它的构建者声明的那张表检查（51 条路径：mode、类型、
 属主、符号链接目标、硬链接数），而不是对着构建日志。四趟 `debugfs` 各自报告成功、`e2fsck`
 报告干净，镜像照样可能带着没人要求的 mode 出厂 —— 这事发生过，而它安静地扭曲了之后每一次
