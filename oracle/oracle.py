@@ -26,6 +26,61 @@ from .model import E_NOSYS, E_PERM, STRING, canon, shadow_tree
 PANIC_SIGNS = ["Uncaught panic", "Kernel panic", "not yet implemented",
                "attempt to divide by zero", "Triple fault"]
 
+# `at /path/to/file.rs:135`. The line number is parsed out and thrown away:
+# upstream moved `parse_gpt` down a few lines without fixing any of its three
+# bugs, and a line-keyed baseline then reported every case both new and
+# vanished at once (FINDINGS_LEDGER's signature_scheme note makes the same
+# point for the canary).
+PANIC_AT_RE = re.compile(r"\bat (/\S+?\.rs):\d+")
+
+
+def panic_signature(console: str, keyword: str) -> tuple[str, str]:
+    """(dedup key, detail) for a panic, narrowed to what actually went wrong.
+
+    A single `crash:Uncaught panic` key for every panic makes five distinct
+    crashes look like one bug, and makes an out-of-memory task spawn
+    indistinguishable from a divide-by-zero. Asterinas prints the message and
+    a `at <file>:<line>` for every uncaught panic, so the signature uses the
+    file plus the message and drops the line.
+
+    Falls back to the bare keyword when the console does not have the shape
+    (a truncated console, a different panic printer): a coarse signature is
+    better than no finding.
+    """
+    at = PANIC_AT_RE.search(console)
+    message = ""
+    if keyword in console:
+        tail = console.split(keyword, 1)[1]
+        for line in tail.splitlines()[1:]:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("at "):
+                break
+            message = line
+            break
+    # The kernel root is a build host's path; keep the part that identifies
+    # the source file so two machines' consoles agree.
+    path = ""
+    if at:
+        path = at.group(1)
+        for root in ("/kernel/", "/ostd/"):
+            if root in path:
+                path = path[path.index(root) + 1:]
+                break
+        else:
+            path = path.rsplit("/", 1)[-1]
+    if not path and not message:
+        return "crash:" + keyword, f"panic signature: {keyword}"
+    narrow = message.split(":", 1)[0] if message else ""
+    key = "crash:" + ":".join(p for p in (path, narrow) if p)
+    detail = f"panic signature: {keyword}"
+    if message:
+        detail += f" -- {message}"
+    if path:
+        detail += f" at {path}"
+    return key, detail
+
 # sysexec prints one line per syscall it issued:
 #   [SX 7] openat r=3 e=0
 # `r` is the raw return value, `e` the errno (-errno) or 0 on success. Both
@@ -797,9 +852,9 @@ def check(console: str, ops, model_replay, strict_image: bool,
     for sig in PANIC_SIGNS:
         if sig in console:
             crashed = True
+            key, detail = panic_signature(console, sig)
             findings.append({"kind": "crash", "layer": "L1",
-                             "dedup": "crash:" + sig,
-                             "detail": f"panic signature: {sig}"})
+                             "dedup": key, "detail": detail})
             break
 
     hung = bool(timed_out)
