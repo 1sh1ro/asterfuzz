@@ -43,7 +43,7 @@ these directly (`canary.py`, `cmin.py`, `reach.py`, `select_cases.py`,
 
 | Tool | What it does |
 |---|---|
-| `minimize.py` | Shrink one finding's program: drop an op, boot, keep the drop only if the signature survives. 40 → 2 ops on a real fchmodat case in 79 boots, then re-read from disk and booted once more to prove the saved file stands alone |
+| `minimize.py` | Shrink one finding's program in two phases, split the way syz-repro splits them: syntactic (drop unreferenced variables, no boot) then semantic (halving-granularity chunk deletion, then single-op passes in both directions, one boot per candidate). 40 → 3 ops and 49 → 3 variables on a real fchmodat case in 49 boots, then re-read from disk and booted once more |
 | `minrepro.py` | The one-off probe kit for the int248 read-hang question — hand-built cases isolating one argument, not a general minimiser |
 | `repro.sh` / `runmin.sh` | Boot a single program, or a minimised one, and keep the console |
 | `smoke.sh` / `mksmoke.py` | Smoke tests: does a guest boot, does the oracle still agree with itself |
