@@ -1,4 +1,5 @@
-"""Three-layer oracle: crash markers, errno matrix, integrity.
+"""Five-layer oracle: crash markers, errno matrix, integrity, leak, crash
+consistency.
 
 L1: crash/hang detection from serial console (panic signatures, timeout).
 L2: errno matrix — the model replay (model.py) derives an expected errno for
@@ -1041,22 +1042,6 @@ def check(console: str, ops, model_replay, strict_image: bool,
                 "detail": v.get("kind", "?") + " " + v.get("path", "")
                           + (": " + v["detail"] if v.get("detail") else "")})
 
-    # L5, crash-consistency (Hydra/SymC3): only rounds that were actually
-    # cut mid-flight carry a synced snapshot worth judging. A clean round's
-    # remount already proved persistence in L3, and classify() against an
-    # uncut image would just re-derive L3's answer. The crash_state arrives
-    # from the replay; post_image is the cut image itself.
-    if (crash_state is not None and not hung and not crashed
-            and strict_image and post_image is not None):
-        from .crashcase import classify
-        report = classify(post_image, crash_state, model_replay.final_tree)
-        for v in report.get("violations", []):
-            findings.append({
-                "kind": "crashcase", "layer": "L5",
-                "dedup": "crashcase:" + v["kind"] + ":" + v.get("path", ""),
-                "detail": v.get("kind", "?") + " " + v.get("path", "")
-                          + (": " + v["detail"] if v.get("detail") else "")})
-
     # L3: persistence/integrity — compare the remounted tree with the tree
     # the program should have produced. Two sources for "should": the model's
     # own replay when it never desynced from the kernel, and, past a
@@ -1120,6 +1105,17 @@ def check(console: str, ops, model_replay, strict_image: bool,
                                     + "; ".join(mism[:6])
                                     + ("; ..." if len(mism) > 6 else "")),
                          "shadow": shadowed})
+
+    # One finding per dedup key is an invariant of this function, not a
+    # convention: a duplicated block (the L5 layer was wired in twice at one
+    # point) reports every violation twice and inflates any count taken off
+    # findings. Failing here is cheaper than discovering it in a campaign's
+    # numbers.
+    seen_dedups = set()
+    for f in findings:
+        if f["dedup"] in seen_dedups:
+            raise AssertionError(f"duplicate finding: {f['dedup']}")
+        seen_dedups.add(f["dedup"])
 
     return {"findings": findings, "matrix_divergences": n_matrix,
             "integrity_mismatches": len(mism) + len(content_mism),
