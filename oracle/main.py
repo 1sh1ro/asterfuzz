@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import random
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -113,11 +114,17 @@ def build_sysexec() -> Path:
     reports the *old* behaviour inside a test that looks like it ran the new
     source. That is precisely how a stale fix reads as a fix that did not
     work, so this returns None rather than shipping a stale binary.
+
+    The source is the one in this package; it is copied into the workdir
+    because the compile happens there and a fresh box has no copy of it.
     """
     src = config.WORKDIR / "sysexec.c"
+    packaged = Path(__file__).resolve().parent / "sysexec.c"
+    if not src.exists() and packaged.exists():
+        shutil.copyfile(packaged, src)
     if not src.exists():
-        print(f"[af] ERROR: {src} missing; the guest executor has to be "
-              f"compiled from source every run")
+        print(f"[af] ERROR: {src} missing and {packaged} is not in the "
+              f"package; the guest executor has to be compiled from source")
         return None
     out = config.WORKDIR / "sysexec"
     r = subprocess.run(
@@ -331,13 +338,23 @@ def main():
     if args.cmd == "show":
         return
 
-    sysexec = build_sysexec()
-    if sysexec is None:
-        raise SystemExit(1)
+    # Building the guest ISO needs the kernel tree (the ELF is staged from
+    # target/osdk/iso_root). A box that only fuzzes has no tree and ships a
+    # prebuilt ISO instead: ASTERFUZZ_SKIP_BUILD=1 uses it as-is, and refuses
+    # to start when it is not there rather than booting nothing.
+    if os.environ.get("ASTERFUZZ_SKIP_BUILD") == "1":
+        if not config.ISO.exists():
+            print(f"[af] ERROR: ASTERFUZZ_SKIP_BUILD=1 but {config.ISO} is missing")
+            raise SystemExit(1)
+        print(f"[af] using the prebuilt ISO: {config.ISO}", flush=True)
+    else:
+        sysexec = build_sysexec()
+        if sysexec is None:
+            raise SystemExit(1)
+        build_guest_iso(sysexec)
     ex = Executor(use_cov=use_cov)
     feedback = Feedback()
     corpus = Corpus(seed_prog, seed=args.seed)
-    build_guest_iso(sysexec)
 
     qdir = config.WORKDIR / "queue"
     subprocess.run(f"rm -rf {qdir} && mkdir -p {qdir}", shell=True, check=True)
