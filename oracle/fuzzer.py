@@ -109,9 +109,9 @@ class Executor:
         # The accelerator is configurable, like the engine's: ASTERFUZZ_ACCEL.
         cmd = (
             f"cd {config.ASTERINAS} && "
-            f"timeout {config.BOOT_TIMEOUT_S} qemu-system-x86_64 "
+            f"timeout {config.BOOT_TIMEOUT_S} {config.QEMU} "
             f"-drive file={config.ISO},format=raw,index=2,media=cdrom "
-            f"-cpu Icelake-Server,+x2apic,+vmx -smp 1 -m 1G --no-reboot "
+            f"-cpu {config.CPU} -smp 1 -m 1G --no-reboot "
             f"-machine q35,kernel-irqchip=split -accel {self.accel} "
             f"-serial file:{con} -display none "
             f"{monitor}{debug_exit}"

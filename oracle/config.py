@@ -1,21 +1,43 @@
-"""asterfuzz config."""
+"""asterfuzz config.
+
+Every path is overridable by environment variable, with the development
+host's layout as the default. The README says "expect to adjust them on a
+different box"; editing this file on every box is worse than setting four
+variables, and a hardcoded path that silently points at the wrong image is
+the failure mode this file exists to avoid (see the SEED_IMAGE note below).
+"""
+import os
 from pathlib import Path
 
-ASTERINAS = Path("/home/ubuntu/asterinas")
-BUILD = Path("/home/ubuntu/asterinas/test/initramfs/build")
+
+def _p(env: str, default) -> Path:
+    return Path(os.environ.get(env, str(default)))
+
+
+ASTERINAS = _p("ASTERFUZZ_ASTERINAS", "/home/ubuntu/asterinas")
+BUILD = ASTERINAS / "test/initramfs/build"
 # The pristine ext2 fixture every round starts from, and the one the symbolic
 # model is allowed to be judged against. It used to point at
 # /home/ubuntu/hydra-asterinas/seed_ext2.img, which does not exist on this
 # box; a missing seed is not an error anyone would notice until a round came
 # back with an empty mount, which looks exactly like a filesystem bug.
-SEED_IMAGE = Path("/home/ubuntu/asterfuzz/seed_ext2.img")
-WORKDIR = Path("/home/ubuntu/asterfuzz")
+WORKDIR = _p("ASTERFUZZ_WORKDIR", "/home/ubuntu/asterfuzz")
+SEED_IMAGE = _p("ASTERFUZZ_SEED_IMAGE", WORKDIR / "seed_ext2.img")
 WORKLOAD_IMAGE = WORKDIR / "ops.img"
 TARGET_IMAGE = WORKDIR / "disk.img"
-ISO = Path("/home/ubuntu/asterfuzz/asterfuzz.iso")
-KERNEL_ELF_ISO = Path("/home/ubuntu/asterinas/target/osdk/iso_root/boot/asterinas-osdk-bin")
-OVMF = Path("/root/ovmf/release/OVMF.fd")
+ISO = _p("ASTERFUZZ_ISO", WORKDIR / "asterfuzz.iso")
+KERNEL_ELF_ISO = _p("ASTERFUZZ_KERNEL_ELF",
+                   ASTERINAS / "target/osdk/iso_root/boot/asterinas-osdk-bin")
+OVMF = _p("ASTERFUZZ_OVMF", "/root/ovmf/release/OVMF.fd")
 CONSOLE_LOG = WORKDIR / "console.log"
+# QEMU binary. A box whose distro ships an ancient qemu (RHEL 7 has 1.5.3,
+# which knows neither q35 nor kernel-irqchip and cannot boot this guest) needs
+# to point at a self-built one; PATH alone is not enough because the name is
+# not always present under that name.
+QEMU = os.environ.get("ASTERFUZZ_QEMU", "qemu-system-x86_64")
+# Guest CPU model. The pinned one is what the runs were measured on; a host
+# whose QEMU predates that model name can fall back to "host".
+CPU = os.environ.get("ASTERFUZZ_CPU", "Icelake-Server,+x2apic,+vmx")
 
 # Coverage is the kernel's own minicov instrumentation -- the same mechanism
 # the Rust engine uses, and the ONLY one: the QEMU TCG-plugin path was deleted
@@ -27,7 +49,6 @@ CONSOLE_LOG = WORKDIR / "console.log"
 #   MON_SOCK   ASTERFUZZ_MON_SOCK    HMP socket the blob is read through
 #   MINICOV    ASTERFUZZ_MINICOV     blob dump dir; UNSET means blind
 #   LLVM_PROFDATA / LD_LIBRARY_PATH  the profraw toolchain, nightly build
-import os
 ACCEL = os.environ.get("ASTERFUZZ_ACCEL", "kvm")
 MON_SOCK = Path(os.environ.get("ASTERFUZZ_MON_SOCK", str(WORKDIR / "mon.sock")))
 _minicov = os.environ.get("ASTERFUZZ_MINICOV")
@@ -44,8 +65,9 @@ LD_LIBRARY_PATH = os.environ.get(
 
 # Hydra-asterinas inheritance: its libafl havoc sidecar (bytes -> bytes, image
 # length preserved) and its 72-image boot-survivor anomaly corpus.
-HYDRA_MUTATOR = Path("/home/ubuntu/hydra-asterinas/mutator-rs/target/release/hydra-mutator")
-HYDRA_CORPUS = Path("/home/ubuntu/hydra-asterinas/corpus")
+HYDRA_MUTATOR = _p("ASTERFUZZ_HYDRA_MUTATOR",
+                   "/home/ubuntu/hydra-asterinas/mutator-rs/target/release/hydra-mutator")
+HYDRA_CORPUS = _p("ASTERFUZZ_HYDRA_CORPUS", "/home/ubuntu/hydra-asterinas/corpus")
 # Share of dirty-round perturbations done by the sidecar instead of the
 # built-in ext2 pokes. libafl's havoc operator suite is broader than our pokes
 # but structure-blind; the pokes are narrow but aimed. Both is better than
