@@ -34,6 +34,70 @@ weighted separately.
 The image is chosen first and frozen for the round; syscall mutation then runs
 on top of it.
 
+## The input program
+
+The design starts from cross-call data flow. Filesystem bugs live in multi-step
+state transitions, where one call's return value decides whether the next call
+can reach the target state, and a byte blob cannot say "this argument is the
+descriptor returned three steps ago". So the input is a variable table plus an
+ordered list of calls, and it exists in that parsed form on both sides.
+
+`oracle/program.py` (a port of Hydra's `src/combined/Program`) is the
+host-side definition; `oracle/sysexec.c` parses the same wire format in the
+guest. `AFS1` carries it between them and nothing else: the variable table and
+the call list each carry their own count, so a reader needs no total length and
+a writer needs no agreement with the reader.
+
+| Part | What it holds |
+|---|---|
+| `variables` | named storage: integers, path strings, buffers |
+| `syscalls` | nr, arguments, and which variable the return value lands in |
+| `file_objects` | what the image held going in, and whether each object came from the image or from an earlier call |
+| `active_fds` | descriptors the generator believes are live, as (variable index, path, kind) |
+
+**An argument is a union: a literal, or an index into `variables`.** The whole
+design turns on this. `openat` writes its return value into `v14` and the next
+`close` refers to `v14`, so "the descriptor returned three steps ago" is an
+index. link then unlink, create then fchown the handle, write then truncate then
+read -- those dependencies are what a program can express and a byte stream
+cannot.
+
+**Where the return value lands is first class.** `Syscall.ret_index` names the
+variable that receives it, and later calls use it as an argument. It is also the
+source of a measured false positive in the ledger: a mutated `truncate` wrote 0
+into a buffer variable, the next `read` read that variable as a `LONG` and got
+fd 0, and reading the serial console never returns -- it looks like a kernel
+hang. The harness forces `O_NONBLOCK` on `open` for exactly this class.
+
+**The generator's belief and the judge's belief are kept apart.**
+`Program.active_fds` is maintained by `Generator.track()`; the judge replays the
+same program independently in the symbolic model. A generator that knows the
+answer cannot report a divergence, and every confirmed finding in this project
+came from the two disagreeing.
+
+**File objects carry an origin tag.** `origin` separates objects the image
+already had from objects the sequence is believed to have created. `show()`
+prints them differently: printing both the same way makes a program look like it
+starts from a tree it does not.
+
+**Argument positions are gated by type.** A path position is filled only from
+paths that actually exist in the image; a variable position accepts only the
+types that position can take. A flags word pointing at a string is ASCII read as
+a bitmask, which is `EINVAL`, which is a dead end.
+
+**It is not executed as a shell script.** An earlier version wrote the workload
+to `/tmp/w.sh` and ran it with `sh`, so what was under test was whatever the
+shell parsed out of the bytes. The guest's `sysexec` now reads `AFS1` off
+`/dev/vdb` and issues each call as a raw syscall from inline assembly (`sc6`),
+with paths resolved relative to `/mnt`. Every call corresponds to the
+`[SX n] name r=... e=...` line it prints, so reproduction and audit read the
+same text.
+
+**It prints.** `Program.show()` lays the program out as a list of
+`[i] syscall(args)`, and that listing is the run's own log format. A test case
+that cannot be printed is not inspectable, and an un-inspectable fuzzer is how a
+week gets spent guessing.
+
 ## Judgement
 
 Coverage comes from guest-internal source-based instrumentation (`minicov`):
