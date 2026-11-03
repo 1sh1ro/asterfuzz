@@ -7,7 +7,9 @@ Dimension B: syscall programs -- a mountable image plus a sequence of raw
     so it can be edited structurally: calls added, deleted, split, reordered,
     spliced from another corpus entry, or have one argument redrawn.
 Feedback:    minicov coverage features -> novelty-driven corpus admission.
-Oracles:     L1 crash markers, L2 per-syscall errno matrix, L3 persistence.
+Oracles:     five layers -- L1 crash, L2 errno matrix, L3 persistence and
+             privilege invariants, L4 disk-resource leak, L5 crash
+             consistency. See docs/ORACLE.md.
 
 The two dimensions are equally first-class and the round boots exactly one
 pair: the program runs against the image it was paired with, and the oracle

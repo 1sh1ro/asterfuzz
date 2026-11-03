@@ -14,7 +14,7 @@ oracle/   Python model + five-layer differential oracle. Also a standalone
           two-dimension test driver of its own.
 tools/    Seed image construction and verification, corpus minimisation, diff
           routing, canary replay, crash-consistency tooling.
-canary/   33 frozen regression cases and the known-divergence baseline.
+canary/   40 frozen regression cases and the known-divergence baseline.
 ci/       Machine-readable tables: syscall reachability, operator knowledge,
           domain map.
 ```
@@ -357,7 +357,9 @@ by mutation and judged by the model-versus-guest errno comparison.
 Every execution is a full QEMU boot of about 22 seconds with no snapshot
 restore; the throughput ceiling and the ways past it are in `engine/README.md`.
 
-`tools/README.md` indexes the tooling.
+`tools/README.md` indexes the tooling; `docs/` carries the design:
+[architecture](docs/ARCHITECTURE.md), [input program](docs/PROGRAM_FORMAT.md),
+[the five layers](docs/ORACLE.md), [CI](docs/CI.md).
 
 ## Note on configuration
 
