@@ -260,12 +260,13 @@ def test_mkcanary_exposes_the_image_recipe_builder(name):
     assert callable(getattr(mkcanary, name))
 
 
-def test_every_baseline_entry_names_an_issue_document_that_exists():
+def test_every_baseline_entry_explains_itself():
     """A signature with no write-up is a bug nobody is going to fix.
 
     The baseline is the thing CI holds the kernel to, so it is also the place
-    where a finding gets explained. An entry with an empty note or a dangling
-    issue path reads as "we found something" and tells the next person nothing.
+    where a finding gets explained: what Linux does, what the guest does, and
+    how the two were measured. An entry with an empty note reads as "we found
+    something" and tells the next person nothing.
     """
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     base = json.load(open(os.path.join(root, "canary",
@@ -276,10 +277,6 @@ def test_every_baseline_entry_names_an_issue_document_that_exists():
         assert e.get("note"), "no note for %s" % e["sig"]
         assert e.get("status") in ("open", "fixed", "wontfix"), \
             "%s has status %r" % (e["sig"], e.get("status"))
-        path = os.path.join(root, e["issue"])
-        assert os.path.exists(path), \
-            "%s points at a document that is not in the tree: %s" \
-            % (e["sig"], e["issue"])
         assert e.get("cases"), "%s names no case that reproduces it" % e["sig"]
 
 

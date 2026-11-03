@@ -468,11 +468,11 @@ class Corpus:
 def make_image_mutator(seed_image):
     """Image-dimension mutator: syzkaller-style bit-level havoc, block splice.
 
-    Measured (FINDINGS_LEDGER §1c): the structural pokes this function used
+    Measured: the structural pokes this function used
     to carry are decorative for coverage -- four perturbed fixtures changed
-    nothing the guest could see, ten hand-built geometry candidates added
-    zero functions, and coverage steps only where the inode cache's B-tree
-    grows. The only image property worth spending boots on is one random
+    no function the guest executes (two changed the directory listing), ten
+    hand-built geometry candidates added zero functions, and coverage steps
+    only where the inode cache's B-tree grows. The only image property worth spending boots on is one random
     flips already reach: a byte somewhere in the metadata region that the
     kernel parses differently. Field-level aiming adds nothing that random
     flips inside the same region do not.

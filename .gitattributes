@@ -1,4 +1,4 @@
-# Normalize to LF everywhere. The patch in docs/ has to survive a round trip
-# through a Windows checkout intact, or `git apply` stops matching its context.
+# Normalize to LF everywhere so a patch file survives a round trip through a
+# Windows checkout intact, or `git apply` stops matching its context.
 * text=auto eol=lf
 *.patch -text

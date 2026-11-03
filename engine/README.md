@@ -216,8 +216,7 @@ python3 -m oracle.mkseeds /home/ubuntu/asterfuzz/seed_ext2_v2.img /home/ubuntu/a
 
 ### Coverage filtering (when minicov is on)
 
-These variables decide what coverage is measured and what the signal
-is; measurements are in `docs/FINDINGS_LEDGER.md` §1b.
+These variables decide what coverage is measured and what the signal is.
 
 | variable | effect |
 |---|---|
@@ -392,9 +391,7 @@ from the corpus entry that produced it. The `*xattr` syscalls parse and
 namespace-check the attribute name *before* resolving the path, so a missing
 path combined with a name in no namespace reports `EOPNOTSUPP` where Linux
 reports `ENOENT` — the path is never reached. Same class as the `openat` one.
-Report and patch: `../docs/issues/github_issue_xattr_name_before_path.md` and
-`../docs/issues/asterafl_xattr_order.patch` (verified to apply with `git apply --check`).
-Not applied here: rebuilding the kernel is out of scope for the fuzzer.
+Not patched here: rebuilding the kernel is out of scope for the fuzzer.
 
 **Findings that are the oracle's fault, not the kernel's.** The run's
 loudest signal is a model defect. The model does not know that

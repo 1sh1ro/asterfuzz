@@ -76,7 +76,7 @@ jobs:
           echo "IN=$IN" >> "$GITHUB_ENV"
 
       # Coverage extraction needs the nightly toolchain that built the
-      # instrumented kernel (see docs/FINDINGS_LEDGER.md 1g): the profraw
+      # instrumented kernel: the profraw
       # parser must match the rustc that emitted the counters.
       - name: run the engine
         run: |

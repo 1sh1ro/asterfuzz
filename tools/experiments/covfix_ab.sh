@@ -1,5 +1,5 @@
 #!/bin/bash
-# A/B of the fixed coverage guidance (FINDINGS_LEDGER §1e).
+# A/B of the fixed coverage guidance.
 #
 # What changed in the engine, each piece taken from how AFL/Janus structure
 # their feedback:

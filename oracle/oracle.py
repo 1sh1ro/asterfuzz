@@ -35,8 +35,7 @@ PANIC_SIGNS = ["Uncaught panic", "Kernel panic", "not yet implemented",
 # `at /path/to/file.rs:135`. The line number is parsed out and thrown away:
 # upstream moved `parse_gpt` down a few lines without fixing any of its three
 # bugs, and a line-keyed baseline then reported every case both new and
-# vanished at once (FINDINGS_LEDGER's signature_scheme note makes the same
-# point for the canary).
+# vanished at once. The same scheme is used for the canary baseline.
 PANIC_AT_RE = re.compile(r"\bat (/\S+?\.rs):\d+")
 
 

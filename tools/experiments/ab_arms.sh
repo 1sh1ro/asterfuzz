@@ -1,6 +1,6 @@
 #!/bin/bash
 # Three-arm coverage comparison: does steering help, measured with the
-# fs-filtered baseline-subtracted signal of FINDINGS_LEDGER.md §1b?
+# fs-filtered baseline-subtracted signal?
 #
 # Each arm is one 300 s run of the same binary against the same ISO, the same
 # 10 seeds and the same deterministic image fixtures; they differ only in the

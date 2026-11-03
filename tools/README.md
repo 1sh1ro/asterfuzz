@@ -59,10 +59,9 @@ these directly (`canary.py`, `cmin.py`, `reach.py`, `select_cases.py`,
 
 ## experiments/
 
-One-off campaign runners kept as the evidence trail for the runs
-`docs/FINDINGS_LEDGER.md` records (§1b–1i). They drive the parallel-instance
+One-off campaign runners, kept as the trail from a reported number back to the
+script that produced it. They drive the parallel-instance
 lever and expect the layout of the host they were written on
-(`/home/ubuntu/af14`, a directory that no longer exists); they are here so the
-numbers in the ledger can be traced to the script that produced them, not
-because they run today. Every finding they contributed has been superseded by
+(`/home/ubuntu/af14`, a directory that no longer exists), so they are not
+expected to run today. Every finding they contributed has been superseded by
 the canary, which replays the same shapes on every run.

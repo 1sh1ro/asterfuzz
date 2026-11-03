@@ -5,7 +5,7 @@ The field-level fixture mutator pokes inode *contents*; these candidates change
 what the kernel must *do*: tree depth, directory size, file size past the
 direct/indirect block boundaries, link counts, symlink target length, xattr
 blocks, name lengths. One calibration boot per image then measures which of
-them the kernel's code can see at all (FINDINGS_LEDGER §1c).
+them the kernel's code can see at all.
 
 Usage: python3 mkgeom.py [outdir]
 """
