@@ -1,0 +1,6 @@
+fallocate	1	0	6	fallocate-mode-allocate
+fallocate	1	2	3	fallocate-mode-punch-without-keep-size
+fallocate	1	3	6	fallocate-mode-punch-hole-keep-size
+fallocate	1	4	4	fallocate-mode-reserved-bit
+fallocate	2	-1	3	fallocate-offset-negative
+fallocate	3	1099511627776	3	fallocate-length-huge

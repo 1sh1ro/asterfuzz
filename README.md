@@ -227,11 +227,12 @@ The engine needs a coverage-instrumented Asterinas image (`--coverage`), an init
 
 ```sh
 python3 tools/dumpsys.py table > engine/syscalls.txt   # a copy is committed
+python3 tools/dumpsys.py operators ci/operators.json > engine/operators.txt
 python3 tools/dumpsys.py seeds canary/cases seeds
 cd engine
 cargo build --release
 ./target/release/asterafl -seedimg /path/to/seed.img -seeds ../seeds \
-    -table syscalls.txt -oracle oracle_bridge.py
+    -table syscalls.txt -operators operators.txt -oracle oracle_bridge.py
 ```
 
 `-seedimg` is worth its own note. It used to be a compile-time default, and the
@@ -258,9 +259,11 @@ somebody else wrote down — `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE` will
 essentially never come out of `randrange(0, 1 << 64)`.
 
 `ci/operators.json` is a table of those values, each tied to the code that makes
-it interesting. It is read once when a `Generator` is constructed, and after
-that it costs one dict lookup per havoc. **With no knowledge base the generator
-behaves exactly as it did before**, which is what makes the file safe to grow.
+it interesting. Both drivers read it: the Python generator loads the JSON
+directly, and the Rust engine loads `engine/operators.txt`, generated from the
+JSON by `tools/dumpsys.py operators` and passed with `-operators`. After that
+it costs one lookup per havoc. **With no knowledge base both drivers behave
+exactly as they did before**, which is what makes the file safe to grow.
 
 Measured over 4000 out-of-range draws for `fallocate`'s mode argument: without
 it, the four modes worth testing account for 13% of draws (and that is `0`
@@ -269,6 +272,9 @@ still keeps its share, because a knowledge base that could only emit its own
 values would make the run narrower than the one it replaced.
 
 ```sh
+# the engine's copy of the table (a committed copy lives at engine/operators.txt)
+python3 tools/dumpsys.py operators ci/operators.json > engine/operators.txt
+
 # what a Rust function is made of, as a digest
 python tools/operators.py extract /home/ubuntu/asterinas/kernel/core/src/syscall/fallocate.rs
 

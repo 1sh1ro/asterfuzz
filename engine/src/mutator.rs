@@ -16,6 +16,7 @@ use libafl::mutators::MutationResult;
 use rand::Rng;
 
 use crate::image::{pick_from, PathPool, Want};
+use crate::operators::OpKb;
 use crate::prog::{Arg, Prog, Sc, Var};
 use crate::syscalls::{ArgKind, Excl, SysTable};
 
@@ -32,10 +33,13 @@ pub struct SysMutator {
     /// kernel's answer.
     p_structural: f64,
     max_ops: usize,
+    /// Values reviewed for specific (syscall, argument) pairs. Empty when the
+    /// run has no `operators.txt`, which is the old behaviour.
+    kb: OpKb,
 }
 
 impl SysMutator {
-    pub fn new(table: SysTable, max_ops: usize, pool: Option<PathPool>) -> Self {
+    pub fn new(table: SysTable, max_ops: usize, pool: Option<PathPool>, kb: OpKb) -> Self {
         let inserts = table.path_touching();
         SysMutator {
             table,
@@ -43,6 +47,7 @@ impl SysMutator {
             pool,
             p_structural: 0.5,
             max_ops,
+            kb,
         }
     }
 
@@ -107,7 +112,19 @@ impl SysMutator {
         // Built from the program as it stands *before* this call goes in, so an
         // inserted call can only use descriptors the earlier calls opened.
         let fds = build_fd_table(&self.table, self.pool.as_ref(), p);
-        for k in &t.kinds {
+        for (ai, k) in t.kinds.iter().enumerate() {
+            // A reviewed value for this exact position wins over the
+            // positional draw. That is the point of the knowledge base: it
+            // names values the positional model cannot produce.
+            if let Some(v) = self.kb.pick(rng, t.name, ai) {
+                match k {
+                    ArgKind::Const => ci += 1,
+                    ArgKind::Flags => gi += 1,
+                    _ => {}
+                }
+                args.push(Arg::lit(v));
+                continue;
+            }
             match k {
                 ArgKind::Const => {
                     args.push(Arg::lit(*t.consts.get(ci).unwrap_or(&-100)));
@@ -359,6 +376,13 @@ impl SysMutator {
         // run, EINVAL was 23% of every operation the guest executed, and
         // this branch was the largest single source of it.
         let pinned = matches!(kind, Some(ArgKind::Const) | Some(ArgKind::Flags));
+        // A value somebody reviewed for this (syscall, argument) pair is not
+        // a randomisation of a pinned position; it is the reason that
+        // position is worth touching at all.
+        if let Some(v) = tmpl.and_then(|t| self.kb.pick(rng, t.name, ai)) {
+            p.syscalls[si].args[ai] = Arg::lit(v);
+            return MutationResult::Mutated;
+        }
         // A path position is re-pointed at another *real* path rather than at a
         // random variable. This is Hydra's `StatMutator::havoc`, and it is the
         // argument-class operator's whole contribution on filesystem calls:
@@ -783,5 +807,43 @@ fn fd_arg(rng: &mut impl Rng, fds: &FdTable, want: ArgKind) -> Arg {
     match fds.pick(want, rng) {
         Some(v) => Arg::var(v),
         None => Arg::lit(AT_FDCWD),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prog::Prog;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    #[test]
+    fn insertion_draws_the_reviewed_fallocate_modes() {
+        let table = SysTable::load("syscalls.txt").expect("table");
+        let kb = OpKb::load("operators.txt").expect("knowledge base");
+        let mut m = SysMutator::new(table, 96, None, kb);
+        let t = m
+            .table
+            .tmpls
+            .iter()
+            .find(|t| t.name == "fallocate")
+            .unwrap()
+            .clone();
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut reviewed = std::collections::HashSet::new();
+        let mut generic = 0;
+        for _ in 0..2000 {
+            let mut p = Prog::default();
+            let sc = m.build_call(&mut rng, &t, &mut p);
+            let a = &sc.args[1];
+            assert_eq!(a.is_variable, 0, "the mode is always a literal");
+            let v = a.payload as i64;
+            if [0i64, 2, 3, 4].contains(&v) {
+                reviewed.insert(v);
+            } else {
+                generic += 1;
+            }
+        }
+        assert_eq!(reviewed, [0i64, 2, 3, 4].iter().copied().collect());
+        assert!(generic > 0, "the gate must still be drawn sometimes");
     }
 }

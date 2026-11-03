@@ -23,6 +23,7 @@ mod executor;
 mod image;
 mod input;
 mod mutator;
+mod operators;
 mod oracle;
 mod prog;
 mod syscalls;
@@ -38,6 +39,7 @@ use rand::{Rng, SeedableRng};
 use executor::{QemuCfg, QemuExec};
 use input::SysInput;
 use mutator::SysMutator;
+use operators::OpKb;
 use oracle::{Dedup, Finding, Oracle};
 use syscalls::SysTable;
 
@@ -100,6 +102,10 @@ fn main() {
     let seed_dir = arg("-seeds", "/home/ubuntu/asterafl/seeds");
     let oracle_script = arg("-oracle", "/home/ubuntu/asterafl/_oracle_bridge.py");
     let out_dir = arg("-out", "/home/ubuntu/asterafl/out");
+    // The knowledge base is a prior, so a missing default file is not an
+    // error -- but a path named on the command line that cannot be read is.
+    let ops_path = arg("-operators", "/home/ubuntu/asterafl/operators.txt");
+    let ops_explicit = a.iter().any(|x| x == "-operators");
 
     let table = match SysTable::load(&table_path) {
         Ok(t) => {
@@ -109,6 +115,20 @@ fn main() {
         Err(e) => {
             eprintln!("[afl] FATAL {e}");
             std::process::exit(2);
+        }
+    };
+    let kb = match OpKb::load(&ops_path) {
+        Ok(k) => {
+            eprintln!("[afl] operator knowledge base: {} entries", k.len());
+            k
+        }
+        Err(e) if ops_explicit => {
+            eprintln!("[afl] FATAL {e}");
+            std::process::exit(2);
+        }
+        Err(e) => {
+            eprintln!("[afl] operator knowledge base: none ({e})");
+            OpKb::default()
         }
     };
 
@@ -260,7 +280,7 @@ fn main() {
             exec.cfg.seed_image.display()
         ),
     }
-    let mut mutator = SysMutator::new(table, 96, pool);
+    let mut mutator = SysMutator::new(table, 96, pool, kb);
 
     // The queue of inputs the run kept. This used to be libAFL's `StdState` +
     // `InMemoryCorpus`; with the plugin feedback gone there is nothing for the
