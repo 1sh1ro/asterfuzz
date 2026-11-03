@@ -6,7 +6,7 @@ Three behaviours, each tied to something a campaign got wrong:
 1. One coarse `crash:Uncaught panic` key for every panic made five distinct
    crashes look like one bug and made an out-of-memory task spawn
    indistinguishable from a divide-by-zero. The signature is now
-   file + message, never the line number (FINDINGS_LEDGER's own scheme).
+   file + message, never the line number.
 2. A parent that crashes costs a full boot and returns no coverage profile,
    so it has to fall out of rotation faster than one that merely repeats a
    finding -- the campaign that found the NoMemory spawn spent 40 s a round

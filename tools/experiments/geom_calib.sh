@@ -1,6 +1,6 @@
 #!/bin/bash
 # Calibrate geometry candidate images: one empty-program boot each, then keep
-# the ones whose fs coverage is not already in the union (FINDINGS_LEDGER §1c).
+# the ones whose fs coverage is not already in the union.
 #
 # Produces:
 #   geom_kept.txt     kept candidates, in calibration order

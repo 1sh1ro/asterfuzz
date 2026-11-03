@@ -37,8 +37,7 @@ p.syscalls = [
 blob = serialize(p)
 blob += b"\x00" * ((4096 - len(blob) % 4096) % 4096)
 # The block layer parses a GPT header at LBA 1 before the rootfs mounts;
-# a one-sector workload panics there (see docs/issues/github_issue_gpt_partition_
-# parse_panics.md).  4 KiB is the engine's own minimum.
+# a one-sector workload panics there.  4 KiB is the engine's own minimum.
 if len(blob) < 4096:
     blob += b"\x00" * (4096 - len(blob))
 

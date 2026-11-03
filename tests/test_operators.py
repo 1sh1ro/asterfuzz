@@ -270,10 +270,16 @@ def test_every_anchor_carries_a_path_inside_the_kernel_tree():
         assert op["evidence"]["file"].startswith("kernel/"), op["id"]
 
 
-def test_the_confirmed_divergences_point_at_a_written_issue():
-    """A recorded divergence with no document is a claim with no evidence."""
+def test_the_confirmed_divergences_name_a_canary_case():
+    """A recorded divergence with no case is a claim with no evidence."""
+    baseline = json.load(open(os.path.join(ROOT, "canary",
+                                           "known-divergences.json"),
+                              encoding="utf-8"))
+    known = {c for e in baseline["entries"] for c in e["cases"]}
     for op in kb()["operators"]:
         if op.get("status") == "confirmed":
-            issue = op.get("issue")
-            assert issue, "%s claims to be confirmed but cites nothing" % op["id"]
-            assert os.path.exists(os.path.join(ROOT, issue)), issue
+            case = op.get("canary")
+            assert case, "%s claims to be confirmed but names no case" % op["id"]
+            assert case in known, \
+                "%s cites %r, which known-divergences.json does not carry" % (
+                    op["id"], case)

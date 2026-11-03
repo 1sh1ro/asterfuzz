@@ -438,8 +438,8 @@ impl SysMutator {
     /// Rebuilding the arguments rather than copying the donor's variable table
     /// is what keeps the result executable: a variable index in the donor means
     /// something else here, or nothing at all. What migrates is the *shape* --
-    /// which syscall -- and shape is what unlocks code (FINDINGS_LEDGER §1b):
-    /// the biggest single gains came from compound programs built by editing
+    /// which syscall -- and shape is what unlocks code: the biggest single
+    /// gains came from compound programs built by editing
     /// diverse seeds, and this is the only operator that moves a shape between
     /// lineages instead of re-rolling one.
     pub fn splice_from(&mut self, rng: &mut impl Rng, p: &mut Prog, donor: &Prog) -> MutationResult {

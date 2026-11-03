@@ -1,5 +1,5 @@
 #!/bin/bash
-# The 10-pair adjudication of the finding-driven keep rule (FINDINGS_LEDGER 1h).
+# The 10-pair adjudication of the finding-driven keep rule.
 #
 # Each pair runs the same seed twice, once with the default keep rule
 # (feature novelty OR a finding new to the run) and once with

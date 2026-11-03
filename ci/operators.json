@@ -40,7 +40,7 @@
       "linux": "EOPNOTSUPP (ext2 does not implement fallocate at all)",
       "asterinas": "0",
       "status": "confirmed",
-      "issue": "docs/issues/github_issue_fallocate_returns_success_on_ext2.md",
+      "canary": "p01-fallocate-mode0",
       "evidence": {
         "file": "kernel/core/src/fs/fs_impls/ext2/inode/file.rs",
         "symbol": "fallocate",
@@ -64,7 +64,7 @@
       "linux": "0 (the one mode ext2 can carry out)",
       "asterinas": "EOPNOTSUPP",
       "status": "confirmed",
-      "issue": "docs/issues/github_issue_fallocate_returns_success_on_ext2.md",
+      "canary": "c24-fallocate-punch",
       "evidence": {
         "file": "kernel/core/src/fs/fs_impls/ext2/inode/file.rs",
         "symbol": "fallocate",

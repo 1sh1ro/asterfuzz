@@ -14,9 +14,9 @@ oracle/   Python model + five-layer differential oracle. Also a standalone
           two-dimension test driver of its own.
 tools/    Seed image construction and verification, corpus minimisation, diff
           routing, canary replay, crash-consistency tooling.
-docs/     Design rationale, test results, and the evolution roadmap.
-          FINDINGS_LEDGER.md is the one to read for "what has actually been
-          found" — it is the accounting the other documents point at.
+canary/   33 frozen regression cases and the known-divergence baseline.
+ci/       Machine-readable tables: syscall reachability, operator knowledge,
+          domain map.
 ```
 
 ## The two dimensions
@@ -28,9 +28,9 @@ there only makes the mount fail and burns a boot that observes nothing.
 Dropping field-level pokes came from measurement: four perturbed fixtures
 changed no function the guest executes (two changed the `ls -laR` listing, the
 coverage was identical), and ten hand-built geometry candidates added zero
-functions (ledger §1c). The image's real use is
-to be *read*: its content only pays for itself when a program consumes it
-(§1d: two syscalls unlocked 104 xattr functions).
+functions. The image's real use is to be *read*: its content only pays for
+itself when a program consumes it, and two syscalls unlocked 104 xattr
+functions.
 
 **Dimension B — the syscall program.** A mounted image plus an ordered list of
 calls, each with named arguments. Because it is a parsed list rather than bytes,
@@ -352,19 +352,11 @@ image, same uid) or a panic the guest printed itself:
 Five of them were found by **blind runs** — no canary input, the shape assembled
 by mutation and judged by the model-versus-guest errno comparison.
 
-The measurements behind these claims are in
-[docs/FINDINGS_LEDGER.md](docs/FINDINGS_LEDGER.md): the run that produced them,
-the harness defects that made earlier runs unusable, what was withdrawn and why,
-where the kernel turned out to be right, and the model defects fixed along the
-way. That file is the accounting; this table is the index.
-
 ## Reading further
 
 Every execution is a full QEMU boot of about 22 seconds with no snapshot
 restore; the throughput ceiling and the ways past it are in `engine/README.md`.
 
-`docs/FINDINGS_LEDGER.md` carries the measurements behind every claim above, and
-`docs/issues/` the reports filed for the bugs in the table, with reproducers.
 `tools/README.md` indexes the tooling.
 
 ## Note on configuration
