@@ -73,18 +73,23 @@ Hydra 设计的另一半是它的 FD 表：按 `fobj->type` 分区成 `active_fi
 
 标志表并不总是互相独立的开关集合，当成开关集合去抽子集，抽出来的字内核在做任何事之前就拒掉了。模板表的第六列说明每张表是哪种形状，因为只有生成器知道：`E` 表示表里的条目是互斥选项（`whence` 写成 `SEEK_SET|SEEK_END` 不是两个 whence；`mknodat` 恰好要一个文件类型位），`L` 表示低三位互斥而其余位独立（`O_ACCMODE`），`0` 是普通情况。
 
-模板表由 `../_dumpsys.py` 从 `syscalls.py` 生成，不在 Rust 里手抄，这样生成器和变异器不可能对"哪些参数位置是钉死的"产生分歧。
+模板表由 `tools/dumpsys.py` 从 `syscalls.py` 生成，不在 Rust 里手抄，这样生成器和变异器不可能对"哪些参数位置是钉死的"产生分歧。仓库里存了一份 `engine/syscalls.txt`，`tests/test_syscalls_table.py` 在它和生成器不一致时报错。
 
 ## 运行
 
 ```sh
-python3 /home/ubuntu/_dumpsys.py table > asterafl/syscalls.txt
-python3 /home/ubuntu/_dumpsys.py seeds asterafl/seeds
+# 系统调用表，从 oracle/syscalls.py 生成。
+python3 ../tools/dumpsys.py table > syscalls.txt
+
+# 种子：由引擎将要挂载的那张镜像构建出来的程序。
+python3 ../tools/dumpsys.py seeds ../canary/cases seeds
+
 cargo build --offline
 ./target/debug/asterafl -n 400 -seed 777 \
-    -seedimg /home/ubuntu/asterfuzz/seed_ext2_v2.img \
-    -seeds /home/ubuntu/asterafl/seeds_v2 \
-    -out /home/ubuntu/asterafl/out_v5
+    -table syscalls.txt \
+    -seedimg ../seed_ext2_v2.img \
+    -seeds seeds \
+    -out out
 ```
 
 `-seedimg` 必须在命令行上给。曾经它是一个编译期写死的默认值，而指向错误镜像的唯一症状，是 fixture 从错误的镜像构建、程序也按错误的镜像判定——现在启动日志会打印它读的是哪个文件、以及从里面解析出了多大的池：
@@ -97,7 +102,7 @@ cargo build --offline
 语料必须由**同一张镜像**生成，否则大部分路径一出生就是死的：
 
 ```sh
-python3 -m oracle.mkseeds /home/ubuntu/asterfuzz/seed_ext2_v2.img /home/ubuntu/asterafl/seeds_v2
+python3 -m oracle.mkseeds ../seed_ext2_v2.img seeds_v2
 ```
 
 ## 吞吐上限，明说
@@ -114,28 +119,3 @@ python3 -m oracle.mkseeds /home/ubuntu/asterfuzz/seed_ext2_v2.img /home/ubuntu/a
 
 **崩溃**（panic）的 guest 需要同样处理，而且这处理放在 oracle 而不是引擎里：它同样没走到 `umount`，重挂载 dump 通常干脆不存在，于是每个路径都读成缺失。只用挂起标志去门控 L3 会把这扇门留着——一轮崩溃会同时产出一个真的 L1 崩溃发现项**和**十一个幻影完整性发现项。`oracle.py` 现在对 L3 和 kernel 视图保持性检查一律同等对待崩溃和挂起。
 
-## 目前的发现项
-
-最近一次跑完的 run（v4，393 轮，旧引擎 + 旧种子 + 旧语料）：留存 23 条、并集 2735 条边、4 个不同的发现项、无挂起。那 4 个里没有新的内核 bug——`unlinkat:14:22`、`setxattr:2:95`、`getxattr:61:14` 全是坏指针上的 EINVAL/EFAULT 噪声。
-
-正在跑的 v5 换了路径池、v2 种子和匹配语料，到第 228 轮：留存 26 条、并集 **3485** 条边、8 个不同的发现项、无挂起。比 v4 跑满 393 轮多出 750 条边，而且噪声换成了正经信号——8 个里有 5 个是 L3 完整性发现项（`/d1/a_ro` 大小对不上、`/many/n1/a` 之类多出来的路径），这类是路径真的存在、系统调用真的改动了它，而模型跟不上的地方。剩下是 `fallocate:9:22`（期望 EBADF 得 EINVAL）、`removexattr:61:1`（期望 ENODATA 得 EPERM）等 L2 errno 分歧。
-
-### 已经确认的两个内核 bug
-
-**一个已知、已确认：** `openat:21:13` —— 以写方式打开目录，Linux 返回 `EISDIR`、Asterinas 返回 `EACCES`——`inode_handle.rs:52` 与 `:73` 的检查顺序问题，以及通过它返回的描述符级联的 `truncate:21:13`。
-
-**一个新确认的：** `lgetxattr:2:95`。从产出它的语料条目归约到四个系统调用。所有带路径的 `*xattr` 变体先解析并命名空间检查**属性名**，然后才解析**路径**；Linux 相反，wrapper 先解析 dentry，失败就直接返回 `ENOENT`，根本不看名字。两种顺序在几乎所有调用上结果一致，只有当路径缺失**且**名字不在已识别命名空间里才分岔——那时 Linux 说 `ENOENT`、Asterinas 说 `EOPNOTSUPP`。和 `openat` 那个同类。这里不直接打补丁：重新构建内核超出了模糊测试器的范围。
-
-### 模型自己的错，不是内核的
-
-run 最响的信号是一个模型缺陷。模型还不知道：
-
-- 变异器往指针位置上塞了**字面量**时，那是个非法地址，所以它期望一个基于路径的 errno，而 Linux 返回 `EFAULT`——`utimensat` 的 `path = 4` 和 `setxattr` 的 `dirfd = -8` 都是这一类；
-- `statx` 配一个坏 `dirfd` 是 `EBADF`，模型答对了，所以 `statx:9:22` 是 **guest 正确、模型错了**；
-- 以及 `*xattr` 的名字检查——模型确实实现了（`xattr_name_errno`），但把它放在路径查找**之后**，而 Linux 也是之后才做——所以这一条是内核的错，如上。
-
-在模型学会第一条规则之前，run 里出现频率最高的发现项是噪声，发现项总数把 bug 数放大了大约 4 倍。
-
-### 关于复现的一点说明
-
-手工拼一个 `AFS1` 程序会产出 guest 根本启动不了的 blob，所以这里的复现件是靠*截断*模糊测试器已经跑过的语料条目做出来的（`_trunc2.py`）。这不只是图方便：截错条目曾经拼出一个 op 7 是对目录做 `getxattr` 的程序，而那个 EFAULT 消失了——同一个程序里的同一个调用给出的是 `ENODATA`。分歧依赖于其余 42 个操作留下的状态，一个合成出来的程序会"确认"一个并不存在的 bug。

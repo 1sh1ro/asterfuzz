@@ -164,10 +164,12 @@ python3 tools/seedan.py seed_ext2_v2.img
 ## 运行
 
 ```sh
+python3 tools/dumpsys.py table > engine/syscalls.txt   # 系统调用表（仓库里已存一份）
+python3 tools/dumpsys.py seeds canary/cases seeds      # 种子语料
 cd engine && cargo build --release
 ./target/release/asterafl \
-  -seeds /path/to/corpus -table /path/to/syscalls.txt \
-  -oracle /path/to/oracle_bridge.py -out /path/to/out -n 400
+  -seeds ../seeds -table syscalls.txt \
+  -oracle oracle_bridge.py -out ../out -n 400
 ```
 
 oracle 包也可以独立运行，完全不依赖 Rust 引擎就能驱动两个维度：

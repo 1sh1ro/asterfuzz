@@ -1,0 +1,121 @@
+"""Emit the engine's syscall table, and a seed corpus from existing programs.
+
+    python3 tools/dumpsys.py table > syscalls.txt
+    python3 tools/dumpsys.py seeds <src_dir> <dest_dir>
+
+The table is derived from `oracle/syscalls.py` so the generator and the mutator
+agree about which argument positions are pinned constants and which are flag
+bitmasks. Two copies of that table would drift, and the drift shows up as the
+mutator "randomising" `AT_FDCWD` and every inserted call dying in argument
+validation.
+
+`engine/src/syscalls.rs::SysTable::load` reads six tab-separated columns:
+
+    nr  name  kinds  consts  gates  excl
+
+`kinds` is one character per argument. `gates` carries, per flag position,
+`TABLE:hex` where hex is the OR of every legal bit. `excl` marks how a table's
+bits combine: `E` one-of-N, `L` the low three bits are one-of-N and the rest
+are independent, `0` plain independent switches.
+"""
+import glob
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from oracle import syscalls as S                      # noqa: E402
+from oracle.generator import EXCLUSIVE_TABLES         # noqa: E402
+
+# Tables whose low three bits form a one-of-N group. `O_FLAGS` is the only one
+# today: the rest of that table is independent switches, which is right for
+# WHENCE and wrong for O_FLAGS.
+LOW3_TABLES = {"O_FLAGS"}
+
+# Tables whose entries are alternatives rather than switches. `MKNOD_MODE` is
+# the odd one: its entries are the three file-type bits, and `mknodat` wants
+# exactly one of them. A subset draw gives `S_IFIFO|S_IFCHR`, which is not two
+# kinds of node, it is a mode with no file type at all.
+ONE_OF_TABLES = EXCLUSIVE_TABLES | {"MKNOD_MODE"}
+
+# One character per argument kind, as the Rust table's `kinds` column reads it.
+# The descriptor kinds keep separate characters: a `read(fd, ...)` inserted
+# with a random integer is rejected in argument validation and reaches no
+# filesystem code.
+KIND = {"CONST": "c", "PATH": "p", "PATH_NEW": "p", "TABLE": "t",
+        "MODE": "i", "INT": "i", "LEN": "i", "STATXBUF": "b", "TIMES": "b",
+        "XATTR_NAME": "p", "XATTR_VALUE": "b", "DIRFD": "D", "BUF": "b",
+        "FD_FILE": "f", "FD_DIR": "d", "FD_ANY": "a",
+        "FLAGS": "t"}
+
+
+def _excl_class(table):
+    if table in LOW3_TABLES:
+        return "L"
+    if table in ONE_OF_TABLES:
+        return "E"
+    return "0"
+
+
+def emit_table():
+    # LF regardless of platform: the Rust loader splits the line on tabs and
+    # reads the last field as the exclusivity class, so a stray CR turns "E"
+    # into "E\r" and silently downgrades it to the default class.
+    out = sys.stdout
+    try:
+        out.reconfigure(newline="\n")
+    except AttributeError:
+        pass
+    rows = []
+    for name, spec in S.SYSCALLS.items():
+        nr = getattr(spec, "nr", None)
+        args = getattr(spec, "args", None)
+        if nr is None or args is None:
+            continue
+        kinds, consts, tables, excl = [], [], [], []
+        for a in args:
+            kinds.append(KIND.get(a.kind, "i"))
+            if a.kind == "CONST":
+                consts.append(str(a.value))
+            elif a.kind in ("TABLE", "FLAGS"):
+                bits = 0
+                for _, v in S._TABLES.get(a.table, []):
+                    bits |= v
+                tables.append("%s:%x" % (a.table, bits))
+                excl.append(_excl_class(a.table))
+        while len(excl) < len(tables):
+            excl.append("0")
+        rows.append((nr, "\t".join([str(nr), name, "".join(kinds),
+                                    ",".join(consts), ",".join(tables),
+                                    ",".join(excl)])))
+    out.write("\n".join(r[1] for r in sorted(rows)) + "\n")
+
+
+def emit_seeds(src, dest):
+    os.makedirs(dest, exist_ok=True)
+    n = 0
+    for path in sorted(glob.glob(os.path.join(src, "*.prog"))):
+        blob = open(path, "rb").read()
+        # A truncated program makes the mutator's first child equally
+        # truncated, so only well-formed AFS1 files are worth seeding with.
+        if blob[:4] != b"AFS1":
+            continue
+        with open(os.path.join(dest, "s%03d.prog" % n), "wb") as f:
+            f.write(blob)
+        n += 1
+    sys.stderr.write("wrote %d seeds to %s\n" % (n, dest))
+
+
+if __name__ == "__main__":
+    what = sys.argv[1] if len(sys.argv) > 1 else "table"
+    if what == "table":
+        emit_table()
+    elif what == "seeds":
+        if len(sys.argv) < 4:
+            sys.stderr.write(__doc__)
+            sys.exit(2)
+        emit_seeds(sys.argv[2], sys.argv[3])
+    else:
+        sys.stderr.write(__doc__)
+        sys.exit(2)

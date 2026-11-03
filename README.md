@@ -226,9 +226,12 @@ kept in sync by hand.
 The engine needs a coverage-instrumented Asterinas image (`--coverage`), an initramfs carrying `sysexec`, and host `llvm-profdata`:
 
 ```sh
+python3 tools/dumpsys.py table > engine/syscalls.txt   # a copy is committed
+python3 tools/dumpsys.py seeds canary/cases seeds
 cd engine
 cargo build --release
-./target/release/asterafl -seedimg /path/to/seed.img -seeds /path/to/corpus -oracle oracle_bridge.py
+./target/release/asterafl -seedimg /path/to/seed.img -seeds ../seeds \
+    -table syscalls.txt -oracle oracle_bridge.py
 ```
 
 `-seedimg` is worth its own note. It used to be a compile-time default, and the
