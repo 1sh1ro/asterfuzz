@@ -165,10 +165,11 @@ python3 tools/seedan.py seed_ext2_v2.img
 
 ```sh
 python3 tools/dumpsys.py table > engine/syscalls.txt   # 系统调用表（仓库里已存一份）
+python3 tools/dumpsys.py operators ci/operators.json > engine/operators.txt
 python3 tools/dumpsys.py seeds canary/cases seeds      # 种子语料
 cd engine && cargo build --release
 ./target/release/asterafl \
-  -seeds ../seeds -table syscalls.txt \
+  -seeds ../seeds -table syscalls.txt -operators operators.txt \
   -oracle oracle_bridge.py -out ../out -n 400
 ```
 

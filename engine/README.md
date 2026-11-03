@@ -87,6 +87,7 @@ consecutive ones.
 | `src/prog.rs` | `Prog`/`Sc`/`Arg`/`Var` and the `AFS1` serializer |
 | `src/input.rs` | `SysInput` — the LibAFL `Input` impl |
 | `src/syscalls.rs` | the syscall template table, loaded from `syscalls.txt` |
+| `src/operators.rs` | the reviewed argument values, loaded from `operators.txt` |
 | `src/mutator.rs` | `SysMutator` — the two mutation classes |
 | `src/executor.rs` | QEMU boot, workload staging, bitmap readback |
 | `src/oracle.rs` | bridge to the Python oracle, plus finding dedup |
@@ -187,12 +188,16 @@ the only way at a subtree no absolute path in the pool names.
 # The syscall table, derived from oracle/syscalls.py.
 python3 ../tools/dumpsys.py table > syscalls.txt
 
+# The reviewed argument values, derived from ci/operators.json.
+python3 ../tools/dumpsys.py operators ../ci/operators.json > operators.txt
+
 # Seeds: programs built against the same image the engine will mount.
 python3 ../tools/dumpsys.py seeds ../canary/cases seeds
 
 cargo build --offline
 ./target/debug/asterafl -n 400 -seed 777 \
     -table syscalls.txt \
+    -operators operators.txt \
     -seedimg ../seed_ext2_v2.img \
     -seeds seeds \
     -out out

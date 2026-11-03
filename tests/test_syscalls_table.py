@@ -11,6 +11,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TABLE = os.path.join(ROOT, "engine", "syscalls.txt")
+OPERATORS = os.path.join(ROOT, "engine", "operators.txt")
 
 sys.path.insert(0, ROOT)
 from oracle import syscalls as S      # noqa: E402
@@ -60,3 +61,14 @@ def test_value_tables_hold_distinct_values():
     for t in S.VALUE_TABLES:
         vals = [v for _, v in S._TABLES[t]]
         assert len(vals) == len(set(vals)), t
+
+
+def test_the_committed_operator_file_matches_the_generator():
+    """The engine reads its own copy; a drift between the two is silent."""
+    out = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "tools", "dumpsys.py"),
+         "operators", os.path.join(ROOT, "ci", "operators.json")],
+        capture_output=True, text=True, check=True, encoding="utf-8").stdout
+    with open(OPERATORS, encoding="utf-8", newline="") as f:
+        committed = f.read().replace("\r\n", "\n")
+    assert out.replace("\r\n", "\n") == committed

@@ -1,6 +1,8 @@
-"""Emit the engine's syscall table, and a seed corpus from existing programs.
+"""Emit the engine's inputs: the syscall table, the operator values, and a
+seed corpus from existing programs.
 
     python3 tools/dumpsys.py table > syscalls.txt
+    python3 tools/dumpsys.py operators ci/operators.json > operators.txt
     python3 tools/dumpsys.py seeds <src_dir> <dest_dir>
 
 The table is derived from `oracle/syscalls.py` so the generator and the mutator
@@ -115,10 +117,38 @@ def emit_seeds(src, dest):
     sys.stderr.write("wrote %d seeds to %s\n" % (n, dest))
 
 
+def emit_operators(path):
+    """The engine's copy of `ci/operators.json`, one entry per line.
+
+    Columns: syscall, argument index, value (signed decimal), weight, id. The
+    id is carried for the log line, not for the draw. Values live in the same
+    argument order the syscall table uses, so the engine can look them up by
+    (name, index) without a second coordinate system.
+    """
+    import json
+    data = json.load(open(path, encoding="utf-8"))
+    rows = []
+    for op in data.get("operators", []):
+        rows.append((op["syscall"], int(op["arg"]), int(op["value"]),
+                     int(op.get("weight", 1)), op["id"]))
+    out = sys.stdout
+    try:
+        out.reconfigure(newline="\n")
+    except AttributeError:
+        pass
+    for syscall, arg, value, weight, oid in sorted(rows):
+        out.write("%s\t%d\t%d\t%d\t%s\n" % (syscall, arg, value, weight, oid))
+
+
 if __name__ == "__main__":
     what = sys.argv[1] if len(sys.argv) > 1 else "table"
     if what == "table":
         emit_table()
+    elif what == "operators":
+        if len(sys.argv) < 3:
+            sys.stderr.write(__doc__)
+            sys.exit(2)
+        emit_operators(sys.argv[2])
     elif what == "seeds":
         if len(sys.argv) < 4:
             sys.stderr.write(__doc__)
