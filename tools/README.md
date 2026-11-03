@@ -27,6 +27,7 @@ these directly (`canary.py`, `cmin.py`, `reach.py`, `select_cases.py`,
 | `mkgeom.py` | Build geometry-variant seed images (the sweep that showed geometry is not a coverage lever) |
 | `mkbatch.py` | Build the batch workload image (sysexec's `AFBATCH1` TOC) for Tier 0 replay |
 | `mkiso.py` | Splice an initramfs into an existing coverage ISO at the ISO9660 level, under the size constraint grub imposes |
+| `dumpsys.py` | Emit the engine's syscall table from `oracle/syscalls.py`, and a seed corpus from a directory of `.prog` files |
 | `exfat_poke.py` | Structural exFAT pokes with checksum recompute — the capability for bringing exFAT into the mutation space |
 
 ## Coverage and blobs
@@ -44,8 +45,7 @@ these directly (`canary.py`, `cmin.py`, `reach.py`, `select_cases.py`,
 | Tool | What it does |
 |---|---|
 | `minimize.py` | Shrink one finding's program in two phases, split the way syz-repro splits them: syntactic (drop unreferenced variables, no boot) then semantic (halving-granularity chunk deletion, then single-op passes in both directions, one boot per candidate). 40 → 3 ops and 49 → 3 variables on a real fchmodat case in 49 boots, then re-read from disk and booted once more |
-| `minrepro.py` | The one-off probe kit for the int248 read-hang question — hand-built cases isolating one argument, not a general minimiser |
-| `repro.sh` / `runmin.sh` | Boot a single program, or a minimised one, and keep the console |
+| `repro.sh` | Boot a single program and keep the console |
 | `smoke.sh` / `mksmoke.py` | Smoke tests: does a guest boot, does the oracle still agree with itself |
 
 ## Acceptance — the harnesses behind a layer's claim
@@ -56,12 +56,3 @@ these directly (`canary.py`, `cmin.py`, `reach.py`, `select_cases.py`,
 | `privread_acceptance.py` | Read-side privilege invariant: same, for bytes that leave the kernel |
 | `crashcheck.sh` | Cut power mid-program, classify the resulting image against SymC3's case matrix |
 | `checkboot.sh` | The guest-recovery half: mount a cut image and see what the kernel serves |
-
-## experiments/
-
-One-off campaign runners, kept as the trail from a reported number back to the
-script that produced it. They drive the parallel-instance
-lever and expect the layout of the host they were written on
-(`/home/ubuntu/af14`, a directory that no longer exists), so they are not
-expected to run today. Every finding they contributed has been superseded by
-the canary, which replays the same shapes on every run.

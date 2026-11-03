@@ -39,6 +39,8 @@ flowchart LR
 7. **判定。** 引擎调用 `_oracle_bridge.py`，把 console、程序、轮后镜像交给五层 oracle，拿回 findings。判定在每一轮都跑，与覆盖率无关 —— 覆盖率已经见过的 bug 仍然是 bug。
 8. **入队。** 见下一节。
 
+引擎的两个输入文件都由仓库里的工具生成：`-table` 来自 `tools/dumpsys.py table`（从 `oracle/syscalls.py` 导出，仓库里存了一份 `engine/syscalls.txt`），种子语料用同一张镜像构建（`tools/dumpsys.py seeds` 或 `oracle/mkseeds.py`）。
+
 `[LS0]` 是内核自己打印的执行前视图，L3 拿它当参照；`[CT0]` 是执行前的内容 md5，用来区分“文件还在”和“内容没被改”。
 
 ## 探索与判定的分工

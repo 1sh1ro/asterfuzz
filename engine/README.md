@@ -122,9 +122,10 @@ SEEK_SET|SEEK_END` is not two whences; `mknodat` wants exactly one file-type
 bit), `L` for a table whose low three bits are alternatives and whose other
 bits are independent (`O_ACCMODE`), `0` for the ordinary case.
 
-The table is generated from `syscalls.py` by `../_dumpsys.py`, not retyped in
+The table is generated from `syscalls.py` by `tools/dumpsys.py`, not retyped in
 Rust, so the generator and the mutator cannot disagree about which argument
-positions are pinned.
+positions are pinned. A copy is committed at `engine/syscalls.txt`, and
+`tests/test_syscalls_table.py` fails if it stops matching the generator.
 
 ## The path pool: following Hydra
 
@@ -183,17 +184,17 @@ the only way at a subtree no absolute path in the pool names.
 ## Running it
 
 ```sh
-# The syscall table the engine loads is already in the repo, extracted from
-# the kernel's own dispatch table (kernel/core/src/syscall/arch/x86.rs):
-cp ../ci/kernel_syscalls.json asterafl/syscalls.txt
+# The syscall table, derived from oracle/syscalls.py.
+python3 ../tools/dumpsys.py table > syscalls.txt
 
-# The corpus has to come from the same image the engine is pointed at.
-python3 ../tools/mkcanary.py ../canary
+# Seeds: programs built against the same image the engine will mount.
+python3 ../tools/dumpsys.py seeds ../canary/cases seeds
 
 cargo build --offline
 ./target/debug/asterafl -n 400 -seed 777 \
+    -table syscalls.txt \
     -seedimg ../seed_ext2_v2.img \
-    -seeds ../canary \
+    -seeds seeds \
     -out out
 ```
 
@@ -211,7 +212,7 @@ The corpus must be generated from *that same* image, or most of its paths are
 dead on arrival:
 
 ```sh
-python3 -m oracle.mkseeds /home/ubuntu/asterfuzz/seed_ext2_v2.img /home/ubuntu/asterafl/seeds_v2
+python3 -m oracle.mkseeds ../seed_ext2_v2.img seeds_v2
 ```
 
 ### Coverage filtering (when minicov is on)
@@ -254,17 +255,14 @@ forgotten env var used to change what every number means:
   one boot per fixture, before the seed pass), so an un-baselined guided run
   is no longer possible by accident;
 * the **finding-driven keep rule** admits an input whose boot produced a
-  finding new to this run, in addition to feature novelty. The ledger's own
-  A/Bs never measured the coverage half moving an outcome (§1e: "steering
-  never produced a gain the unsteered arm was not already getting"), while
-  every confirmed bug arrived by mutation + the oracle (§1f: coverage
-  saturates at ~15× boots, findings do not) — so the verdict the loop selects
+  finding new to this run, in addition to feature novelty. Measured A/Bs of
+  the coverage half never showed it moving an outcome, while every confirmed
+  bug arrived by mutation plus the oracle — so the verdict the loop selects
   on now includes the oracle's. A crash or hang reproducer is kept the same
   way, which the coverage rule alone never did.
 
-Neither is measured yet. The adjudication protocol is §1e's — n ≥ 20 paired
-instances per arm on the parallel lever — and `tools/experiments/findkeep_ab.sh` runs the
-one-pair smoke version of it.
+Neither is measured yet: the adjudication wants n >= 20 paired instances per
+arm on the parallel lever, and that measurement is open.
 
 ## Building without network
 
@@ -361,60 +359,3 @@ flag alone left that door open — a crashed round produced a real L1 crash
 finding *and* eleven phantom integrity findings. `oracle.py` now treats a
 crash and a hang alike for L3 and for the kernel-view preservation check.
 
-## Findings so far
-
-The last run to finish (v4, 393 iterations, old engine + old seed + old
-corpus) kept 23 corpus entries, reached a union of 2735 edges and produced 4
-distinct findings, no hangs. None of those four was a new kernel bug:
-`unlinkat:14:22`, `setxattr:2:95` and `getxattr:61:14` are all EINVAL/EFAULT
-noise on bad pointers.
-
-The v5 run now running swapped in the path pool, the v2 seed and a matching
-corpus. At iteration 228 it keeps 26 entries, has reached a union of **3485**
-edges and 8 distinct findings, still no hangs — 750 more edges than v4 managed
-in its full 393, and the noise has been replaced by signal: 5 of the 8 are L3
-integrity findings (a size mismatch on `/d1/a_ro`, paths that exist but the
-model did not predict, such as `/many/n1/a`), which is what a path argument that
-genuinely resolves looks like. The rest are L2 errno divergences such as
-`fallocate:9:22` (expects `EBADF`, gets `EINVAL`) and `removexattr:61:1`
-(expects `ENODATA`, gets `EPERM`).
-
-### Two confirmed kernel bugs
-
-**One confirmed kernel bug, already known:** `openat:21:13` — a directory opened
-for writing where Linux returns `EISDIR` and Asterinas returns `EACCES` — the
-check-ordering bug in `inode_handle.rs:52` vs `:73`, with `truncate:21:13` as
-its cascade through the descriptor it returned.
-
-**One new confirmed kernel bug:** `lgetxattr:2:95`. Reduced to four syscalls
-from the corpus entry that produced it. The `*xattr` syscalls parse and
-namespace-check the attribute name *before* resolving the path, so a missing
-path combined with a name in no namespace reports `EOPNOTSUPP` where Linux
-reports `ENOENT` — the path is never reached. Same class as the `openat` one.
-Not patched here: rebuilding the kernel is out of scope for the fuzzer.
-
-**Findings that are the oracle's fault, not the kernel's.** The run's
-loudest signal is a model defect. The model does not know that
-
-- an argument the mutator has put a *literal* in a pointer position is an
-  invalid address, so it expects a path-based errno where Linux returns
-  `EFAULT` — `utimensat` with `path = 4` and `setxattr` with `dirfd = -8` are
-  both this;
-- `statx` with a bad `dirfd` is `EBADF`, which the model gets right, so
-  `statx:9:22` is the *guest* being right and the model wrong;
-- and the `*xattr` name check, which the model does implement
-  (`xattr_name_errno`) but applies after the path lookup, where Linux applies
-  it after too — so that one is the kernel's fault, as above.
-
-Until the model learns the first rule, the run's most frequent finding is
-noise, and the finding count overstates the bug count by roughly 4:1.
-
-### A note on reproducing
-
-Hand-assembling an `AFS1` program produces a blob the guest cannot boot, so the
-repros here are made by *truncating* a corpus entry the fuzzer already ran
-(`_trunc2.py`). That matters for more than convenience: truncating the wrong
-entry produced a program whose op 7 was `getxattr` on a directory, and the
-EFAULT vanished — the same call in the same program gives `ENODATA`. The
-divergence depended on the state the other 42 ops left behind, and a synthetically
-built program would have "confirmed" a bug that was not there.
