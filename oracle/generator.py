@@ -111,6 +111,11 @@ MAX_DEPTH = 6
 # these is a bug that looks like a generator that "isn't finding anything".
 EXCLUSIVE_TABLES = {"WHENCE", "ACCESS_MODE", "XATTR_FLAGS"}
 
+# Tables whose entries are complete values. One is drawn verbatim; a subset
+# draw over F_GETLK|F_SETLK produces a number that is no fcntl command, and
+# a bit-gate would drop every composite value (SEEK_DATA, F_SETLK).
+VALUE_TABLES = S.VALUE_TABLES
+
 
 def _rand_name(rng: random.Random) -> str:
     """One path component: usually something legal, occasionally an edge."""
@@ -347,7 +352,9 @@ class Generator:
         validation before it reaches the filesystem.
         """
         rng = self.rng
-        tbl = S._TABLES.get(table_name) or S.O_FLAGS
+        tbl = S._TABLES[table_name]
+        if table_name in VALUE_TABLES:
+            return rng.choice([v for _, v in tbl])
         if table_name == "O_FLAGS":
             # O_ACCMODE is three bits where only one may be set, so the access
             # mode is drawn on its own and the rest of the word by selector.

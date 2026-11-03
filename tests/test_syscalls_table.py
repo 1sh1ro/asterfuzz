@@ -12,6 +12,9 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TABLE = os.path.join(ROOT, "engine", "syscalls.txt")
 
+sys.path.insert(0, ROOT)
+from oracle import syscalls as S      # noqa: E402
+
 
 def _committed():
     with open(TABLE, encoding="utf-8", newline="") as f:
@@ -35,4 +38,25 @@ def test_every_row_is_well_formed():
         assert cols[1]
         assert cols[2] == "" or all(c in "ctpbfdaDi" for c in cols[2]), line
         for x in cols[5].split(",") if len(cols) == 6 else []:
-            assert x in ("", "E", "L", "0"), line
+            assert x in ("", "E", "L", "0", "V"), line
+
+
+def test_every_table_argument_names_a_table_that_exists():
+    """A typo here is silent: the generator falls back and the gate is 0.
+
+    `fcntl` named `FCNTL_CMDS` while `_TABLES` held `FCNTL_LOCK_CMDS`, so the
+    Python side drew its command word out of the open-flags table and the
+    Rust side sent cmd=0 to every inserted call. Nothing failed loudly.
+    """
+    for name, spec in S.SYSCALLS.items():
+        for a in spec.args:
+            if a.kind in ("TABLE", "FLAGS"):
+                assert a.table in S._TABLES, \
+                    "%s.%s names table %r, which is not in _TABLES" % (
+                        name, a.name, a.table)
+
+
+def test_value_tables_hold_distinct_values():
+    for t in S.VALUE_TABLES:
+        vals = [v for _, v in S._TABLES[t]]
+        assert len(vals) == len(set(vals)), t
