@@ -9,7 +9,7 @@ these directly (`canary.py`, `cmin.py`, `reach.py`, `select_cases.py`,
 
 | Tool | What it does |
 |---|---|
-| `canary.py` | Replay the 33 frozen cases, judge them against the committed baseline, report new signatures |
+| `canary.py` | Replay the 40 frozen cases, judge them against the committed baseline, report new signatures |
 | `cmin.py` | Distill a grown corpus by set cover (`--apply` copies the kept seeds with their sidecar files) |
 | `draft_issues.py` | One Markdown issue draft per new signature — drafts only, opening is a human decision |
 | `select_cases.py` | Which canary cases replay for a set of changed kernel paths |
