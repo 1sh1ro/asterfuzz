@@ -10,9 +10,10 @@ mutates both dimensions and judges the result on a real QEMU boot.
 
 ```
 engine/   Rust fuzzing engine (LibAFL 0.13). Mutations, corpus, coverage.
-oracle/   Python model + three-layer differential oracle. Also a standalone
+oracle/   Python model + five-layer differential oracle. Also a standalone
           two-dimension test driver of its own.
-tools/    Seed image construction and a standalone ext2 structural dumper.
+tools/    Seed image construction and verification, corpus minimisation, diff
+          routing, canary replay, crash-consistency tooling.
 docs/     Design rationale, test results, and the evolution roadmap.
           FINDINGS_LEDGER.md is the one to read for "what has actually been
           found" — it is the accounting the other documents point at.
@@ -20,10 +21,16 @@ docs/     Design rationale, test results, and the evolution roadmap.
 
 ## The two dimensions
 
-**Dimension A — the image.** Bit flips plus checksum repair, weighted by which
-on-disk structure the target byte belongs to. The mutator aims its pokes:
-a flipped `i_mode` is worth far more than a flipped data byte, because 96% of
-a sparse image is data.
+**Dimension A — the image.** syzkaller-style byte operators: bit flips, byte
+arithmetic, block-range splicing. The guard is derived from the superblock, so
+every flip lands outside the boot sector and the group descriptors — a flip
+there only makes the mount fail and burns a boot that observes nothing.
+Dropping field-level pokes came from measurement: four perturbed fixtures
+changed no function the guest executes (two changed the `ls -laR` listing, the
+coverage was identical), and ten hand-built geometry candidates added zero
+functions (ledger §1c). The image's real use is
+to be *read*: its content only pays for itself when a program consumes it
+(§1d: two syscalls unlocked 104 xattr functions).
 
 **Dimension B — the syscall program.** A mounted image plus an ordered list of
 calls, each with named arguments. Because it is a parsed list rather than bytes,
@@ -105,21 +112,30 @@ the kernel is built with `--coverage` and prints the coverage buffer pointer
 on normal exit or panic; the engine exports the raw profile via QEMU HMP
 Monitor `memsave` and extracts function and region features using
 `llvm-profdata` (replacing the earlier TCG plugin that never fired under KVM).
-On top of that, three oracles judge what the kernel *did*, not just
-which branches it took:
+On top of that, five layers judge what the kernel *did*, not just which
+branches it took:
 
-| Layer | Question | Signal |
+| Layer | Question | Evidence |
 |---|---|---|
-| L1 | Did it crash or hang? | console markers, wall-clock ceiling |
-| L2 | Did each call return the errno it should? | per-op comparison against a symbolic ext2 model |
-| L3 | Did the filesystem survive the round? | re-mount, re-stat, compare the tree |
+| L1 | Did it crash or hang? | panic signature in the console; timeout flag with a wall-clock fallback |
+| L2 | Did each call return the errno Linux would? | per-op comparison against a symbolic model of the whole filesystem state |
+| L3 | Did the filesystem survive the round? | after remount: the tree, then file *contents*, then an ownership invariant |
+| L4 | Does the filesystem's own accounting balance? | superblock free counts against a bit-by-bit walk of the bitmap |
+| L5 | Is the state after a power cut legal? | power-cut injection, classified against Hydra/SymC3's four cases |
 
 L2 is what makes this more than a crash hunt. A kernel that returns success
 where Linux returns `EPERM` is caught even though nothing crashes and coverage
 is identical.
 
-Findings are deduplicated on a stable SHA1 key, so the same bug is reported
-once no matter which mutation reached it.
+Two of the five do not trust the model. L2 predicts errno, so it inherits every
+mistake in the hand-transcribed rules — one wrong capability rule produced
+fourteen false signatures in a single round. The write-side and read-side
+privilege checks are therefore built on bytes: md5s the guest prints for a
+content fixture, ownership parsed out of the image, and an euid timeline that is
+plain arithmetic over the `setresuid` calls.
+
+Findings are deduplicated on a key derived from the finding itself, so the same
+bug is reported once no matter which mutation reached it.
 
 ## The path pool: following Hydra
 

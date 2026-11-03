@@ -9,6 +9,12 @@ L2: errno matrix — the model replay (model.py) derives an expected errno for
     flag word accepted that Linux rejects).
 L3: persistence — after remount, the `ls -laR` dump is compared with the
     model's final tree (type/size per path).
+L4: leak — the image's own accounting: superblock free counts against a
+    bit-by-bit walk of the block bitmap, and the post-round image reconciled
+    with the pre-round one through the trace. `leak.py`.
+L5: crash consistency — the image a power cut leaves behind must be in one of
+    the states Hydra/SymC3 allows, per path, judged on whether its name and
+    its inode persisted. `crashcase.py`.
 
 L2 is deliberately fussy about when it is allowed to speak. A syscall the
 model has no handler for, a syscall the kernel does not implement, and every
