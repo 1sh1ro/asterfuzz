@@ -121,7 +121,7 @@ the current code that test panics.
 
 ---
 
-*Found by [asterfuzz](../README.md), which fuzzes syscall sequences against
+*Found by [asterfuzz](../../README.md), which fuzzes syscall sequences against
 ext2 images and judges each round on five layers (crash, errno, content,
 leak, crash consistency). The crash layer saw
 `spawn task failed: NoMemory` and the campaign kept the console, program and

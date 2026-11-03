@@ -363,15 +363,9 @@ way. That file is the accounting; this table is the index.
 Every execution is a full QEMU boot of about 22 seconds with no snapshot
 restore; the throughput ceiling and the ways past it are in `engine/README.md`.
 
-`docs/DESIGN_AND_ROADMAP.md` covers the lineage from Hydra and LFUZZ and the
-planned diff-aware routing and snapshot work. `docs/ORACLE_DESIGN.md` is the
-design answer to what an oracle for a *Rust* kernel should look like: Asterinas
-ships a per-thread panic-recovery machine (`catch_panics_as_oops` around every
-user task, `oops.rs`) whose switch is hard-wired off, and turning it on makes a
-panic an observation point instead of the end of a run. `docs/PROPOSAL.md` is
-the full proposal: background, the engineering inventory, the measured bugs and
-the tiered CI design. `docs/issues/` holds the reports filed for the bugs in the
-table above, with reproducers.
+`docs/FINDINGS_LEDGER.md` carries the measurements behind every claim above, and
+`docs/issues/` the reports filed for the bugs in the table, with reproducers.
+`tools/README.md` indexes the tooling.
 
 ## Note on configuration
 

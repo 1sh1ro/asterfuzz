@@ -1,4 +1,4 @@
-"""Phase 0 of docs/SNAPSHOT_EXECUTOR.md: measure where the 22 s actually goes.
+"""Measure where the 22 s of one execution actually goes.
 
 One cold boot, with the console polled for the guest's own markers so every
 phase boundary is a wall-clock timestamp; then the monitor memsave is timed by
