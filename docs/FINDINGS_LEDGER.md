@@ -741,6 +741,236 @@ was — an overnight window is still the only adjudicator that can move it
 Artifacts: `/home/ubuntu/af14/fk2_{on,off}{1..10}/{log,mc,out}` (~8,940
 blobs, ~127 GB).
 
+## 1i. The 400-iteration run
+
+A full 400-iteration run on the path-aware corpus: **394 boots, 33 corpus
+entries, a 3538-edge union (plugin-era measurement), zero hangs, zero launch
+failures, 21.9 s/exec** -- the first complete run where both failure columns
+stayed at zero throughout. An earlier full run on the random-path corpus
+reached 3493 edges (plugin-era) with 27 entries, so the path-aware corpus passes
+it at equal iteration count.
+
+Six findings came out of that run. Two are the confirmed `fallocate` divergence
+(§1m). Two were defects of the model, one fixed and one documented (§1l). The
+two L3 growth records could not be reproduced when re-checked and are withdrawn
+in §2. Every finding that survived had to reduce against a control: take the
+call the finding named, recover the arguments it actually received, and run the
+same call on the server's own Linux against the same image and the same uid.
+
+## 1j. Guest errno distribution, random-path seeds against path-aware seeds
+
+Counted from the `[SX n] <name> r=<ret> e=<errno>` lines the guest prints. This
+is model-independent: it records what the kernel said, not what was predicted.
+
+| | random-path corpus | path-aware corpus |
+|---|---|---|
+| boots with a workload | 377 | 366 |
+| calls | 10423 | 10653 |
+| success | 60.0% | 32.8% |
+| `EINVAL` | 22.6% | 18.8% |
+| `EBADF` | 5.8% | 14.3% |
+| `EACCES` | 1.7% | 10.8% |
+| `EPERM` | 3.0% | 6.2% |
+| `EISDIR` | 0.6% | 1.1% |
+| `EOPNOTSUPP` | 1.7% | 6.9% |
+| `ENOTDIR` | 0.8% | 3.0% |
+| `ENOSPC` | 1.2% | <0.1% |
+
+The two runs differ only in their seed corpus -- the path-aware one reads real
+paths out of the image, the earlier one generated random path bytes -- so this
+is an A/B of the generator. The call samples are the same size (10,653 against
+10,423). The random-path corpus spent 60% of its calls on calls that simply
+succeeded, which gives the oracle almost nothing to discriminate on; the
+path-aware corpus leaves two thirds of its calls on error paths that have to be
+modelled correctly or they become findings.
+
+## 1k. Where the kernel is right
+
+The same probe cleared up several things that looked like candidate privilege
+bugs. The kernel gets them right:
+
+- `truncate("d1/a_ro", 8192)`, where `d1/a_ro` is owned by uid 1000 with mode
+  0444 and the caller is euid 1000 with an empty capability set -> guest
+  `EACCES`, Linux `EACCES`.
+- `setresuid(0,0,0)` after `setresuid(1000,1000,1000)` -> guest `EPERM`, Linux
+  `EPERM` (`CapEff` falls from `000001ffffffffff` to `0`, so it cannot climb
+  back). Capabilities really are dropped; this is not a privilege escalation.
+- `fchmodat` on a file the caller owns, euid 1000 -> guest `0`, Linux `0` (an
+  owner may chmod regardless of the current mode).
+
+So `fchmodat:1:0`, `setresgid:1:0` and `openat:13:0` -- the "kernel allowed it,
+the model predicted EPERM/EACCES" findings -- are model defects. The guest runs
+as root (`/bin/sysexec 0`), and the model had already gone astray earlier in the
+same run; all three carry `[model state differs from here on]` in the detail.
+
+## 1l. Model defects already fixed
+
+`mknodat` did not validate the `S_IFMT` field and created a node for any mode.
+Linux accepts only `S_IFREG`, `S_IFIFO`, `S_IFSOCK` and the two device types,
+treats an absent type as `S_IFREG`, and answers `EINVAL` for `S_IFLNK` and for
+`0o110000`. The run reaches `0o110000` by mutating the mode word, so the model
+built a file the kernel never created and L3 reported it as a missing path.
+Fixed.
+
+`readv:0:22` was an engine defect: a buffer argument was re-pointed at a string
+variable, turning the call into `readv(fd, <address of "d1/a_rw">, 64)`. Buffer
+indices now filter out `T_STRING`. Fixed in the engine, confirmed gone, and not
+seen in any run since.
+
+## 1m. The fallocate case, end to end
+
+Loop-mounting `seed_ext2_v2.img` and calling `fallocate` on real Linux as root,
+then issuing the same calls in the guest against the same ext2 image on the same
+one descriptor:
+
+| mode | Asterinas | Linux |
+|---|---|---|
+| `0` (plain allocate) | **`0`, success** | `EOPNOTSUPP` (95) |
+| `1` `KEEP_SIZE` | `EOPNOTSUPP` | `EOPNOTSUPP` |
+| `2` `PUNCH_HOLE` | `EOPNOTSUPP` | `EOPNOTSUPP` |
+| `3` `PUNCH_HOLE｜KEEP_SIZE` | **`EOPNOTSUPP`** | **`0`, success** |
+| `5`, `64`, and every other mode tried | `EOPNOTSUPP` | `EOPNOTSUPP` |
+
+ext2 does not implement `fallocate`. Linux answers `EOPNOTSUPP` for every mode
+except one -- `PUNCH_HOLE|KEEP_SIZE`, which the generic path can carry out by
+punching holes in blocks that are already allocated, so it needs no allocate
+operation of its own. That is the whole shape of the bug: Asterinas has the
+answer right way round for the only two modes anyone calls, reporting success
+where Linux refuses and refusing where Linux succeeds.
+
+Reporting success without reserving anything is the serious half. A program that
+relies on preallocation to guarantee later writes cannot hit `ENOSPC` is
+silently misled; the file size is unchanged afterwards, so nothing was
+reserved.
+
+**This corrects a misdiagnosis that survived a long way into the run.** An
+earlier version described a wider bug: `EINVAL` for mode 0, and success for
+modes 5 and 64. All three were artefacts of the model, which had the arguments
+of `fallocate` in the wrong order -- it read `mode` out of the fourth slot
+instead of the second. Every "mode N returns X" claim was really "some other
+argument happened to contain N". The `EINVAL` attributed to mode 0 was the
+offset/length range check firing on a shuffled call; the successes for modes 5
+and 64 were calls where the kernel read an offset as the mode. With the order
+fixed, modes 5 and 64 agree with Linux at `EOPNOTSUPP`, and mode 0 does not
+return `EINVAL` at all.
+
+The lesson generalises past this syscall: a differential finding is only as good
+as the reference, and a reference that is itself a model needs its own control
+run. The first evidence for the bug -- `EINVAL` at `offset=2147483648` against
+`EOPNOTSUPP` at `offset=2769` -- looked exactly like `off_t` being handled as 32
+bits, and the offset sweep that ruled that out was itself run through the
+wrong-order model. The small C control compiled and run on the server's own
+Linux is what settled it.
+
+The run reached the same bug from two directions, and the findings around it are
+worth writing down together because they disagree about which thing is wrong:
+
+| dedup key | model said | guest said | what it is |
+|---|---|---|---|
+| `fallocate:0:95` | `EOPNOTSUPP` (95) | `0` | the confirmed divergence |
+| `fallocate:95:0` | `0` | `EOPNOTSUPP` (95) | the confirmed divergence, other mode |
+| `fallocate:13:22` | `EACCES` (13) | `EINVAL` (22) | the model, fixed |
+| `integrity:...` (L3) x2 | size 100 | 16384 / 11219 | retracted on re-verification |
+| `fsetxattr:9:95` | `EBADF` (9) | `EOPNOTSUPP` (95) | the model (stdio fd); the guest matches Linux |
+
+Both confirmed signatures are pinned in `canary/known-divergences.json` with the
+cases that reproduce them, so a future build that stops producing either one is
+reported rather than ignored.
+
+The second is entirely the model's and is now fixed. `sc_fallocate` used to
+answer `EACCES` for a descriptor that is not open for writing; Linux checks the
+descriptor first and answers `EBADF`. Getting this right turned out to need more
+than swapping one constant, so it was measured rather than reasoned about.
+Sweeping modes 0-63 against both an `O_RDONLY` and an `O_RDWR` descriptor on the
+seed image, as uid 1000:
+
+- **`0x04` is not a flag.** It is a reserved codepoint in this kernel's
+  `uapi/linux/falloc.h`, outside `FALLOC_FL_SUPPORTED_MASK`, so any mode
+  carrying it is rejected outright. The old model treated it as
+  `NO_MODIFY_SIZE`, and separately mistook `0x40` (`UNSHARE_RANGE`) for
+  `INSERT_RANGE`.
+- **The order of the checks is most of the behaviour.** Flag validation runs
+  *before* the `FMODE_WRITE` test, so a bad mode reports `EOPNOTSUPP` or
+  `EINVAL` even on a descriptor that was never opened for writing. 30 of the 64
+  measured modes answer `EOPNOTSUPP` purely because of which check fires first.
+- **ext2 is not unimplemented.** Of modes 0-63 on a writable descriptor exactly
+  one -- mode 3, `PUNCH_HOLE|KEEP_SIZE` -- succeeds. Punch hole keeps the size,
+  so no `fallocate` on ext2 ever moves it.
+- **A descriptor's access rights are fixed at open.** The run constantly opens a
+  file as root, then `setresuid(1000)`, then calls on the descriptor it already
+  holds. The model used to re-check the mode bits with the *current* uid and
+  answer `EACCES`; the control kernel does no such revalidation -- on a held
+  `O_RDWR` fd of a 0444 file, `fallocate`/`ftruncate`/`write`/`read`/`readdir`
+  all kept succeeding through `chmod 0000`, through `setresuid(1000)`, and
+  through both at once, while a fresh `open` in the dropped state was refused.
+  `vfs_fallocate` revalidates through `f_cred`, the credentials captured at
+  open, which runs no DAC mode-bit check. The same wrong re-check sat in
+  `ftruncate`, `read`/`write`, and `getdents64`; all five are gone, and the
+  open-path checks -- which correctly use the current uid -- are untouched and
+  still covered by the check.
+
+The fixed model reproduces all 128 measured combinations exactly, plus the
+held-fd cases; `oracle/_fallocate_check.py` runs both families and fails loudly
+if any of them regresses. The fix was held back until the run finished -- the
+oracle calls `model.py` on every run, and an edit mid-run would have made the
+findings incomparable across rounds -- and is now deployed.
+
+The `fsetxattr:9:95` finding reduced to a model defect too, and the kernel is
+right in an instructive way. The program called
+`fsetxattr(0, "d1/a_priv", ..., 4)`: fd 0 is stdin, which is open, so the call
+is not `EBADF` -- and the name has no xattr namespace prefix, and namespace
+validation answers `EOPNOTSUPP` before permission is ever consulted. Measured on
+Linux: `fsetxattr(0, "d1/a_priv")` -> `EOPNOTSUPP`; `fsetxattr(999, ...)` ->
+`EBADF`; `fsetxattr(0, "user.a_priv")` -> `EPERM`. Exactly the guest's split.
+The model does not track the stdio descriptors, so it answered `EBADF`. That
+limitation is documented rather than papered over: descriptors the program never
+opened but that happen to be valid (0/1/2) are outside its fd table.
+
+Re-replaying a frozen snapshot of 138 recorded programs against the live and the
+fixed model measures what the defect had been costing: **99 manufactured
+findings removed** (58 `fallocate:0:22`, 40 `fallocate:13:22`, 1
+`ftruncate:13:0`), all of them attributable to the wrong argument order and the
+EACCES-instead-of-EBADF rule. That re-run also *inverted* the surviving
+signature, which is the clearest evidence that the old reading was wrong: what
+had been recorded as "Linux answers `EOPNOTSUPP` where the guest answers
+`EINVAL`" is, with the order fixed, "the guest answers `0` where Linux answers
+`EOPNOTSUPP`", on a second case that the old order could not even express.
+
+## 1n. A kernel bug with no syscall in it
+
+The GPT panic was found chasing the 512-byte `ops.img` defect in §5, and it is
+the cleaner bug of the two. `parse_gpt` validates nothing, and four different
+malformed headers each panic the guest. Linux attaches all four images and
+reports "failed to read partition table" for every one.
+
+| case | trigger | Asterinas | Linux |
+|---|---|---|---|
+| D (control) | valid signature, in-range fields, **zero CRC** | boots clean | fails to read partition table |
+| A | `size_of_partition_entry = 0` | **panic: divide by zero, partition.rs:223** | fails to read partition table |
+| B | `size_of_partition_entry = 1024` | **panic: divide by zero, partition.rs:224** | fails to read partition table |
+| C | `partition_entry_lba = 0x00FFFFF0` | **panic: `InvalidArgs` unwrap, partition.rs:228** | fails to read partition table |
+| E | device is 1 sector | **panic: `InvalidArgs` unwrap, partition.rs:214** | n/a |
+
+The control row is the informative one. Linux *also* rejects the well-formed
+header, because its CRC is zero, so Linux's validation is stricter than
+Asterinas's. That is the wrong way round to be wrong. A missing CRC check
+produces a rejected disk; a missing length check produces a guest that panics
+before it runs a single syscall, on any untrusted block device.
+
+Full write-up, verbatim panics, and a three-line fix:
+`docs/issues/github_issue_gpt_partition_parse_panics.md`.
+
+## 1o. A three-way divergence on `removexattr`
+
+`removexattr:61:1` has all three disagreeing: the model expected `ENODATA` (61),
+the guest returned `EPERM` (1), and Linux returns **`0`**. The Linux answer comes
+from a measurement: ACL names are intercepted before namespace dispatch
+(`getxattr` on the same names still returns `ENODATA`), so removing an ACL that
+was never set is defined to succeed. On the same image `user.foo` -> `ENODATA`,
+`system.foo` -> `ENOTSUP` and `trusted.foo`/`security.foo` -> `EPERM` all behave
+as expected; only the ACL names miss. The model applied `getxattr` semantics to
+`removexattr`, which is half a model defect.
+
 ## 2. Withdrawn
 
 | claim | why it is gone |
@@ -813,6 +1043,58 @@ Against kernel HEAD `54f0ac2f7f56`:
 
 Not kernel defects. Recorded because each one made a case report "clean" while
 checking nothing, which is worse than a missing case.
+
+### The three defects that made the first run unusable
+
+The first full attempt aborted after 25 boots. Pinning down each of the three
+took its own experiment.
+
+**1. The workload image could be one sector long.** The engine writes the mutated
+program to `ops.img`, a second virtio block device. Sector alignment is not
+enough: Asterinas parses a GPT header at LBA 1 *before* the device reaches the
+rootfs, and `parse_gpt` unwraps the result of that read
+(`kernel/core/comps/block/src/partition.rs:214`). A mutator that drops ops can
+strip a program to 512 bytes, so the read lands past the end of the device,
+returns `InvalidArgs`, and the guest panics during device init, before `sysexec`
+runs. No `[SXBOOT]` is ever printed, so the boot scored as a 0-feature success
+and quietly diluted the corpus.
+
+Varying only the workload length, on one image:
+
+| `ops.img` | exit | console | panic | `[SXBOOT]` |
+|---|---|---|---|---|
+| 4874 B (a real program) | 33 Success | 33 KB | no | yes |
+| **512 B** | **65 Failure** | 8.6 KB | **yes** | no |
+| 4096 B | 33 Success | 32 KB | no | yes |
+
+The payload is now padded to 4 KiB, the smallest size that is both a sector
+multiple and comfortably past the two-sector minimum.
+
+**2. A panic before `[SXBOOT]` was reported as a run, not a failure.** Padding
+closes the hole that was hit, but the class is real and could recur. Any
+`Uncaught panic` before the boot marker is now returned as a launch error rather
+than a result, so the run aborts loudly instead of scoring a boot that never
+executed a syscall.
+
+**3. Every "kernel hang" in the diagnostic run was the fuzzer blocking on a
+FIFO, and it cost a third of the run.** That run recorded 5 hangs in 17
+iterations at 63 s/exec against the usual 22 s, all the same call:
+
+```
+openat(AT_FDCWD, "d2/sub/fifo2", O_RDONLY|O_LARGEFILE, 0o41750)
+```
+
+`O_RDONLY` is flags `0` and `32768 & 3 == 0`, so this is a blocking read-only
+open of the seed image's FIFO. POSIX says a FIFO opened `O_RDONLY` with no peer
+blocks until someone opens the other end, and nothing ever does. Linux blocks
+identically on the same image as the same uid, so Asterinas was correct and the
+fuzzer was wrong: a 150-second sleep charged to the kernel.
+
+The fix is one bit in both generators (`mutator.rs` and `generator.py`): force
+`O_NONBLOCK` onto every `open`, the same way `O_CREAT`/`O_EXCL` were already
+reconciled against the path it was handed. It costs nothing on a regular file or
+a directory, and the finished run recorded **0 hangs** across all 400
+iterations.
 
 The 2026-10-12 depth audit (`docs/DEPTH_PLAN.md`) added a second group: faults
 in the *input space* rather than in a case check. Each of these kept a whole
