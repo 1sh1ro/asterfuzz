@@ -12,8 +12,8 @@ changed".  A canary is written once, frozen, and re-read; its whole value is
 that the same input produces the same verdict, so a flip is information.
 
 Why these particular cases.  The 25 program cases are not random -- they are
-one per (syscall family x permission situation) cell of the matrix in
-docs/CI_ROADMAP.md, aimed at the code the changelog says moves most: the
+one per (syscall family x permission situation) cell of the permission matrix,
+aimed at the code the changelog says moves most: the
 namespace calls, the mode/flag arguments, the role switch, and xattr.  The 10
 probes are the confirmed bugs, in their minimal form, plus a control for the
 image ones -- a control that does NOT panic is what makes the other four

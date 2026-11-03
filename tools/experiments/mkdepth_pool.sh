@@ -1,5 +1,5 @@
 #!/bin/bash
-# S2 depth fixture pool (docs/DEPTH_PLAN.md §四): content-carrying images
+# S2 depth fixture pool: content-carrying images
 # that SHARE the pristine tree, so the corpus's path arguments keep resolving
 # -- the arm C lesson was that a fixture with a different tree turns most of
 # the corpus into ENOENT. Minted from the image the campaigns boot:

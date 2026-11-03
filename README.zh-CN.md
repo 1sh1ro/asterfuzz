@@ -40,10 +40,9 @@ docs/      FINDINGS_LEDGER.md 是其他所有文档指向的那份账本 —— 
 | 读什么 | 为了什么 |
 |---|---|
 | [docs/FINDINGS_LEDGER.md](docs/FINDINGS_LEDGER.md) | **从这里开始。** 每条发现、撤回了什么以及为什么 —— 其他文档指向的那份账本 |
-| [docs/DESIGN_AND_ROADMAP.md](docs/DESIGN_AND_ROADMAP.md) | oracle 为什么五层、变异设计、路线图（[英文](docs/DESIGN_AND_ROADMAP.en.md)）|
-| [docs/ORACLE_DESIGN.md](docs/ORACLE_DESIGN.md) | 判定层详解 |
+| [docs/issues/](docs/issues/) | 已提交的 issue 报告与补丁，带复现程序 |
 | [engine/README.md](engine/README.md) | Rust 引擎：调用方式、吞吐、复现一条发现 |
-| [docs/CI_ROADMAP.md](docs/CI_ROADMAP.md) | 分层 CI（l0/l1 现有，l2-nightly/l3-weekly）|
+| [tools/README.md](tools/README.md) | 工具索引：种子、蒸馏、diff 路由、canary |
 
 ## 它找到了什么
 

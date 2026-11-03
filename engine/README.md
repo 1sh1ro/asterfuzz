@@ -264,7 +264,7 @@ forgotten env var used to change what every number means:
   way, which the coverage rule alone never did.
 
 Neither is measured yet. The adjudication protocol is §1e's — n ≥ 20 paired
-instances per arm on the parallel lever — and `tools/findkeep_ab.sh` runs the
+instances per arm on the parallel lever — and `tools/experiments/findkeep_ab.sh` runs the
 one-pair smoke version of it.
 
 ## Building without network
@@ -333,7 +333,7 @@ depending on host co-tenancy, the minicov monitor readback 0.55 s, profdata
 0.28 s, the oracle bridge 0.05 s. So "resumable" alone buys less than the
 roadmap hoped, and the load-sensitive teardown is not removed by a snapshot.
 The measured plan — snapshot point, rollback proof obligations, and the
-priority order they imply — is `docs/SNAPSHOT_EXECUTOR.md`.
+priority order they imply — is not implemented here.
 
 Closing that gap needs the target to be resumable: either a QEMU fork-server
 (`libafl_qemu`'s snapshot support over QMP `snapshot-save`/`snapshot-load`), or
@@ -392,8 +392,8 @@ from the corpus entry that produced it. The `*xattr` syscalls parse and
 namespace-check the attribute name *before* resolving the path, so a missing
 path combined with a name in no namespace reports `EOPNOTSUPP` where Linux
 reports `ENOENT` — the path is never reached. Same class as the `openat` one.
-Report and patch: `../docs/github_issue_xattr_name_before_path.md` and
-`../docs/asterafl_xattr_order.patch` (verified to apply with `git apply --check`).
+Report and patch: `../docs/issues/github_issue_xattr_name_before_path.md` and
+`../docs/issues/asterafl_xattr_order.patch` (verified to apply with `git apply --check`).
 Not applied here: rebuilding the kernel is out of scope for the fuzzer.
 
 **Findings that are the oracle's fault, not the kernel's.** The run's

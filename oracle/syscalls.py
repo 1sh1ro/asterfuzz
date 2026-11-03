@@ -96,7 +96,7 @@ NR = {
     "inotify_init": 253, "inotify_add_watch": 254, "inotify_rm_watch": 255,
     "inotify_init1": 294,
     # the raw injector: numbers with no glibc wrapper, reached directly
-    # (DESIGN_AND_ROADMAP's syz_raw). ioprio_get 252 is in the dispatch table
+    # (the syz_raw escape hatch). ioprio_get 252 is in the dispatch table
     # and absent from glibc; move_mount 429 / listmount 458 are newer than
     # this box's glibc headers. The template issues them as-is.
     "ioprio_get": 252, "move_mount": 429, "listmount": 458,
@@ -396,7 +396,7 @@ _add(_sc("faccessat2", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
 _add(_sc("flock", [ArgSpec("fd", "FD_ANY"), ArgSpec("operation", "LEN")]))
 
 # syz_raw: the injector itself. Six raw register words, no type knowledge --
-# that is the point (DESIGN_AND_ROADMAP: penetrate the libc wrapper layer).
+# that is the point: it penetrates the libc wrapper layer.
 # The named families stay first-class; this is the escape hatch a mutation
 # can aim at any dispatched number with.
 _add(_sc("ioprio_get", [ArgSpec("which", "LEN"), ArgSpec("who", "LEN")]))

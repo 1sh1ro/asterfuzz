@@ -126,7 +126,7 @@ python3 -m oracle.mkseeds /home/ubuntu/asterfuzz/seed_ext2_v2.img /home/ubuntu/a
 
 **一个新确认的：** `lgetxattr:2:95`。从产出它的语料条目归约到四个系统调用。所有带路径的 `*xattr` 变体先解析并命名空间检查**属性名**，然后才解析**路径**；Linux 相反，wrapper 先解析 dentry，失败就直接返回 `ENOENT`，根本不看名字。两种顺序在几乎所有调用上结果一致，只有当路径缺失**且**名字不在已识别命名空间里才分岔——那时 Linux 说 `ENOENT`、Asterinas 说 `EOPNOTSUPP`。和 `openat` 那个同类。
 
-报告和补丁：[../docs/github_issue_xattr_name_before_path.md](../docs/github_issue_xattr_name_before_path.md) 和 [../docs/asterafl_xattr_order.patch](../docs/asterafl_xattr_order.patch)（已用 `git apply --check` 验证可应用）。这里不直接打上：重新构建内核超出了模糊测试器的范围。
+报告和补丁：[../docs/issues/github_issue_xattr_name_before_path.md](../docs/issues/github_issue_xattr_name_before_path.md) 和 [../docs/issues/asterafl_xattr_order.patch](../docs/issues/asterafl_xattr_order.patch)（已用 `git apply --check` 验证可应用）。这里不直接打上：重新构建内核超出了模糊测试器的范围。
 
 ### 模型自己的错，不是内核的
 

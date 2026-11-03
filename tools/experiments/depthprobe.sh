@@ -1,5 +1,5 @@
 #!/bin/bash
-# S0 of the depth plan (docs/DEPTH_PLAN.md §二): do the shapes the campaigns
+# S0 depth probe: do the shapes the campaigns
 # cannot assemble actually unlock ext2's deep lines?
 #
 # 12 single-boot probes x their paired images, plus one empty-program boot per

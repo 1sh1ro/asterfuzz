@@ -532,7 +532,7 @@ fn pick_flags(rng: &mut impl Rng, gate: u64, excl: Excl) -> i64 {
 /// takes (empty, 1, -1, the boundary sizes, and the directory modes).
 ///
 /// The tail of the list is the ext2 on-disk layout boundary set, added after
-/// S0 (docs/DEPTH_PLAN.md) measured what its absence cost: with nothing past
+/// a 2026-10-12 probe measured what its absence cost: with nothing past
 /// 4097 in this dictionary, no op the loop can invent ever crosses 48 KiB
 /// (12 direct blocks) or 4,243,456 B (the last single-indirect byte), so the
 /// indirect-block insert paths were unreachable by construction.

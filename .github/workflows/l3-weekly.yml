@@ -5,7 +5,7 @@ name: L3 weekly
 # the nightly. Where the nightly inherits its corpus, this one deliberately
 # starts from a *new* seed image -- the nightly corpus is optimized around the
 # structures of the seed it was born from, and a seed change is how the queue
-# escapes that local optimum (CI_ROADMAP.md stage 4).
+# escapes that local optimum.
 #
 # Dual-mode = the same cases judged twice, against the committed model and
 # against the pristine fixture replay. A divergence that appears in only one
