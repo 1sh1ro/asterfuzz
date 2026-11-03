@@ -66,7 +66,7 @@ pub struct SysTmpl {
 }
 
 /// How a flag table's bits may be combined.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Excl {
     /// Any subset. The usual case.
     Any,
@@ -79,6 +79,11 @@ pub enum Excl {
     ///
     /// A `whence` of `SEEK_SET | SEEK_END` is not two whences.
     One,
+    /// An enum: draw one of these complete values verbatim.
+    ///
+    /// A bit gate cannot express this class. `F_SETLK` is 6, and the OR of
+    /// the fcntl command table is 7, so one-bit draws would never produce it.
+    Values(Vec<u64>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -113,16 +118,18 @@ impl SysTable {
                 })
                 .collect();
             let consts = split_i64(f.get(3).copied().unwrap_or(""));
-            let gates = split_gates(f.get(4).copied().unwrap_or(""));
+            let (gates, exact) = split_gates(f.get(4).copied().unwrap_or(""));
             let excl: Vec<Excl> = f
                 .get(5)
                 .copied()
                 .unwrap_or("")
                 .split(',')
                 .filter(|x| !x.is_empty())
-                .map(|x| match x {
+                .enumerate()
+                .map(|(i, x)| match x {
                     "E" => Excl::One,
                     "L" => Excl::Low3,
+                    "V" => Excl::Values(exact.get(i).cloned().unwrap_or_default()),
                     _ => Excl::Any,
                 })
                 .collect();
@@ -161,9 +168,72 @@ fn split_i64(s: &str) -> Vec<i64> {
     s.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap_or(0)).collect()
 }
 
-fn split_gates(s: &str) -> Vec<u64> {
-    s.split(',')
-        .filter(|x| !x.is_empty())
-        .map(|x| u64::from_str_radix(x.rsplit(':').next().unwrap_or("0"), 16).unwrap_or(0))
-        .collect()
+/// Split the gate column into, per flag position, the OR of the table's
+/// values and -- for an enum position -- the exact values themselves.
+///
+/// A position reads `TABLE:hex` for flag tables or `TABLE:v1|v2|...` for
+/// enums. The OR is kept in both cases so a caller that only wants a mask
+/// still has one.
+fn split_gates(s: &str) -> (Vec<u64>, Vec<Vec<u64>>) {
+    let mut ors = Vec::new();
+    let mut exact = Vec::new();
+    for tok in s.split(',').filter(|x| !x.is_empty()) {
+        let payload = tok.rsplit(':').next().unwrap_or("0");
+        if payload.contains('|') {
+            let vals: Vec<u64> = payload
+                .split('|')
+                .map(|x| u64::from_str_radix(x, 16).unwrap_or(0))
+                .collect();
+            let mut o = 0u64;
+            for v in &vals {
+                o |= *v;
+            }
+            ors.push(o);
+            exact.push(vals);
+        } else {
+            ors.push(u64::from_str_radix(payload, 16).unwrap_or(0));
+            exact.push(Vec::new());
+        }
+    }
+    (ors, exact)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_gates_reads_masks_and_enums() {
+        let (ors, exact) = split_gates("WHENCE:0|1|2|3|4,AT_FLAGS:1f00");
+        assert_eq!(ors, vec![7, 0x1f00]);
+        assert_eq!(exact[0], vec![0, 1, 2, 3, 4]);
+        assert!(exact[1].is_empty());
+    }
+
+    #[test]
+    fn the_committed_table_keeps_enum_values() {
+        let t = SysTable::load("syscalls.txt").expect("committed table loads");
+        assert!(t.tmpls.len() > 60, "{} templates", t.tmpls.len());
+        let lseek = t.tmpls.iter().find(|x| x.name == "lseek").unwrap();
+        assert_eq!(lseek.excl[0], Excl::Values(vec![0, 1, 2, 3, 4]));
+        // F_SETLK is 6; an OR-of-bits gate over 1..7 would never produce it.
+        let fcntl = t.tmpls.iter().find(|x| x.name == "fcntl").unwrap();
+        match &fcntl.excl[0] {
+            Excl::Values(v) => assert!(v.contains(&6), "{v:?}"),
+            other => panic!("fcntl cmd is {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_enum_draw_stays_inside_its_list() {
+        use rand::{rngs::StdRng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(3);
+        let excl = Excl::Values(vec![5, 6, 7]);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            seen.insert(crate::mutator::pick_flags(&mut rng, 7, &excl));
+        }
+        assert!(seen.iter().all(|v| [5, 6, 7].contains(v)), "{seen:?}");
+        assert_eq!(seen.len(), 3, "{seen:?}");
+    }
 }

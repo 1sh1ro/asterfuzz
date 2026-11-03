@@ -1297,6 +1297,22 @@ class SysReplay:
         self._drop_fd(v)
         return E_OK
 
+    def sc_close_range(self, sc):
+        first = self._int(self._a(sc, 0))
+        last = self._int(self._a(sc, 1))
+        flags = self._int(self._a(sc, 2))
+        # CLOSE_RANGE_UNSHARE (0x2) and CLOSE_RANGE_CLOEXEC (0x4) are the
+        # only bits. With CLOEXEC the range is marked, not closed, so the
+        # descriptors stay usable for the rest of the program.
+        if flags & ~(0x2 | 0x4):
+            return E_INVAL
+        if first > last:
+            return E_INVAL
+        if not (flags & 0x4):
+            for num in [n for n in self.by_num if first <= n <= last]:
+                self._drop_fd(self.by_num[num])
+        return E_OK
+
     # ---- data ---------------------------------------------------------------
     def _rw_common(self, sc, wr: bool):
         k, fd = self._arg(self._a(sc, 0), fd=True)
@@ -1627,6 +1643,12 @@ class SysReplay:
         # refused. Measured on the control kernel against this image.
         return E_OK
 
+    def sc_getdents(self, sc):
+        # The pre-64-bit entry point. The oracle judges the errno and the
+        # tree, never the bytes the kernel wrote into the buffer, so the two
+        # layouts need no separate model.
+        return self.sc_getdents64(sc)
+
     def sc_readlinkat(self, sc):
         path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         node, e = self.t.resolve(path, follow_final=False)
@@ -1883,6 +1905,91 @@ class SysReplay:
                 return E_ACCES
         return E_OK
 
+    def sc_access(self, sc):
+        path = self._path_of(self._a(sc, 0))
+        return self._access(path, self._int(self._a(sc, 1)))
+
+    def sc_faccessat(self, sc):
+        path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
+        return self._access(path, self._int(self._a(sc, 2)))
+
+    def _access(self, path, mode):
+        # AccessMode is a bitflags over R_OK|W_OK|X_OK; any other bit is
+        # EINVAL before the path is resolved.
+        if mode & ~0x7:
+            return E_INVAL
+        e, node, _ = self._lookup(path)
+        if e:
+            return e
+        for bit, letter in ((4, "r"), (2, "w"), (1, "x")):
+            if mode & bit and not can(self.uid, node, letter):
+                return E_ACCES
+        return E_OK
+
+    def sc_chmod(self, sc):
+        path = self._path_of(self._a(sc, 0))
+        e, node, p = self._lookup(path)
+        if e:
+            return e
+        return self._chmod(node, self._int(self._a(sc, 1)), p)
+
+    # The legacy stat family. statx's model checks the lookup and ignores the
+    # returned bytes; these do the same, with the follow/no-follow choice each
+    # call makes. fstat and fstatfs take a descriptor, so the descriptor table
+    # answers first -- a closed one is EBADF.
+    def sc_stat(self, sc):
+        path = self._path_of(self._a(sc, 0))
+        e, _, _ = self._lookup(path)
+        return e
+
+    def sc_lstat(self, sc):
+        path = self._path_of(self._a(sc, 0))
+        e, _, _ = self._lookup(path, False)
+        return e
+
+    def _stat_fd(self, sc):
+        k, fd = self._arg(self._a(sc, 0), fd=True)
+        if k != "fd":
+            return E_BADF
+        if fd.kind == "char":
+            return E_OK
+        return E_OK if fd.path in self.t.nodes else E_BADF
+
+    def sc_fstat(self, sc):
+        return self._stat_fd(sc)
+
+    def sc_fstatfs(self, sc):
+        return self._stat_fd(sc)
+
+    def sc_fstatat(self, sc):
+        flags = self._int(self._a(sc, 3))
+        # The kernel validates the flag word before it looks at the path.
+        if flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH):
+            return E_INVAL
+        path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
+        e, _, _ = self._lookup(path, not (flags & AT_SYMLINK_NOFOLLOW))
+        return e
+
+    def sc_statfs(self, sc):
+        path = self._path_of(self._a(sc, 0))
+        e, _, _ = self._lookup(path)
+        return e
+
+    def sc_fadvise64(self, sc):
+        k, fd = self._arg(self._a(sc, 0), fd=True)
+        if k != "fd":
+            return E_BADF
+        off = self._int(self._a(sc, 1))
+        length = self._int(self._a(sc, 2))
+        advice = self._int(self._a(sc, 3))
+        if off < 0 or length < 0:
+            return E_INVAL
+        # Six advice values; anything else is rejected before the fd's
+        # mapping is consulted.
+        if advice < 0 or advice > 5:
+            return E_INVAL
+        return E_OK
+
     def sc_flock(self, sc):
         k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
@@ -1936,6 +2043,19 @@ class SysReplay:
     # and MASK_ADD|MASK_CREATE together is a second EINVAL. Both checks are
     # argument-validation, i.e. exactly what a program-only probe reaches.
     def sc_inotify_init(self, sc):
+        # The descriptor is real even though this model has no watch table:
+        # a later close(ret) must find it, and the number the executor writes
+        # into the return variable is the one the kernel handed out.
+        self._alloc_fd(sc.ret_index, Fd("char", None, 0, 0))
+        return E_OK
+
+    def sc_inotify_init1(self, sc):
+        # IN_NONBLOCK / IN_CLOEXEC are the only two bits; any other bit is
+        # EINVAL, checked before the descriptor is created.
+        flags = self._int(self._a(sc, 0))
+        if flags & ~(0x800 | 0x80000):
+            return E_INVAL
+        self._alloc_fd(sc.ret_index, Fd("char", None, 0, 0))
         return E_OK
 
     def sc_inotify_add_watch(self, sc):

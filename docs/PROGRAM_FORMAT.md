@@ -90,6 +90,8 @@ Python 驱动（`oracle/generator.py`）另有自己的权重，多一个角色�
 - `Buf` 位置只抽非字符串变量，否则 `readv(fd, <"d1/a_rw" 的地址>, 64)`；
 - `pick_flags` 让空集成为众数结果，避免 `renameat2` 的 `WHITEOUT` 和其它位组合成内核拒绝的形状。
 
+模板表每行六列：编号、名字、每个参数的种类、`CONST` 位置的值、每张 flag 表的 gate、以及表的组合方式。组合方式有四种：`0` 任意子集，`E` 整表互斥，`L` 低三位互斥，`V` 枚举原值。`V` 是给 `WHENCE`、`FCNTL_CMDS`、`FADVISE` 这类表用的：gate 只是一个 OR，表达不了 `F_SETLK=6` 或 `SEEK_DATA=3`，所以这一列直接带全部原值（`FCNTL_CMDS:1|2|3|4|5|6|7`），变异器从中抽一个。
+
 ## 两个信念
 
 生成器对“哪些描述符还活着”的信念在 `Program.active_fds`，由 `Generator.track()` 维护；判定侧的信念在符号模型里，独立重放同一份程序。两者分开存放：一个已经知道答案的生成器报不出分歧。

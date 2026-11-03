@@ -115,9 +115,9 @@ impl SysMutator {
                 }
                 ArgKind::Flags => {
                     let gate = t.gates.get(gi).copied().unwrap_or(0);
-                    let excl = t.excl.get(gi).copied().unwrap_or(Excl::Any);
+                    let excl = t.excl.get(gi).cloned().unwrap_or(Excl::Any);
                     gi += 1;
-                    let mut f = pick_flags(rng, gate, excl);
+                    let mut f = pick_flags(rng, gate, &excl);
                     // O_NONBLOCK is forced onto every open. The seed image
                     // carries two FIFOs (d1/fifo, d2/sub/fifo2), and a FIFO
                     // opened O_RDONLY or O_WRONLY without O_NONBLOCK blocks
@@ -457,7 +457,15 @@ impl SysMutator {
     }
 }
 
-fn pick_flags(rng: &mut impl Rng, gate: u64, excl: Excl) -> i64 {
+pub(crate) fn pick_flags(rng: &mut impl Rng, gate: u64, excl: &Excl) -> i64 {
+    // An enum draws one complete value. The bit logic below cannot produce
+    // F_SETLK (6) out of an OR of 7, nor SEEK_DATA (3) out of a whence OR.
+    if let Excl::Values(vals) = excl {
+        if vals.is_empty() {
+            return 0;
+        }
+        return vals[rng.random_range(0..vals.len())] as i64;
+    }
     if gate == 0 {
         return 0;
     }
@@ -517,6 +525,7 @@ fn pick_flags(rng: &mut impl Rng, gate: u64, excl: Excl) -> i64 {
             return v as i64;
         }
         Excl::Any => {}
+        Excl::Values(_) => return 0,
     }
     let mut chosen = all;
     // Partial Fisher-Yates: keep the first k, shuffle the rest behind them.

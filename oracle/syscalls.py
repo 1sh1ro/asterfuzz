@@ -92,6 +92,8 @@ NR = {
     "fchown": 93, "fchownat": 260, "chown": 92, "lchown": 94,
     "utimensat": 280, "futimesat": 261, "utimes": 235, "utime": 132,
     "statx": 332, "fstatat": 262, "faccessat": 269, "faccessat2": 439,
+    "stat": 4, "fstat": 5, "lstat": 6, "statfs": 137, "fstatfs": 138,
+    "access": 21, "fadvise64": 221, "close_range": 436,
     "flock": 73, "fcntl": 72, "ioctl": 16, "dup": 32, "dup3": 292,
     "inotify_init": 253, "inotify_add_watch": 254, "inotify_rm_watch": 255,
     "inotify_init1": 294,
@@ -199,6 +201,27 @@ FLOCK_TYPE = [("F_RDLCK", 1), ("F_WRLCK", 2), ("F_UNLCK", 3)]
 # The lock commands the struct-flock template draws its cmd from.
 FCNTL_LOCK_CMDS = [("F_GETLK", 5), ("F_SETLK", 6), ("F_SETLKW", 7)]
 
+# fcntl's command word (fcntl.rs: F_GETFD 1, F_SETFD 2, F_GETFL 3, F_SETFL 4,
+# F_GETLK 5, F_SETLK 6, F_SETLKW 7). One syscall, several commands:
+FCNTL_CMDS = [("F_GETFD", 1), ("F_SETFD", 2), ("F_GETFL", 3), ("F_SETFL", 4),
+              ("F_GETLK", 5), ("F_SETLK", 6), ("F_SETLKW", 7)]
+
+# close_range's flags word: two independent bits.
+CLOSE_RANGE_FLAGS = [("CLOSE_RANGE_UNSHARE", 0x2), ("CLOSE_RANGE_CLOEXEC", 0x4)]
+
+# fadvise64's advice is an enum with six values, not a bitmask: NORMAL|RANDOM
+# is not two advices, it is a number the kernel does not know.
+FADVISE = [("POSIX_FADV_NORMAL", 0), ("POSIX_FADV_RANDOM", 1),
+           ("POSIX_FADV_SEQUENTIAL", 2), ("POSIX_FADV_WILLNEED", 3),
+           ("POSIX_FADV_DONTNEED", 4), ("POSIX_FADV_NOREUSE", 5)]
+
+# inotify_init1's two independent bits.
+INOTIFY_INIT_FLAGS = [("IN_NONBLOCK", 0x800), ("IN_CLOEXEC", 0x80000)]
+
+# Tables whose entries are alternatives and must be drawn one at a time, as
+# the value itself. A bit-gate cannot express these: OR-ing two fcntl
+# commands produces a number that is no command at all.
+
 # The twelve permission bits Hydra selects over (`mode_options[12]` upstream).
 MODE_BITS = [0o4000, 0o2000, 0o1000, 0o400, 0o200, 0o100,
              0o040, 0o020, 0o010, 0o004, 0o002, 0o001]
@@ -257,7 +280,16 @@ _TABLES = {
     "INOTIFY_MASK": INOTIFY_MASK,
     "FLOCK_TYPE": FLOCK_TYPE,
     "FCNTL_LOCK_CMDS": FCNTL_LOCK_CMDS,
+    "FCNTL_CMDS": FCNTL_CMDS,
+    "CLOSE_RANGE_FLAGS": CLOSE_RANGE_FLAGS,
+    "FADVISE": FADVISE,
+    "INOTIFY_INIT_FLAGS": INOTIFY_INIT_FLAGS,
 }
+
+# Enum tables: each entry is one complete value. The mutator draws one of
+# these verbatim; combining two is meaningless, and a bitmask encoding would
+# silently drop every composite value (SEEK_DATA=3, F_SETLK=6).
+VALUE_TABLES = {"WHENCE", "FCNTL_CMDS", "FCNTL_LOCK_CMDS", "FADVISE"}
 
 
 class SyscallSpec:
@@ -364,6 +396,12 @@ _add(_sc("sendfile", [ArgSpec("out_fd", "FD_FILE"), ArgSpec("in_fd", "FD_FILE"),
 _add(_sc("getdents64", [ArgSpec("fd", "FD_DIR"), ArgSpec("dirp", "BUF"),
                         ArgSpec("count", "LEN")],
          ret="count"))
+# The pre-64-bit entry point. Same shape, different dirent layout; the model
+# treats both alike because the oracle judges the errno and the tree, not the
+# bytes the kernel wrote into the buffer.
+_add(_sc("getdents", [ArgSpec("fd", "FD_DIR"), ArgSpec("dirp", "BUF"),
+                      ArgSpec("count", "LEN")],
+         ret="count"))
 _add(_sc("readlinkat", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
                         ArgSpec("buf", "BUF"), ArgSpec("bufsiz", "LEN")],
          ret="count"))
@@ -393,6 +431,29 @@ _add(_sc("statx", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
 _add(_sc("faccessat2", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
                         ArgSpec("mode", "TABLE", table="ACCESS_MODE"),
                         ArgSpec("flags", "TABLE", table="FACCESSAT2_FLAGS")]))
+# The legacy access entry points. access(2) has no dirfd and no flags;
+# faccessat(2) has a dirfd but no flags word. They exist because a path
+# resolved against AT_FDCWD and one resolved against a live directory
+# descriptor reach different parents, and the old campaigns only ever
+# exercised the AT_FDCWD half.
+_add(_sc("access", [ArgSpec("path", "PATH"),
+                    ArgSpec("mode", "TABLE", table="ACCESS_MODE")]))
+_add(_sc("faccessat", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
+                       ArgSpec("mode", "TABLE", table="ACCESS_MODE")]))
+_add(_sc("chmod", [ArgSpec("path", "PATH"), ArgSpec("mode", "MODE")]))
+
+# The stat family. Only statx carried a template; the legacy entries take a
+# differently sized struct, so the buffer is the general one. The model
+# checks the same lookup errors statx does and does not compare the returned
+# bytes -- the oracle judges errno and the tree.
+_add(_sc("stat", [ArgSpec("path", "PATH"), ArgSpec("buf", "BUF")]))
+_add(_sc("lstat", [ArgSpec("path", "PATH"), ArgSpec("buf", "BUF")]))
+_add(_sc("fstat", [ArgSpec("fd", "FD_ANY"), ArgSpec("buf", "BUF")]))
+_add(_sc("fstatat", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
+                      ArgSpec("buf", "BUF"),
+                      ArgSpec("flags", "TABLE", table="AT_FLAGS_NO_RM")]))
+_add(_sc("statfs", [ArgSpec("path", "PATH"), ArgSpec("buf", "BUF")]))
+_add(_sc("fstatfs", [ArgSpec("fd", "FD_ANY"), ArgSpec("buf", "BUF")]))
 _add(_sc("flock", [ArgSpec("fd", "FD_ANY"), ArgSpec("operation", "LEN")]))
 
 # syz_raw: the injector itself. Six raw register words, no type knowledge --
@@ -421,24 +482,20 @@ _add(_sc("inotify_add_watch", [ArgSpec("fd", "FD_ANY"),
                               ArgSpec("mask", "TABLE", table="INOTIFY_MASK")]))
 _add(_sc("inotify_rm_watch", [ArgSpec("fd", "FD_ANY"),
                               ArgSpec("wd", "LEN")]))
-# One syscall, six commands: the wire carries (fd, cmd, arg) and the command
-# selects the handler, so each template is the same number 72 with its command
-# as a literal. The lock commands' `arg` is a POINTER to struct flock, which a
-# raw-syscall template cannot fill with bytes — so the lock templates model
-# the pointer form with a pre-declared buffer variable the program builds
-# elsewhere (fcntl_lockbuf); getlk/setlk here test the fd and cmd validation
-# path plus EFAULT, which is the entry family's own coverage, and the full
-# struct path is exercised by fcntl_lockbuf below.
-# One syscall, several commands: the wire carries (fd, cmd, arg) and the
-# command picks the handler (fcntl.rs: F_GETFD 1, F_SETFD 2, F_GETFL 3,
-# F_SETFL 4, F_GETLK 5, F_SETLK 6, F_SETLKW 7). The registry is one name per
-# number, so the template is a single `fcntl` whose cmd draws from this table;
-# the model dispatches on the command value, and a divergence names the
-# command in its detail. The lock commands' `arg` is a pointer to struct
-# flock -- the program builds those bytes in a buffer variable, which is what
-# makes the byte-level path reachable at all.
-FCNTL_CMDS = [("F_GETFD", 1), ("F_SETFD", 2), ("F_GETFL", 3), ("F_SETFL", 4),
-              ("F_GETLK", 5), ("F_SETLK", 6), ("F_SETLKW", 7)]
+_add(_sc("inotify_init1", [ArgSpec("flags", "TABLE",
+                                  table="INOTIFY_INIT_FLAGS")], ret="fd_any"))
+
+# Descriptor-range closing and readahead advice. close_range is the only
+# way a program can drop a whole span of descriptors in one call, which is
+# what makes descriptor-number reuse reachable at all; fadvise64 is the
+# page-cache hint path and is judged purely on its argument validation.
+_add(_sc("close_range", [ArgSpec("first", "LEN"), ArgSpec("last", "LEN"),
+                         ArgSpec("flags", "TABLE", table="CLOSE_RANGE_FLAGS")]))
+_add(_sc("fadvise64", [ArgSpec("fd", "FD_ANY"), ArgSpec("offset", "OFF"),
+                       ArgSpec("len", "LEN"),
+                       ArgSpec("advice", "TABLE", table="FADVISE")]))
+# The command picks the handler, and the third argument is a pointer to
+# struct flock -- the model reads l_type out of the buffer's first bytes.
 _add(_sc("fcntl", [ArgSpec("fd", "FD_ANY"),
                    ArgSpec("cmd", "TABLE", table="FCNTL_CMDS"),
                    ArgSpec("arg", "BUF")], ret="count"))

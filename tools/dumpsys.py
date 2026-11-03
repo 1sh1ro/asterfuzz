@@ -79,6 +79,14 @@ def emit_table():
             if a.kind == "CONST":
                 consts.append(str(a.value))
             elif a.kind in ("TABLE", "FLAGS"):
+                if a.table in S.VALUE_TABLES:
+                    # An enum: every entry is one complete value, and the
+                    # mutator draws one verbatim. `a|b|c` is the list.
+                    vals = [v for _, v in S._TABLES[a.table]]
+                    tables.append("%s:%s" % (
+                        a.table, "|".join("%x" % v for v in vals)))
+                    excl.append("V")
+                    continue
                 bits = 0
                 for _, v in S._TABLES.get(a.table, []):
                     bits |= v
