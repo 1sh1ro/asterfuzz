@@ -248,7 +248,11 @@ impl QemuExec {
         // guessed at in prose -- and the guess was wrong: v8 aborted with three
         // launch failures whose real stderr nobody had kept. QEMU says why in
         // its first line; there is no reason to throw that away.
-        let qerr = self.cfg.asterinas.join("qemu_stderr.log");
+        //
+        // Per workdir, next to the console: under `asterinas` it was one file
+        // shared by every instance on a box, and parallel campaigns deleted
+        // each other's copy mid-write.
+        let qerr = self.cfg.console.with_file_name("qemu_stderr.log");
         let _ = std::fs::remove_file(&qerr);
         let qerr_file = std::fs::File::create(&qerr).ok();
         let mut child = Command::new("qemu-system-x86_64")

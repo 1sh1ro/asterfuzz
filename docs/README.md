@@ -6,5 +6,6 @@
 | [PROGRAM_FORMAT.md](PROGRAM_FORMAT.md) | 输入程序的数据模型、`AFS1` 线格式、guest 执行、变异算子与类型门 |
 | [ORACLE.md](ORACLE.md) | 五层判定：每层的证据、门控条件、去重键 |
 | [CI.md](CI.md) | L0–L3 四层 CI、canary 的三方判定、草稿流程 |
+| [LONGRUN.md](LONGRUN.md) | 长时间 campaign：实例工作目录、sbatch 模板、启动失败处理 |
 
 代码级的调用方式见 [../engine/README.md](../engine/README.md) 与 [../tools/README.md](../tools/README.md)。
