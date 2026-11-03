@@ -372,6 +372,7 @@ def main():
     unique_dedups = set()
     booted = set()
     duplicates = 0
+    launch_fails = 0
 
     for it in range(1, args.n + 1):
         entry = corpus.sample()
@@ -428,14 +429,29 @@ def main():
         if prog_key in booted:
             duplicates += 1
             continue
-        booted.add(prog_key)
 
         ex.write_image(bytes(img_data))
         ex.write_workload(serialize(prog))
 
         t0 = time.time()
-        console, blob, timed_out = ex.boot()
+        console, blob, timed_out, launched = ex.boot()
         dur = time.time() - t0
+        if not launched:
+            # The guest never ran. A boot that produced no console output
+            # cannot be judged, and judging it reports every path in the
+            # image as missing -- in the HPCCUBE campaign a locked disk.img
+            # became dozens of L3 findings per round. The program is not
+            # marked as booted, so a later round may retry it.
+            launch_fails += 1
+            print(f"[af] LAUNCH_FAIL round {it} ({dur:.2f}s); not judged",
+                  flush=True)
+            if launch_fails >= 3:
+                raise SystemExit(
+                    "[af] FATAL: three consecutive boots produced no console "
+                    "output; the harness is broken, not the kernel")
+            continue
+        launch_fails = 0
+        booted.add(prog_key)
 
         replay = model.replay(prog, base=base_tree)
         verdict = oracle.check(console, prog, replay,

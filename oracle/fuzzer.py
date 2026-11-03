@@ -1,10 +1,23 @@
 """Executor (QEMU boot + coverage read), feedback, corpus."""
+import os
 import random
+import signal
 import subprocess
 import sys
 from pathlib import Path
 
 from . import config, ext2fmt
+
+
+def qemu_stderr_path(workdir) -> Path:
+    """Where one run keeps QEMU's stderr.
+
+    Per workdir on purpose. The path used to be
+    `config.ASTERINAS / "qemu_stderr.log"`, shared by every instance on the
+    box: five parallel campaigns deleted each other's file, and one of them
+    died with FileNotFoundError on the unlink.
+    """
+    return Path(workdir) / "qemu_stderr.log"
 
 
 class Executor:
@@ -32,6 +45,7 @@ class Executor:
         self.accel = config.ACCEL
         self.boots = 0
         self.dump_misses = 0
+        self.stderr = qemu_stderr_path(self.workdir)
         if self.minicov is not None:
             self.minicov.mkdir(parents=True, exist_ok=True)
             print(f"[af] coverage mode: minicov -> {self.minicov} "
@@ -130,12 +144,17 @@ class Executor:
         # QEMU's stderr goes to a file rather than /dev/null: a boot that
         # never starts currently reports "no console output", and QEMU says
         # why in its first line. Mirrors engine/src/executor.rs.
-        qerr = config.ASTERINAS / "qemu_stderr.log"
+        qerr = self.stderr
         if qerr.exists():
             qerr.unlink()
         with qerr.open("wb") as qf:
+            # A new session makes the shell the leader of its own process
+            # group, so `_kill_tree` can reach the `timeout` and QEMU it
+            # starts. Killing the shell alone leaves QEMU holding the write
+            # lock on disk.img, and every later round dies in 0.2 s with
+            # `Failed to get "write" lock`.
             proc = subprocess.Popen(cmd, shell=True, stdout=subprocess.DEVNULL,
-                                    stderr=qf)
+                                    stderr=qf, start_new_session=True)
         # A minicov run MUST NOT wait for QEMU to exit: the guest prints its
         # coverage marker and then HALTS (no isa-debug-exit, deliberately),
         # so the process lives on and `subprocess.run` would call every
@@ -152,7 +171,7 @@ class Executor:
                 if "#### Coverage:" in text or "Uncaught panic" in text:
                     break
             if _t.time() >= deadline:
-                proc.kill()
+                self._kill_tree(proc)
                 proc.wait()
                 timed_out = True
                 break
@@ -177,7 +196,7 @@ class Executor:
             try:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                self._kill_tree(proc)
                 proc.wait()
         else:
             proc.wait()
@@ -195,7 +214,31 @@ class Executor:
             print(f"[af] WARNING: qemu produced no console output "
                   f"(exit {proc.returncode}, {_t.time() - t0:.2f}s): {why}",
                   flush=True)
-        return console, blob, timed_out
+        # No console output means the boot never ran the guest: QEMU refused
+        # to start, the image was locked, or the guest died before its first
+        # write. Judging it produces "every path is missing" for every path
+        # in the image -- in the HPCCUBE campaign that turned a locked
+        # disk.img into dozens of L3 findings per round.
+        launched = bool(console.strip())
+        return console, blob, timed_out, launched
+
+    @staticmethod
+    def _kill_tree(proc):
+        """Kill the boot and everything under it.
+
+        `cmd` runs under `sh -c 'cd ... && timeout N qemu'`, so the direct
+        child is a shell. Killing only it leaves `timeout` and QEMU alive;
+        QEMU keeps the write lock on disk.img, and every later round dies in
+        0.2 s with `Failed to get "write" lock`. `start_new_session=True`
+        makes the shell a process-group leader, so one killpg reaches all of
+        it.
+        """
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (AttributeError, ProcessLookupError, PermissionError, OSError):
+            # Windows has no process groups and no getpgid; a plain kill is
+            # the best available answer there.
+            proc.kill()
 
     def _dump_minicov(self, console: str):
         """Read the minicov blob out of a guest that announced it and halted.
