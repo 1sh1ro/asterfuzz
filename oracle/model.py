@@ -796,12 +796,13 @@ class SysReplay:
             if part == "..":
                 if not parts:
                     continue          # '..' at the mount root stays at the root
-                cur = "/".join(parts)
-                node = self.t.nodes.get(cur)
+                cur = self.t.final_path("/".join(parts))
+                node = self.t.nodes.get(canon(cur))
                 if node is None:
                     return E_NOENT
                 if node["type"] != "dir":
                     return E_NOTDIR
+                parts = canon(cur).split("/") if canon(cur) else []
                 parts.pop()
             else:
                 parts.append(part)
@@ -1210,6 +1211,15 @@ class SysReplay:
         # there, and every such call was reported as a divergence.
         if want_dir and (flags & O_CREAT):
             return E_INVAL
+        # O_PATH (0x200000) does not open the file at all: no permission check
+        # on the inode beyond the parent's search right, no access-mode bits
+        # consulted. O_TRUNC with it is ignored, not applied (measured on
+        # 5.15: openat(0600 root file, O_PATH) answers 0, and O_PATH|O_TRUNC
+        # answers 0 with the size untouched). The old code fell through to the
+        # ordinary access-mode checks and answered EACCES for any 0600 file --
+        # a divergence invented entirely here.
+        if flags & 0o10000000:
+            return self._open_ret(sc, Fd("path", p, flags, 0))
         p = self.t.final_path(path, follow)
         # O_NOFOLLOW on a symlink is ELOOP, not the answer to whatever the
         # link points at.  Resolving without the flag read the target and
@@ -1298,8 +1308,12 @@ class SysReplay:
         return E_OK
 
     def sc_close_range(self, sc):
-        first = self._int(self._a(sc, 0))
-        last = self._int(self._a(sc, 1))
+        # The bounds are unsigned ints on Linux: close_range(0, ~0ULL) is the
+        # "close everything" idiom and answers 0. Reading the wire word as
+        # signed made UINT64_MAX come back as -1 and the first>last check
+        # answer EINVAL for the one call Linux always succeeds on.
+        first = self._int(self._a(sc, 0)) & ((1 << 64) - 1)
+        last = self._int(self._a(sc, 1)) & ((1 << 64) - 1)
         flags = self._int(self._a(sc, 2))
         # CLOSE_RANGE_UNSHARE (0x2) and CLOSE_RANGE_CLOEXEC (0x4) are the
         # only bits. With CLOEXEC the range is marked, not closed, so the
@@ -1309,7 +1323,8 @@ class SysReplay:
         if first > last:
             return E_INVAL
         if not (flags & 0x4):
-            for num in [n for n in self.by_num if first <= n <= last]:
+            for num in [n for n in self.by_num
+                        if first <= n <= min(last, (1 << 32) - 1)]:
                 self._drop_fd(self.by_num[num])
         return E_OK
 
@@ -1444,11 +1459,19 @@ class SysReplay:
         node = self.t.nodes.get(fd.path)
         if node is None:
             return E_BADF
-        # Linux tests FMODE_LSEEK before it reads whence: a fifo, a socket or
-        # a directory is ESPIPE whatever the offset is. The fd-variant of this
-        # used to be invisible because every fifo fd was booked as "file".
-        if node["type"] != "file":
+        # Linux tests FMODE_LSEEK before it reads whence: a fifo or a socket is
+        # ESPIPE whatever the offset is. The fd-variant of this used to be
+        # invisible because every fifo fd was booked as "file".
+        if node["type"] in ("fifo", "sock"):
             return E_ESPIPE
+        # A directory descriptor IS seekable on Linux (lseek(dirfd, 0, SEEK_SET)
+        # answers 0; measured on 5.15). The old blanket "not a file -> ESPIPE"
+        # manufactured a divergence on every directory lseek.
+        if node["type"] == "dir":
+            _, whence = self._int(self._a(sc, 1)), self._int(self._a(sc, 2))
+            if whence not in (0, 1, 2):
+                return E_INVAL
+            return E_OK
         off, whence = self._int(self._a(sc, 1)), self._int(self._a(sc, 2))
         if whence in (SEEK_DATA, SEEK_HOLE):
             # Neither is implemented by ext2; Linux answers ENXIO for a whole
