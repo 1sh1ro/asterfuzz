@@ -365,8 +365,8 @@ def main():
                          "matrix_div,integrity,dur_s,hung,fixture,image_dirty,"
                          "l2_skipped,n_syscalls,ops_run,labels,verdict\n")
 
-    print(f"[af] start n={args.n} cov={'minicov' if use_cov and config.MINICOV else 'blind'} "
-          f"accel={config.ACCEL} seed={args.seed} "
+    print(f"[af] start n={args.n} cov={ex.cov.name} "
+          f"accel={ex.accel} seed={args.seed} "
           f"seed_ops={len(seed_prog.syscalls)}", flush=True)
     total_findings = 0
     unique_dedups = set()
@@ -434,7 +434,7 @@ def main():
         ex.write_workload(serialize(prog))
 
         t0 = time.time()
-        console, blob, timed_out, launched = ex.boot()
+        console, feats, timed_out, launched = ex.boot()
         dur = time.time() - t0
         if not launched:
             # The guest never ran. A boot that produced no console output
@@ -460,7 +460,7 @@ def main():
                                timed_out=timed_out,
                                base_image=bytes(img_data),
                                post_image=config.TARGET_IMAGE.read_bytes())
-        new_feats = feedback.absorb(blob)
+        new_feats = feedback.absorb(feats)
 
         # A crash's evidence is the console and the pair it ran on, and both
         # are otherwise overwritten by the next round: the boot that panicked

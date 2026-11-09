@@ -3,10 +3,9 @@ import os
 import random
 import signal
 import subprocess
-import sys
 from pathlib import Path
 
-from . import config, ext2fmt
+from . import config, coverage, ext2fmt
 
 
 def qemu_stderr_path(workdir) -> Path:
@@ -21,16 +20,14 @@ def qemu_stderr_path(workdir) -> Path:
 
 
 class Executor:
-    """Writes (image, workload), boots QEMU, returns console + minicov blob.
+    """Writes (image, workload), boots QEMU, returns console + features.
 
-    Coverage is the kernel's own minicov instrumentation, the same mechanism
-    the Rust engine uses (engine/src/executor.rs): the coverage build prints
-    `#### Coverage: <vaddr> <len>` on its way out and then HALTS -- no
-    isa-debug-exit, whose whole job would be to end the QEMU before the
-    monitor could be used -- and this side asks the HMP monitor to memsave
-    those bytes. With ASTERFUZZ_MINICOV unset there is no blob to fetch, the
-    boot takes the debug-exit device instead, and the run is blind: said in
-    one line, exactly like the engine.
+    Which coverage mechanism produces the features is decided once, by
+    `coverage.select()`: the guest's own minicov profile (accelerator
+    agnostic, KVM preferred) or the QEMU TCG plugin's edge bitmap (TCG only,
+    the fallback on hosts without /dev/kvm). The boot loop below is shared --
+    the backend only contributes its QEMU arguments and the way it harvests
+    the result, which is what keeps one search loop over two engines.
 
     Guest disks: vda = target ext2 image (mounted at /mnt),
                  vdb = workload blob (executed by init).
@@ -39,31 +36,26 @@ class Executor:
     def __init__(self, use_cov: bool = True):
         self.workdir = config.WORKDIR
         self.workdir.mkdir(parents=True, exist_ok=True)
-        # Blind on request, or because the minicov dir is not configured --
-        # both are stated in one line, the way the engine states it.
-        self.minicov = config.MINICOV if use_cov else None
+        self.cov = coverage.select(use_cov)
+        self.cov.prepare(self.workdir)
         self.accel = config.ACCEL
+        # A backend that cannot run under the configured accelerator forces
+        # it rather than producing an empty bitmap that reads as "no novelty"
+        # -- the plugin's callbacks never fire under KVM, and that failure is
+        # silent everywhere else.
+        if self.cov.requires_accel and self.accel != self.cov.requires_accel:
+            print(f"[af] coverage backend {self.cov.name} requires "
+                  f"-accel {self.cov.requires_accel}; overriding "
+                  f"ASTERFUZZ_ACCEL={self.accel}", flush=True)
+            self.accel = self.cov.requires_accel
         self.boots = 0
-        self.dump_misses = 0
         self.stderr = qemu_stderr_path(self.workdir)
-        if self.minicov is not None:
-            self.minicov.mkdir(parents=True, exist_ok=True)
-            print(f"[af] coverage mode: minicov -> {self.minicov} "
-                  f"(accel={self.accel})", flush=True)
-            if not config.LLVM_PROFDATA or                     not Path(config.LLVM_PROFDATA).exists():
-                raise SystemExit(
-                    f"[af] FATAL: minicov requested but llvm-profdata not "
-                    f"found at {config.LLVM_PROFDATA}; every parse would "
-                    f"fail and the run would report zero coverage.")
-            if self.accel == "kvm" and not Path("/dev/kvm").exists():
-                print("[af] WARNING: ASTERFUZZ_ACCEL=kvm but /dev/kvm is "
-                      "missing; QEMU will refuse to start. Use "
-                      "ASTERFUZZ_ACCEL=tcg to run without it, at ~4x the "
-                      "boot time -- coverage itself comes from the guest "
-                      "and works either way.", flush=True)
-        else:
-            print("[af] coverage mode: blind (ASTERFUZZ_MINICOV unset); "
-                  "no novelty will be recorded", flush=True)
+        print(f"[af] coverage mode: {self.cov.describe()} "
+              f"(accel={self.accel})", flush=True)
+        if self.accel == "kvm" and not Path("/dev/kvm").exists():
+            print("[af] WARNING: ASTERFUZZ_ACCEL=kvm but /dev/kvm is missing; "
+                  "QEMU will refuse to start. Use ASTERFUZZ_ACCEL=tcg to run "
+                  "without it, at ~4x the boot time.", flush=True)
 
     def write_image(self, data: bytes):
         config.TARGET_IMAGE.write_bytes(data)
@@ -81,46 +73,25 @@ class Executor:
         pad = (-len(data)) % 512
         wl.write_bytes(data + b"\0" * pad)
 
-    @staticmethod
-    def parse_minicov_marker(console: str):
-        """(vaddr, len) from the last `#### Coverage:` line, or None.
-
-        The guest pointer and the byte count are the only two things the dump
-        needs, and the last occurrence wins: a line that appears twice is a
-        boot that exited twice, and the second announcement is the blob that
-        is still in memory. Mirrors executor.rs parse_minicov_marker.
-        """
-        found = None
-        for line in console.splitlines():
-            rest = line.split("#### Coverage: ", 1)
-            if len(rest) != 2:
-                continue
-            toks = rest[1].split()
-            if len(toks) < 2 or not toks[0].startswith("0x"):
-                continue
-            try:
-                ln = int(toks[1])
-            except ValueError:
-                continue
-            found = (toks[0], ln)
-        return found
+    # Kept as a thin alias: callers (tests, tools) still reach this through
+    # the Executor, and the implementation is the backend's -- one copy, in
+    # oracle/coverage.py.
+    parse_minicov_marker = staticmethod(coverage.parse_minicov_marker)
 
     def boot(self):
         con = config.CONSOLE_LOG
         if con.exists():
             con.unlink()
-        if self.minicov is not None:
-            # A stale monitor socket makes QEMU refuse to start; delete it
-            # before the boot, never after, or a run that crashed inherits
-            # the previous boot's socket.
-            if config.MON_SOCK.exists():
-                config.MON_SOCK.unlink()
-            monitor = f"-monitor unix:{config.MON_SOCK},server,nowait "
-            debug_exit = ""
-        else:
-            monitor = ""
-            debug_exit = "-device isa-debug-exit,iobase=0xf4,iosize=0x04 "
-        # The accelerator is configurable, like the engine's: ASTERFUZZ_ACCEL.
+        self.cov.before_boot(self.workdir)
+        # The backend owns these two: minicov needs the monitor (and must NOT
+        # have isa-debug-exit, whose job is to end QEMU before the monitor can
+        # read the blob); the plugin needs neither the monitor nor a marker,
+        # and ends the boot through debug-exit like a blind run.
+        extra = self.cov.qemu_extra(self.workdir)
+        if not self.cov.wants_debug_exit:
+            extra += ""
+        debug_exit = ("-device isa-debug-exit,iobase=0xf4,iosize=0x04 "
+                      if self.cov.wants_debug_exit else "")
         cmd = (
             f"cd {config.ASTERINAS} && "
             f"timeout {config.BOOT_TIMEOUT_S} {config.QEMU} "
@@ -128,7 +99,7 @@ class Executor:
             f"-cpu {config.CPU} -smp 1 -m 1G --no-reboot "
             f"-machine q35,kernel-irqchip=split -accel {self.accel} "
             f"-serial file:{con} -display none "
-            f"{monitor}{debug_exit}"
+            f"{extra}{debug_exit}"
             f"-device virtio-blk-pci,bus=pcie.0,addr=0x6,drive=x0,serial=vfz,"
             f"disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1,"
             f"request-merging=off,backend_defaults=off,discard=off,"
@@ -161,14 +132,15 @@ class Executor:
         # successful coverage boot a 150 s hang. Poll instead, exactly as the
         # engine's wait_with_timeout(console_probe) does: the marker (or a
         # panic) is the signal that the run is over, and it is not a timeout.
+        # Backends that end with debug-exit simply keep polling until the
+        # process is gone.
         deadline = t0 + config.BOOT_TIMEOUT_S
         timed_out = False
         while True:
             if proc.poll() is not None:
                 break
-            if self.minicov is not None and con.exists():
-                text = con.read_text(errors="replace")
-                if "#### Coverage:" in text or "Uncaught panic" in text:
+            if self.cov.wants_marker_poll and con.exists():
+                if self.cov.finished(con.read_text(errors="replace")):
                     break
             if _t.time() >= deadline:
                 self._kill_tree(proc)
@@ -177,20 +149,8 @@ class Executor:
                 break
             _t.sleep(0.1)
         console = con.read_text(errors="replace") if con.exists() else ""
-        blob = None
-        if self.minicov is not None:
-            self.boots += 1
-            blob = self._dump_minicov(console)
-            if blob is not None:
-                self.dump_misses = 0
-            else:
-                self.dump_misses += 1
-                # Loud on the first few, then counted. A boot that crashed
-                # before system exit legitimately has no blob.
-                if self.dump_misses <= 5:
-                    print(f"[af] WARNING: boot {self.boots} produced no "
-                          f"coverage blob ({self.dump_misses} so far)",
-                          flush=True)
+        feats = self.cov.harvest(console, self.workdir)
+        if not self.cov.wants_debug_exit:
             # The dump's `quit` should end the process; give it a moment,
             # then force it, so the next boot is not blocked by this one.
             try:
@@ -220,7 +180,7 @@ class Executor:
         # in the image -- in the HPCCUBE campaign that turned a locked
         # disk.img into dozens of L3 findings per round.
         launched = bool(console.strip())
-        return console, blob, timed_out, launched
+        return console, feats, timed_out, launched
 
     @staticmethod
     def _kill_tree(proc):
@@ -240,112 +200,41 @@ class Executor:
             # the best available answer there.
             proc.kill()
 
-    def _dump_minicov(self, console: str):
-        """Read the minicov blob out of a guest that announced it and halted.
-
-        The monitor is the only handle on guest memory that outlives the
-        guest: find the announcement, ask the monitor to stop the machine and
-        write those bytes out, then ask it to quit. A boot with no marker (a
-        crash before exit, a kill) has no blob and no dump -- that is a
-        correct answer, not a failure.
-        """
-        if self.minicov is None:
-            return None
-        marker = self.parse_minicov_marker(console)
-        if marker is None:
-            return None
-        vaddr, length = marker
-        out = self.minicov / f"{self.boots}.raw"
-        if out.exists():
-            out.unlink()
-        if not monitor_memsave(config.MON_SOCK, vaddr, length, out):
-            return None
-        return out if out.exists() else None
-
-
-def monitor_memsave(sock: Path, vaddr: str, length: int, out: Path) -> bool:
-    """Speak stop / memsave / quit to the HMP monitor socket.
-
-    The monitor echoes each command and a prompt, so a short read per command
-    is enough to know it was accepted; the dump itself is synchronous, so by
-    the time `memsave` answers the file is complete. A socket that never
-    appears means QEMU died before the monitor came up.
-    """
-    import socket
-    import time
-    deadline = time.time() + 5
-    while not sock.exists() and time.time() < deadline:
-        time.sleep(0.05)
-    if not sock.exists():
-        print("[af] WARNING: monitor socket never appeared; no blob",
-              flush=True)
-        return False
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(30)
-            s.connect(str(sock))
-            time.sleep(0.2)
-            s.sendall(b"stop\n")
-            time.sleep(0.3)
-            s.recv(4096)
-            s.sendall(f'memsave {vaddr} {length} "{out}"\n'.encode())
-            time.sleep(1.5)
-            s.recv(4096)
-            s.sendall(b"quit\n")
-            time.sleep(0.3)
-    except OSError as e:
-        print(f"[af] WARNING: monitor memsave failed: {e}", flush=True)
-        return False
-    return out.exists() and out.stat().st_size == length
+# minicov's blob plumbing (marker parse, HMP memsave, blob -> features) lives
+# in oracle/coverage.py now: both backends live there, so neither the boot
+# loop nor this module needs to know which one is in use.
 
 
 class Feedback:
     """Feature feedback: novelty against the cumulative seen set.
 
-    Features come from the minicov blob through `tools/blobfeatures.py` mode
-    `all` (function-entry buckets + region buckets, AFL's count_class_lookup8
-    quantisation) -- the exact rule the Rust engine's parse_profraw_features
-    applies, imported rather than reimplemented so the two mechanisms cannot
-    drift apart. Reuse is the point: if the two sides disagreed, "the same
-    program reports the same count" would be the first thing to stop being
-    checkable.
+    The backend hands over a set of stable feature strings; this class only
+    counts the ones it has not seen. That is deliberately the whole contract:
+    minicov emits `fn:`/`eb:`/`rb:` strings (from tools/blobfeatures.py, the
+    reference implementation the Rust engine also follows) and the TCG plugin
+    emits `e:<slot>` ids, and a run uses exactly one of those vocabularies --
+    `coverage.select()` guarantees it, so a novelty count is never taken over
+    a union of two unrelated naming schemes.
     """
 
     def __init__(self):
         self.seen = set()
 
-    def absorb(self, blob: str | None) -> int:
-        """Count one blob's features that are new to the run.
+    def absorb(self, features) -> int:
+        """Count the features of one boot that are new to the run.
 
-        `blob` is the profraw path this boot dumped, or None for a blind or
-        blob-less round -- both legal answers, both worth zero. The ids are
-        exactly the strings blobfeatures mode `all` prints (fn:/eb:/rb:), so
-        one is stable across processes and matches a queue entry's .feats
-        file line for line.
+        `features` is the set the backend harvested, empty for a blind run, a
+        blob-less boot or a crash before system exit -- all legal answers,
+        all worth zero.
         """
-        if not blob:
+        if not features:
             return 0
         new = 0
-        for f in features_of_blob(blob):
+        for f in features:
             if f not in self.seen:
                 self.seen.add(f)
                 new += 1
         return new
-
-
-def features_of_blob(blob: str | None) -> set:
-    """One blob -> the set of feature strings blobfeatures mode `all` emits.
-
-    Imported from tools/blobfeatures.py rather than reimplemented: that
-    script is the reference implementation of the quantisation the engine
-    uses (engine/src/main.rs parse_profraw_features names it as its Python
-    counterpart). A second copy would be two mechanisms wearing one name.
-    """
-    if not blob:
-        return set()
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-    import blobfeatures
-    return blobfeatures.features(blob, "all")
 
 
 def sidecar_havoc(img: bytes, rng) -> bytes | None:

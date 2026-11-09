@@ -51,7 +51,12 @@ Rust 侧只管搜索：下一轮跑哪个父代、怎么变异、保留谁。Pyt
 
 ## 覆盖率
 
-覆盖率来自 guest 内建 minicov（内核用 LLVM source-based coverage 构建），不经过 QEMU 的 TCG 插件 —— 插件在 KVM 下从不触发，那条路径已经删除。
+覆盖率有**两个后端、一套接口**，每轮启动时择一（默认 `ASTERFUZZ_COV=auto`）：
+
+- **minicov**：内核用 LLVM source-based coverage 构建，退出时打印覆盖缓冲指针；宿主用 HMP `memsave` 把字节拖出来，`llvm-profdata` 解析成函数/region 特征。计数器在 guest 内存里，所以**任何加速器都可用**；有 `/dev/kvm` 时优先用它（KVM 启动快约 35%，而 blob 采集与加速器无关）。
+- **plugin**：QEMU TCG 插件 `libcov_edge_nogate.so` 在翻译每个 TB 时把边计数写进宿主共享内存。回调只从 TCG 翻译器触发，因此**强制 `-accel tcg`**；它是没有硬件虚拟化的机器上的回退路径（那里本来也只能用 TCG）。
+
+两者交给搜索循环的东西相同——一组稳定特征字符串——所以语料准入、老化与父代规则完全共用。两者**不能混用**：`fn:`/`eb:`/`rb:`（minicov）与 `e:<slot>`（plugin）是两套无关词表，对并集做新颖度计数不构成覆盖率信号。`oracle/coverage.py` 只选其一，并在启动时打印用的是哪个。
 
 `parse_profraw_features`（`engine/src/main.rs`）把 `llvm-profdata show --all-functions --counts` 的输出变成特征：**函数入口计数**与**每个 region 计数**，各自按 AFL 的 `count_class_lookup8` 分桶。分桶在这个目标上可用，因为覆盖率是确定性的：同一个程序在同一个镜像上两次启动，特征集差异为零（含分桶，`tools/blobfeatures.py` 测过）。
 

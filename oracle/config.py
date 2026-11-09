@@ -39,17 +39,31 @@ QEMU = os.environ.get("ASTERFUZZ_QEMU", "qemu-system-x86_64")
 # whose QEMU predates that model name can fall back to "host".
 CPU = os.environ.get("ASTERFUZZ_CPU", "Icelake-Server,+x2apic,+vmx")
 
-# Coverage is the kernel's own minicov instrumentation -- the same mechanism
-# the Rust engine uses, and the ONLY one: the QEMU TCG-plugin path was deleted
-# (its callbacks never fired under KVM and the plugin is not on this host).
-# One mechanism means the Python driver and the engine report the same feature
-# count for the same program, which is the cross-check that the two really
-# are one. Every setting mirrors the engine's (engine/src/executor.rs):
-#   ACCEL      ASTERFUZZ_ACCEL      QEMU accelerator, kvm by default
-#   MON_SOCK   ASTERFUZZ_MON_SOCK    HMP socket the blob is read through
-#   MINICOV    ASTERFUZZ_MINICOV     blob dump dir; UNSET means blind
-#   LLVM_PROFDATA / LD_LIBRARY_PATH  the profraw toolchain, nightly build
-ACCEL = os.environ.get("ASTERFUZZ_ACCEL", "kvm")
+# Coverage has two backends behind one interface. They read the same kernel
+# differently, and both produce a set of stable feature strings, so the
+# search loop above them is identical:
+#
+#   minicov  guest-internal LLVM source-based coverage. The coverage build
+#            prints `#### Coverage: <vaddr> <len>` on its way out; the host
+#            drags those bytes out with HMP `memsave` and llvm-profdata turns
+#            them into function/region features. Works under any accelerator
+#            because the counters live in guest RAM, which is why it is the
+#            preferred backend whenever /dev/kvm exists (KVM boots ~35% faster
+#            than TCG and the blob path is accelerator-agnostic).
+#
+#   plugin   QEMU TCG plugin (`-plugin libcov_edge_nogate.so`) writing an edge
+#            bitmap into host shared memory. The callbacks fire only from the
+#            TCG translator, so this backend REQUIRES -accel tcg and is the
+#            fallback for hosts without hardware virtualization. Its features
+#            are edge slots (`e:<slot>`), not function/region strings, so the
+#            two backends are never mixed inside one run: `COV` picks one at
+#            start-up and `Feedback.absorb` only ever sees that kind.
+#
+# ASTERFUZZ_COV=auto (the default) prefers minicov when the kernel is a
+# coverage build and /dev/kvm is present, and falls back to the plugin when
+# the plugin library exists, and finally to blind. Set it explicitly
+# (`minicov`/`plugin`/`blind`) to pin one; the chosen backend is printed at
+# start-up so a run's coverage numbers are never ambiguous about their origin.
 MON_SOCK = Path(os.environ.get("ASTERFUZZ_MON_SOCK", str(WORKDIR / "mon.sock")))
 _minicov = os.environ.get("ASTERFUZZ_MINICOV")
 MINICOV = Path(_minicov) if _minicov else None
@@ -62,6 +76,27 @@ LD_LIBRARY_PATH = os.environ.get(
     "ASTERFUZZ_LD_LIBRARY_PATH",
     str(Path.home() / ".rustup/toolchains/"
         "nightly-2026-07-21-x86_64-unknown-linux-gnu/lib"))
+
+# TCG-plugin backend. The library and the range filter are this box's
+# artifacts, so both are environment-overridable and neither has a default
+# that pretends to exist elsewhere.
+COV_PLUGIN = _p("ASTERFUZZ_COV_PLUGIN",
+                "/home/ubuntu/qemu-plugin-cov/libcov_edge_nogate.so")
+COV_RANGES = _p("ASTERFUZZ_COV_RANGES",
+                "/home/ubuntu/hydra-asterinas/fs_ranges.txt")
+COV_SHM = _p("ASTERFUZZ_COV_SHM", "/dev/shm/asterfuzz_cov")
+# The plugin's bitmap is MAP_SIZE slots of u64 hit counts (see
+# libcov_edge_nogate.so: one u64 per edge slot). Only used to bound the read;
+# the slot set is derived from which u64s are nonzero.
+MAP_SIZE = int(os.environ.get("ASTERFUZZ_MAP_SIZE", "65536"))
+
+COV = os.environ.get("ASTERFUZZ_COV", "auto")
+# KVM presence decides the default accelerator, not the coverage backend:
+# the backend already knows whether it can run under KVM.
+_kvm = Path("/dev/kvm").exists()
+ACCEL = os.environ.get(
+    "ASTERFUZZ_ACCEL", "kvm" if (_kvm and COV != "plugin") else "tcg")
+
 
 # Hydra-asterinas inheritance: its libafl havoc sidecar (bytes -> bytes, image
 # length preserved) and its 72-image boot-survivor anomaly corpus.

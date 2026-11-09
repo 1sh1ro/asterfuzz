@@ -107,11 +107,21 @@ week gets spent guessing.
 
 ## Judgement
 
-Coverage comes from guest-internal source-based instrumentation (`minicov`):
-the kernel is built with `--coverage` and prints the coverage buffer pointer
-on normal exit or panic; the engine exports the raw profile via QEMU HMP
-Monitor `memsave` and extracts function and region features using
-`llvm-profdata` (replacing the earlier TCG plugin that never fired under KVM).
+Coverage has **two backends behind one interface**, and the choice is made
+once per run (`ASTERFUZZ_COV=auto` by default):
+
+| Backend | How it reads the kernel | Requires | Used when |
+|---|---|---|---|
+| `minicov` | the coverage build prints the coverage buffer pointer at system exit; the host drags those bytes out with HMP `memsave` and `llvm-profdata` extracts function/region features | nothing beyond `/dev/kvm` *or* TCG — the counters live in guest RAM | preferred whenever `/dev/kvm` exists, because KVM boots ~35% faster and the blob path is accelerator-agnostic |
+| `plugin` | the QEMU TCG plugin `libcov_edge_nogate.so` instruments each translation block and bumps an edge counter in host shared memory | `-accel tcg` **and** the plugin library | the fallback on hosts without hardware virtualization, where TCG is the only accelerator available anyway |
+
+Both hand the search loop the same thing — a set of stable feature strings —
+so corpus admission, ageing and the parent rule are identical across the two.
+What they must never do is mix: `fn:`/`eb:`/`rb:` (minicov) and `e:<slot>`
+(plugin) are unrelated vocabularies, and a novelty count over their union
+would not be a coverage signal. `oracle/coverage.py` selects exactly one and
+prints which at start-up.
+
 On top of that, five layers judge what the kernel *did*, not just which
 branches it took:
 
@@ -378,3 +388,13 @@ restore; the throughput ceiling and the ways past it are in `engine/README.md`.
 `_MON_SOCK`, `_LLVM_PROFDATA`, `_KERNEL_ELF`, `_LD_LIBRARY_PATH`, `_HYDRA_CORPUS`,
 `_HYDRA_MUTATOR`. `ASTERFUZZ_SKIP_BUILD=1` makes the oracle use a prebuilt ISO,
 so a box without a kernel source tree can still run campaigns.
+
+Coverage backend selection and its own knobs:
+
+| Variable | Meaning |
+|---|---|
+| `ASTERFUZZ_COV` | `auto` (default), `minicov`, `plugin`, or `blind`. `auto` prefers minicov when `/dev/kvm` and a blob dir are present, falls back to the plugin when its library exists, then to blind. A backend that cannot run under the configured accelerator forces it (`plugin` ⇒ `-accel tcg`). |
+| `ASTERFUZZ_COV_PLUGIN` | path to `libcov_edge_nogate.so` (plugin backend) |
+| `ASTERFUZZ_COV_RANGES` | range filter for the plugin, e.g. `fs_ranges.txt` |
+| `ASTERFUZZ_COV_SHM` | the plugin's shared-memory bitmap (`/dev/shm/asterfuzz_cov` by default) |
+| `ASTERFUZZ_MAP_SIZE` | slot count of that bitmap (65536 by default) |

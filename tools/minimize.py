@@ -141,7 +141,7 @@ class Runner:
         self.ex.write_image(self.image)
         self.ex.write_workload(serialize(prog))
         t0 = time.time()
-        console, _blob, timed_out = self.ex.boot()
+        console, _feats, timed_out, _launched = self.ex.boot()
         dur = time.time() - t0
         replay = model.replay(prog, base=self.base_tree)
         verdict = oracle.check(
