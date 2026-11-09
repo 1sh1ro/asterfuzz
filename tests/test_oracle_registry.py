@@ -121,7 +121,12 @@ def test_eachy_oracle_has_a_unique_dedup_namespace():
     for path in sorted(root.glob("*.py")):
         if path.name == "__init__.py":
             continue
-        src = path.read_text(encoding="utf-8")
+        # Only real source: a stray __pycache__/*.pyc would be read as text and
+        # fail to decode, which is a test-harness accident rather than a
+        # namespace clash.
+        if not path.is_file():
+            continue
+        src = path.read_text(encoding="utf-8", errors="replace")
         for m in re.finditer(r'"dedup":\s*(?:f?)"([a-z0-9-]+):', src):
             declarers.setdefault(m.group(1), set()).add(path.stem)
     clashes = {k: v for k, v in declarers.items() if len(v) > 1}
