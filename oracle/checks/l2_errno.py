@@ -1,0 +1,102 @@
+"""L2: is every errno one Linux would give?
+
+The model replays the program and derives an expected errno per call; a call
+the kernel answered differently is a finding. This is the layer that carries
+the run: every confirmed bug so far is an errno divergence.
+
+Deliberately fussy about when it may speak -- three silent cases, each of
+which would otherwise report every round:
+
+  * the model has no handler for the call (no claim to judge);
+  * the kernel answered ENOSYS (an unimplemented call is a gap, not a wrong
+    answer);
+  * a previous divergence already moved the tree, the descriptor table or the
+    uid state (`stop_at`). Every prediction after that is arithmetic on a
+    fiction, so the first divergence is kept and the cascade dropped.
+"""
+from ..model import E_NOSYS, E_PERM
+from ..base import Oracle
+
+
+# Calls whose effect is a persistent attribute of an inode rather than a
+# descriptor or a return value. A divergence in one of these desyncs the model
+# from the kernel even when the model believed it changed nothing: ext2's chmod
+# applies the new mode with no ownership check, so the model records EPERM and
+# leaves its tree alone while the kernel changes the inode. The fingerprint --
+# which only the model updates -- sees nothing, so `moved` would be false and
+# every later op would be judged against a filesystem state that no longer
+# exists.
+ATTRIBUTE_MUTATORS = frozenset({
+    "fchmod", "fchmodat", "fchmodat2", "chmod",
+    "fchown", "fchownat", "lchown", "chown",
+    "utimensat", "futimesat", "utimes", "utime",
+    "truncate", "ftruncate", "fallocate",
+    "setxattr", "lsetxattr", "fsetxattr", "removexattr", "lremovexattr",
+    "fremovexattr",
+})
+
+
+def find_divergence(r):
+    """(findings, first divergence that moved the filesystem or -1).
+
+    Split out of the oracle because `check()` needs `stop_at` to decide
+    whether the model-derived tree comparison may speak; the registry returns
+    findings only, so the caller recomputes this once.
+    """
+    model = r.model
+    if model is None:
+        return [], -1
+    enabled = model.enabled
+    stateful = model.stateful
+    expects = model.expects
+    stop_at = -1
+    findings = []
+    for i, sc in enumerate(r.ops):
+        row = r.trace[i]
+        if row is None:
+            break       # executor died before this call; nothing to judge
+        if stop_at >= 0:
+            break       # the model is no longer describing the kernel
+        if not enabled[i]:
+            continue    # no model for this syscall, so no claim to judge
+        if row["errno"] == E_NOSYS:
+            continue    # unimplemented call: a gap, not a wrong answer
+        want = expects[i]
+        if row["errno"] == want:
+            continue
+        moved = stateful[i] if i < len(stateful) else True
+        if sc.name in ATTRIBUTE_MUTATORS:
+            moved = True
+        kind = ("permission" if want == E_PERM or row["errno"] == E_PERM
+                else "errno")
+        findings.append({
+            "kind": kind, "layer": "L2",
+            "dedup": f"{sc.name}:{want}:{row['errno']}",
+            "detail": (f"op{i} {sc.name} expect errno={want} "
+                       f"got errno={row['errno']} (r={row['ret']})"
+                       + ("  [model state differs from here on]"
+                          if moved else ""))})
+        if moved:
+            stop_at = i
+    return findings, stop_at
+
+
+class ErrnoMatrixOracle(Oracle):
+    """Gated on `strict_image`: only then did the model parse the same bytes
+    the guest mounted.
+
+    On a perturbed image the parser can decline a structure the kernel still
+    sees (a directory block whose rec_len does not validate, a redirected
+    block pointer) and then silently drop a subtree, so every op touching it
+    would be reported as a divergence we manufactured ourselves.
+    """
+
+    name = "l2.errno"
+    layer = "L2"
+    kind = "errno"
+
+    def applies(self, r):
+        return r.strict_image and r.model is not None
+
+    def check(self, r):
+        return find_divergence(r)[0]
