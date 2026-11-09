@@ -347,9 +347,17 @@ def read_privilege_violations(r, euid_timeline=None):
                 f"privread /{path}: owner uid {owner}, read at euid {euid} "
                 f"returned the file's bytes ({digest[:8]}..)")
         elif owner == 0 and euid != 0:
-            violations.append(
-                f"privread /{path}: root-owned file read at euid {euid} "
-                f"returned its bytes ({digest[:8]}..)")
+            # A root-owned file is not automatically off limits: 0644 is
+            # world-readable, and a non-root read of it is exactly what the
+            # mode bits permit. Only when the others class cannot read -- no
+            # r bit for others -- does a successful non-root read mean the
+            # permission check was bypassed.
+            mode = r.mode_of(path)
+            if mode is not None and not (mode & 0o004):
+                violations.append(
+                    f"privread /{path}: root-owned file mode {mode:04o} has no "
+                    f"others-read bit, yet a read at euid {euid} returned its "
+                    f"bytes ({digest[:8]}..)")
         table.fold(sc, row, r.prog)
     return violations, checked, matched, unknown
 

@@ -139,6 +139,24 @@ class Round:
         rec = fixture.L.inode(ino) if fixture.L else None
         return None if rec is None else rec[2]
 
+    def mode_of(self, rel_path):
+        """The permission bits the fixture gives this path, or None.
+
+        The read-side invariant needs the mode, not just the owner: a
+        root-owned 0644 file is world-readable, so a non-root read of it is
+        legal. Judging on the owner alone reports every such read as an
+        escalation.
+        """
+        fixture = self.fixture
+        if fixture is None:
+            return None
+        try:
+            ino = fixture._ino_of(rel_path)
+        except (ValueError, AttributeError):
+            return None
+        rec = fixture.L.inode(ino) if fixture.L else None
+        return None if rec is None else (rec[1] & 0o7777)
+
     @property
     def owners(self) -> dict:
         """{relative path: owner uid} for every path either walk names.
