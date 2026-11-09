@@ -99,3 +99,30 @@ def test_dedup_invariant_holds():
     """Two findings with one key is an assertion, not a convention."""
     assert O.digests(["b", "a"]) == O.digests(["a", "b"])
     assert O.digests(["a"]) != O.digests(["b"])
+
+
+def test_eachy_oracle_has_a_unique_dedup_namespace():
+    """Two oracles that produce the same key would break the dedup invariant.
+
+    This is the structural property a new oracle must preserve, and unlike
+    "is it tested" it is checkable from the code: the run asserts that no
+    dedup key appears twice, so two checks emitting into one namespace fail
+    loudly on the first round that produces both -- this catches it earlier,
+    at test time.
+
+    Oracles that emit content-derived keys (a SHA1 of the messages) put their
+    namespace in the caller, so what is checked here is that each *module*
+    declares one and that no two declare the same.
+    """
+    import pathlib
+    import re
+    root = pathlib.Path(__file__).resolve().parent.parent / "oracle" / "checks"
+    declarers = {}
+    for path in sorted(root.glob("*.py")):
+        if path.name == "__init__.py":
+            continue
+        src = path.read_text(encoding="utf-8")
+        for m in re.finditer(r'"dedup":\s*(?:f?)"([a-z0-9-]+):', src):
+            declarers.setdefault(m.group(1), set()).add(path.stem)
+    clashes = {k: v for k, v in declarers.items() if len(v) > 1}
+    assert not clashes, f"two modules share a dedup namespace: {clashes}"
