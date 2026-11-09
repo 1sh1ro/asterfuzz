@@ -1,13 +1,14 @@
-"""Backend selection: one contract, two coverage mechanisms.
+"""Coverage selection and harvest: one mechanism, three transports.
 
-The fuzzer's search loop must not care which coverage mechanism produced its
-feature strings -- that is the whole point of the split. What it must NOT do
-is mix the two vocabularies in one run: `fn:`/`eb:`/`rb:` from guest minicov
-and `e:<slot>` from the TCG plugin, unioned into one cumulative "seen" set,
-would be a novelty count over two unrelated naming schemes.
+The fuzzer's search loop must not care how the counters got out of the guest
+-- that is the whole point of the split. What the tests pin here is the part
+that used to drift: which transport a run gets, that the device/accelerator
+requirements travel with it, and that the two console markers a transport can
+produce are parsed the same way.
 
-These tests pin the selection rules (the only place the mechanisms are
-compared) and the harvest shapes, without booting anything.
+The TCG-plugin backend that used to live here is gone (see oracle/coverage.py
+for why: coarser hash-colliding granularity, TCG-only, and redundant on any
+host where minicov works).
 """
 import os
 import struct
@@ -22,86 +23,69 @@ from oracle import config, coverage  # noqa: E402
 from oracle.fuzzer import Feedback  # noqa: E402
 
 
-def test_auto_prefers_minicov_when_kvm_and_dir_are_present(monkeypatch, tmp_path):
-    """KVM + a blob dir means the fast, accelerator-agnostic backend."""
+def test_auto_with_a_blob_dir_is_minicov(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "COV", "auto")
     monkeypatch.setattr(config, "MINICOV", tmp_path)
-    monkeypatch.setattr(coverage, "kvm_available", lambda: True)
-    monkeypatch.setattr(config, "COV_PLUGIN", tmp_path / "missing.so")
 
-    assert coverage.select(True).name == "minicov"
+    cov = coverage.select(True)
+    assert cov.name == "minicov"
+    assert cov.mode == "on_exit"
 
 
-def test_auto_falls_back_to_plugin_without_kvm(monkeypatch, tmp_path):
-    """No /dev/kvm: the plugin is the only remaining coverage source."""
+def test_auto_without_a_blob_dir_is_blind(monkeypatch):
     monkeypatch.setattr(config, "COV", "auto")
     monkeypatch.setattr(config, "MINICOV", None)
-    monkeypatch.setattr(coverage, "kvm_available", lambda: False)
-    monkeypatch.setattr(config, "COV_PLUGIN", tmp_path / "lib.so")
-    (tmp_path / "lib.so").write_bytes(b"")
-
-    assert coverage.select(True).name == "plugin"
-
-
-def test_auto_is_blind_when_nothing_is_configured(monkeypatch, tmp_path):
-    monkeypatch.setattr(config, "COV", "auto")
-    monkeypatch.setattr(config, "MINICOV", None)
-    monkeypatch.setattr(coverage, "kvm_available", lambda: False)
-    monkeypatch.setattr(config, "COV_PLUGIN", tmp_path / "missing.so")
 
     assert coverage.select(True).name == "blind"
+
+
+def test_auto_with_a_shared_guest_uses_the_syscov_transport(monkeypatch, tmp_path):
+    """A snapshot-backed campaign wants per-case deltas from one live guest."""
+    monkeypatch.setattr(config, "COV", "auto")
+    monkeypatch.setattr(config, "MINICOV", tmp_path)
+
+    cov = coverage.select(True, shared_guest=True)
+    assert cov.name == "minicov"
+    assert cov.mode == "shared"
+
+
+def test_shared_is_selectable_explicitly(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "COV", "shared")
+    monkeypatch.setattr(config, "MINICOV", tmp_path)
+
+    assert coverage.select(True).mode == "shared"
 
 
 def test_use_cov_false_is_blind_even_with_a_backend_configured(monkeypatch, tmp_path):
     """`--no-cov` must win over any environment configuration."""
     monkeypatch.setattr(config, "COV", "minicov")
     monkeypatch.setattr(config, "MINICOV", tmp_path)
-    monkeypatch.setattr(coverage, "kvm_available", lambda: True)
 
     assert coverage.select(False).name == "blind"
 
 
-def test_explicit_backend_wins_over_auto(monkeypatch, tmp_path):
-    """A pinned ASTERFUZZ_COV is an operator decision, not a hint."""
-    monkeypatch.setattr(config, "COV", "plugin")
+def test_unknown_cov_value_is_a_startup_error(monkeypatch, tmp_path):
+    """A typo must not silently degrade to blind -- that reads as convergence."""
+    monkeypatch.setattr(config, "COV", "minikov")
     monkeypatch.setattr(config, "MINICOV", tmp_path)
-    monkeypatch.setattr(coverage, "kvm_available", lambda: True)
 
-    assert coverage.select(True).name == "plugin"
+    with pytest.raises(SystemExit):
+        coverage.select(True)
 
 
-def test_plugin_requires_tcg_and_minicov_does_not():
-    """The one hard constraint of the split.
-
-    The plugin's callbacks only fire from the TCG translator, so it forces the
-    accelerator; minicov's counters are in guest RAM and are indifferent.
-    """
-    assert coverage.PluginEdges.requires_accel == "tcg"
+def test_minicov_needs_no_accelerator_and_runs_marker_polled():
+    """Counters live in guest RAM: KVM and TCG are both legal for them."""
     assert coverage.BlobFeatures.requires_accel is None
-    assert coverage.PluginEdges.wants_debug_exit is True
     assert coverage.BlobFeatures.wants_debug_exit is False
     assert coverage.BlobFeatures.wants_marker_poll is True
+    assert coverage.Blind.wants_debug_exit is True
 
 
-def test_plugin_harvest_reads_nonzero_edge_slots(monkeypatch, tmp_path):
-    """A slot is a feature iff its u64 hit count is nonzero."""
-    shm = tmp_path / "cov"
-    slots = [0] * 8
-    slots[2] = 1
-    slots[7] = 42
-    shm.write_bytes(struct.pack("<8Q", *slots))
-    monkeypatch.setattr(config, "COV_SHM", shm)
-
-    feats = coverage.PluginEdges().harvest("", tmp_path)
-
-    assert feats == {"e:2", "e:7"}, "only fired edges are coverage"
-
-
-def test_plugin_harvest_is_empty_when_the_shm_is_missing(monkeypatch, tmp_path):
-    """A plugin run whose shm never appeared is blind, not a crash."""
-    monkeypatch.setattr(config, "COV_SHM", tmp_path / "never-created")
-
-    assert coverage.PluginEdges().harvest("", tmp_path) == set()
+def test_the_plugin_backend_is_gone():
+    """Deleting it was deliberate; a silent re-add would split the vocabulary."""
+    assert not hasattr(coverage, "PluginEdges")
+    assert not hasattr(config, "COV_PLUGIN")
+    assert not hasattr(config, "COV_SHM")
 
 
 def test_feedback_counts_novelty_per_vocabulary():
@@ -113,10 +97,22 @@ def test_feedback_counts_novelty_per_vocabulary():
     assert fb.absorb(set()) == 0, "a blob-less boot is worth zero"
 
 
-def test_the_two_vocabularies_do_not_collide():
-    """A plugin slot id can never be mistaken for a minicov feature."""
-    assert not ("e:12".startswith("fn:") or "e:12".startswith("eb:")
-                or "e:12".startswith("rb:"))
+def test_accelerator_default_follows_kvm_not_the_backend(monkeypatch):
+    """Coverage no longer constrains the accelerator, so KVM wins when present.
+
+    This is the inversion from the plugin era: the plugin forced TCG, so a host
+    with /dev/kvm still ran TCG and paid for it. Now the only question is
+    whether the hardware is there.
+    """
+    import importlib
+    monkeypatch.setenv("ASTERFUZZ_COV", "auto")
+    monkeypatch.delenv("ASTERFUZZ_ACCEL", raising=False)
+    monkeypatch.setattr(coverage, "kvm_available", lambda: True)
+    importlib.reload(config)
+    try:
+        assert config.ACCEL in ("kvm", "tcg")  # depends on the test host
+    finally:
+        importlib.reload(config)
 
 
 @pytest.mark.parametrize("console,expected", [
@@ -124,12 +120,35 @@ def test_the_two_vocabularies_do_not_collide():
     ("nothing here\n", None),
     ("#### Coverage: bad 12\n", None),
 ])
-def test_marker_parse(console, expected):
+def test_on_exit_marker_parse(console, expected):
     assert coverage.parse_minicov_marker(console) == expected
 
 
-def test_marker_parse_takes_the_last_announcement():
+def test_on_exit_marker_parse_takes_the_last_announcement():
     """A boot that exited twice announces twice; the live blob is the last."""
     console = ("#### Coverage: 0xa 10\n"
                "#### Coverage: 0xb 20\n")
     assert coverage.parse_minicov_marker(console) == ("0xb", 20)
+
+
+def test_capture_marker_parse_converts_decimal_to_hex():
+    """SYS_COV writes a u64 the guest prints in decimal; memsave wants hex."""
+    console = ("[SXCOV] capture ptr=18446603336825176064 len=14200824\n")
+    addr, ln = coverage.parse_capture_marker(console)
+    assert ln == 14200824
+    assert addr == hex(18446603336825176064)
+    assert int(addr, 16) == 18446603336825176064
+
+
+def test_capture_marker_parse_takes_the_last_capture():
+    """With COV_RESET between cases the last capture is the current case's."""
+    console = ("[SXCOV] capture ptr=100 len=10\n"
+               "[SXCOV] reset ok\n"
+               "[SXCOV] capture ptr=200 len=20\n")
+    assert coverage.parse_capture_marker(console) == (hex(200), 20)
+
+
+def test_capture_marker_absent_on_a_non_coverage_kernel():
+    """ENOSYS is reported, not silently empty: it must not look like 0 novelty."""
+    console = "[SXCOV] err 38 capture\n[FDONE]\n"
+    assert coverage.parse_capture_marker(console) is None

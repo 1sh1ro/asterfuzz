@@ -49,7 +49,7 @@
 ## L2：每夜
 
 1. 报告继承下来的语料状态。
-2. 跑引擎，默认 500 轮。覆盖率有两个后端、调用方无感：有 `/dev/kvm` 时用 guest 内建 minicov（monitor `memsave` 导出、`llvm-profdata` 解析），否则回退到 TCG 插件（宿主共享内存里的边 bitmap）。CI 机器通常无 KVM，走的是插件路径；用哪个在启动行 `cov=` 字段里写明。
+2. 跑引擎，默认 500 轮。覆盖率来自 guest 内建 minicov（monitor `memsave` 导出、`llvm-profdata` 解析），与加速器无关：CI 机器没有 KVM 就在 TCG 下跑同一套覆盖。启动行的 `cov=` 字段写明用的是哪种传输（`minicov` 或 `shared`）。
 3. `tools/cmin.py` 用集合覆盖把长大的语料蒸馏回最小集合。
 4. 把保留下来的种子推进每夜语料。
 5. `canary.py` 对新条目判定。

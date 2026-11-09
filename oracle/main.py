@@ -108,6 +108,31 @@ echo "[FDONE]"
 /bin/busybox sleep 300
 '''
 
+# The same sequence, but the guest stays alive and hands coverage control to
+# the host: one `[SXCOV] reset` before the program, one `[SXCOV] capture`
+# after it. That turns one boot into N per-case deltas instead of one profile
+# per boot, which is what a snapshot-backed campaign needs (see
+# oracle/coverage.py: the "shared" transport).
+#
+# The guest parks in `sleep` after each capture rather than powering off: the
+# host memsaves the announced address, then either starts the next case or ends
+# the run. `[FDONE]` still marks "this case is judged", so the oracle and the
+# console slicing above are unchanged.
+INIT_SH_SHARED = INIT_SH.replace(
+    """cd /mnt
+/bin/sysexec 0""",
+    """/bin/sysexec cov reset
+cd /mnt
+/bin/sysexec 0""",
+).replace(
+    """echo "[FDONE]"
+/bin/busybox poweroff -f
+/bin/busybox sleep 300""",
+    """echo "[FDONE]"
+/bin/sysexec cov capture
+/bin/busybox sleep 300""",
+)
+
 
 def build_sysexec() -> Path:
     """Compile the guest executor and refuse to continue without it.
@@ -140,14 +165,14 @@ def build_sysexec() -> Path:
     return out
 
 
-def build_guest_iso(sysexec: Path):
+def build_guest_iso(sysexec: Path, init_sh: str = None):
     workdir = str(config.WORKDIR)
     rootfs = Path(workdir) / "rootfs"
     subprocess.run(f"rm -rf {rootfs} && mkdir -p {rootfs}/bin", shell=True,
                    check=True)
     subprocess.run(f"cp /bin/busybox {rootfs}/bin/", shell=True, check=True)
     subprocess.run(f"cp {sysexec} {rootfs}/bin/", shell=True, check=True)
-    (rootfs / "init").write_text(INIT_SH)
+    (rootfs / "init").write_text(init_sh or INIT_SH)
     os.chmod(rootfs / "init", 0o755)
     subprocess.run(f"cd {rootfs} && find . | cpio -H newc -o 2>/dev/null | "
                    f"gzip -9 > {workdir}/initramfs.cpio.gz", shell=True, check=True)
@@ -353,8 +378,12 @@ def main():
         sysexec = build_sysexec()
         if sysexec is None:
             raise SystemExit(1)
-        build_guest_iso(sysexec)
-    ex = Executor(use_cov=use_cov)
+        # The guest init and the coverage transport have to agree: the
+        # "shared" transport needs an init that drives SYS_COV and stays
+        # alive; the default one powers off after a single case.
+        shared = config.COV == "shared"
+        build_guest_iso(sysexec, INIT_SH_SHARED if shared else None)
+    ex = Executor(use_cov=use_cov, shared_guest=config.COV == "shared")
     feedback = Feedback()
     corpus = Corpus(seed_prog, seed=args.seed)
 
@@ -365,7 +394,7 @@ def main():
                          "matrix_div,integrity,dur_s,hung,fixture,image_dirty,"
                          "l2_skipped,n_syscalls,ops_run,labels,verdict\n")
 
-    print(f"[af] start n={args.n} cov={ex.cov.name} "
+    print(f"[af] start n={args.n} cov={ex.cov.describe()} "
           f"accel={ex.accel} seed={args.seed} "
           f"seed_ops={len(seed_prog.syscalls)}", flush=True)
     total_findings = 0

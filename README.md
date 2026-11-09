@@ -107,20 +107,32 @@ week gets spent guessing.
 
 ## Judgement
 
-Coverage has **two backends behind one interface**, and the choice is made
-once per run (`ASTERFUZZ_COV=auto` by default):
+Coverage is the kernel's own LLVM instrumentation (`minicov`), and nothing
+else: the kernel is built with `--coverage` and reports its counters; the host
+turns them into function/region features. **The accelerator is independent of
+coverage** — the counters live in guest RAM, so KVM and TCG measure the same
+thing, and KVM is the default purely because it boots ~35% faster.
 
-| Backend | How it reads the kernel | Requires | Used when |
-|---|---|---|---|
-| `minicov` | the coverage build prints the coverage buffer pointer at system exit; the host drags those bytes out with HMP `memsave` and `llvm-profdata` extracts function/region features | nothing beyond `/dev/kvm` *or* TCG — the counters live in guest RAM | preferred whenever `/dev/kvm` exists, because KVM boots ~35% faster and the blob path is accelerator-agnostic |
-| `plugin` | the QEMU TCG plugin `libcov_edge_nogate.so` instruments each translation block and bumps an edge counter in host shared memory | `-accel tcg` **and** the plugin library | the fallback on hosts without hardware virtualization, where TCG is the only accelerator available anyway |
+There are three ways to get the counters out, chosen once per run by
+`ASTERFUZZ_COV` and printed on the start-up line:
 
-Both hand the search loop the same thing — a set of stable feature strings —
-so corpus admission, ageing and the parent rule are identical across the two.
-What they must never do is mix: `fn:`/`eb:`/`rb:` (minicov) and `e:<slot>`
-(plugin) are unrelated vocabularies, and a novelty count over their union
-would not be a coverage signal. `oracle/coverage.py` selects exactly one and
-prints which at start-up.
+| Transport | When the profile is serialized | Use when |
+|---|---|---|
+| `auto`/`minicov` | once per boot, announced as `#### Coverage: <addr> <len>` at system exit; the host drags it out with HMP `memsave` | the default; one profile per boot |
+| `shared` | on demand, through the kernel's `SYS_COV = 1000`: `COV_RESET` before a case, `COV_CAPTURE` after it, into a **reused** buffer — so every case memsaves the same address and yields one delta | a long-running, snapshot-backed campaign: one boot, N cases, N deltas |
+| `blind` | never | `--no-cov`, or a kernel that is not a coverage build |
+
+The search loop is identical across all three: each hands `Feedback` a set of
+stable feature strings, so corpus admission, ageing and the parent rule are
+shared.
+
+> The earlier QEMU **TCG-plugin backend was deleted**, not kept as a fallback.
+> It reported a different vocabulary (`e:<slot>`) at a coarser, hash-colliding
+> granularity (716 translation blocks collapsed into 416 slots in a measured
+> run) and required `-accel tcg` — so on a host *with* `/dev/kvm` it was
+> strictly worse, and on a host *without* one minicov runs there too. Its only
+> real edge was needing no coverage-built kernel, which is a property of the
+> kernel rather than of the fuzzer.
 
 On top of that, five layers judge what the kernel *did*, not just which
 branches it took:
@@ -393,8 +405,7 @@ Coverage backend selection and its own knobs:
 
 | Variable | Meaning |
 |---|---|
-| `ASTERFUZZ_COV` | `auto` (default), `minicov`, `plugin`, or `blind`. `auto` prefers minicov when `/dev/kvm` and a blob dir are present, falls back to the plugin when its library exists, then to blind. A backend that cannot run under the configured accelerator forces it (`plugin` ⇒ `-accel tcg`). |
-| `ASTERFUZZ_COV_PLUGIN` | path to `libcov_edge_nogate.so` (plugin backend) |
-| `ASTERFUZZ_COV_RANGES` | range filter for the plugin, e.g. `fs_ranges.txt` |
-| `ASTERFUZZ_COV_SHM` | the plugin's shared-memory bitmap (`/dev/shm/asterfuzz_cov` by default) |
-| `ASTERFUZZ_MAP_SIZE` | slot count of that bitmap (65536 by default) |
+| `ASTERFUZZ_COV` | `auto` (default), `minicov`, `shared`, or `blind`. `auto` is `minicov` when `ASTERFUZZ_MINICOV` names a blob directory, else `blind`; the accelerator plays no part in it. |
+| `ASTERFUZZ_MINICOV` | blob directory for the fetched profiles; unset means no profraw is kept (and `auto` therefore goes blind) |
+| `ASTERFUZZ_MON_SOCK` | HMP monitor socket the blob is read through |
+| `ASTERFUZZ_LLVM_PROFDATA` / `_LD_LIBRARY_PATH` | the profraw toolchain |

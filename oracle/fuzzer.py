@@ -22,32 +22,24 @@ def qemu_stderr_path(workdir) -> Path:
 class Executor:
     """Writes (image, workload), boots QEMU, returns console + features.
 
-    Which coverage mechanism produces the features is decided once, by
-    `coverage.select()`: the guest's own minicov profile (accelerator
-    agnostic, KVM preferred) or the QEMU TCG plugin's edge bitmap (TCG only,
-    the fallback on hosts without /dev/kvm). The boot loop below is shared --
-    the backend only contributes its QEMU arguments and the way it harvests
-    the result, which is what keeps one search loop over two engines.
+    Coverage is the kernel's own LLVM instrumentation, in whichever transport
+    `coverage.select()` picked: `on_exit` (one profile per boot, announced on
+    the console) or `shared` (per-case deltas through SYS_COV from a guest
+    that stays alive). Both are minicov; the transport only decides when the
+    profile is serialized. The accelerator is independent of that choice --
+    the counters live in guest RAM -- and is picked from /dev/kvm presence for
+    boot speed alone.
 
     Guest disks: vda = target ext2 image (mounted at /mnt),
                  vdb = workload blob (executed by init).
     """
 
-    def __init__(self, use_cov: bool = True):
+    def __init__(self, use_cov: bool = True, shared_guest: bool = False):
         self.workdir = config.WORKDIR
         self.workdir.mkdir(parents=True, exist_ok=True)
-        self.cov = coverage.select(use_cov)
+        self.cov = coverage.select(use_cov, shared_guest=shared_guest)
         self.cov.prepare(self.workdir)
         self.accel = config.ACCEL
-        # A backend that cannot run under the configured accelerator forces
-        # it rather than producing an empty bitmap that reads as "no novelty"
-        # -- the plugin's callbacks never fire under KVM, and that failure is
-        # silent everywhere else.
-        if self.cov.requires_accel and self.accel != self.cov.requires_accel:
-            print(f"[af] coverage backend {self.cov.name} requires "
-                  f"-accel {self.cov.requires_accel}; overriding "
-                  f"ASTERFUZZ_ACCEL={self.accel}", flush=True)
-            self.accel = self.cov.requires_accel
         self.boots = 0
         self.stderr = qemu_stderr_path(self.workdir)
         print(f"[af] coverage mode: {self.cov.describe()} "
@@ -149,7 +141,19 @@ class Executor:
                 break
             _t.sleep(0.1)
         console = con.read_text(errors="replace") if con.exists() else ""
-        feats = self.cov.harvest(console, self.workdir)
+        # Which marker the guest emitted depends on the transport: `on_exit`
+        # announces `#### Coverage:` at system exit, `shared` prints
+        # `[SXCOV] capture ...` after each program. Both are harvested the
+        # same way (memsave of a guest address); only the marker differs.
+        if getattr(self.cov, "mode", None) == "shared":
+            pair = coverage.parse_capture_marker(console)
+            feats = (self.cov.harvest_ptr(pair[0], pair[1], self.workdir)
+                     if pair else set())
+            if not pair:
+                self.cov.misses += 1
+                self.cov._warn_miss()
+        else:
+            feats = self.cov.harvest(console, self.workdir)
         if not self.cov.wants_debug_exit:
             # The dump's `quit` should end the process; give it a moment,
             # then force it, so the next boot is not blocked by this one.

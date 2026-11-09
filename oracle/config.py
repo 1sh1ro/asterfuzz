@@ -39,31 +39,28 @@ QEMU = os.environ.get("ASTERFUZZ_QEMU", "qemu-system-x86_64")
 # whose QEMU predates that model name can fall back to "host".
 CPU = os.environ.get("ASTERFUZZ_CPU", "Icelake-Server,+x2apic,+vmx")
 
-# Coverage has two backends behind one interface. They read the same kernel
-# differently, and both produce a set of stable feature strings, so the
-# search loop above them is identical:
+# Coverage is the kernel's own LLVM instrumentation (minicov) and nothing else.
+# The QEMU TCG-plugin backend was deleted: it reported a different vocabulary
+# at a coarser, hash-colliding granularity, required TCG (so it was strictly
+# worse on any host with /dev/kvm), and minicov runs under TCG too -- its only
+# edge was needing no coverage-built kernel, which is a property of the kernel,
+# not of the fuzzer.
 #
-#   minicov  guest-internal LLVM source-based coverage. The coverage build
-#            prints `#### Coverage: <vaddr> <len>` on its way out; the host
-#            drags those bytes out with HMP `memsave` and llvm-profdata turns
-#            them into function/region features. Works under any accelerator
-#            because the counters live in guest RAM, which is why it is the
-#            preferred backend whenever /dev/kvm exists (KVM boots ~35% faster
-#            than TCG and the blob path is accelerator-agnostic).
+# Two ways to get the counters out, chosen by ASTERFUZZ_COV:
 #
-#   plugin   QEMU TCG plugin (`-plugin libcov_edge_nogate.so`) writing an edge
-#            bitmap into host shared memory. The callbacks fire only from the
-#            TCG translator, so this backend REQUIRES -accel tcg and is the
-#            fallback for hosts without hardware virtualization. Its features
-#            are edge slots (`e:<slot>`), not function/region strings, so the
-#            two backends are never mixed inside one run: `COV` picks one at
-#            start-up and `Feedback.absorb` only ever sees that kind.
+#   auto/minicov  the build prints `#### Coverage: <vaddr> <len>` at system
+#                 exit; the host drags those bytes out with HMP `memsave` and
+#                 llvm-profdata turns them into function/region features.
+#   shared        the guest drives `SYS_COV = 1000` (COV_RESET before a case,
+#                 COV_CAPTURE after it) so one boot yields one delta per case.
+#                 The kernel reuses its capture buffer, so the host memsaves
+#                 the same address every round. This is what a long-running,
+#                 snapshot-backed campaign wants.
+#   blind         no coverage.
 #
-# ASTERFUZZ_COV=auto (the default) prefers minicov when the kernel is a
-# coverage build and /dev/kvm is present, and falls back to the plugin when
-# the plugin library exists, and finally to blind. Set it explicitly
-# (`minicov`/`plugin`/`blind`) to pin one; the chosen backend is printed at
-# start-up so a run's coverage numbers are never ambiguous about their origin.
+# The accelerator is independent: the counters live in guest RAM, so coverage
+# means the same under KVM and TCG. KVM is the default only because it boots
+# ~35% faster; ASTERFUZZ_ACCEL overrides.
 MON_SOCK = Path(os.environ.get("ASTERFUZZ_MON_SOCK", str(WORKDIR / "mon.sock")))
 _minicov = os.environ.get("ASTERFUZZ_MINICOV")
 MINICOV = Path(_minicov) if _minicov else None
@@ -77,25 +74,9 @@ LD_LIBRARY_PATH = os.environ.get(
     str(Path.home() / ".rustup/toolchains/"
         "nightly-2026-07-21-x86_64-unknown-linux-gnu/lib"))
 
-# TCG-plugin backend. The library and the range filter are this box's
-# artifacts, so both are environment-overridable and neither has a default
-# that pretends to exist elsewhere.
-COV_PLUGIN = _p("ASTERFUZZ_COV_PLUGIN",
-                "/home/ubuntu/qemu-plugin-cov/libcov_edge_nogate.so")
-COV_RANGES = _p("ASTERFUZZ_COV_RANGES",
-                "/home/ubuntu/hydra-asterinas/fs_ranges.txt")
-COV_SHM = _p("ASTERFUZZ_COV_SHM", "/dev/shm/asterfuzz_cov")
-# The plugin's bitmap is MAP_SIZE slots of u64 hit counts (see
-# libcov_edge_nogate.so: one u64 per edge slot). Only used to bound the read;
-# the slot set is derived from which u64s are nonzero.
-MAP_SIZE = int(os.environ.get("ASTERFUZZ_MAP_SIZE", "65536"))
-
 COV = os.environ.get("ASTERFUZZ_COV", "auto")
-# KVM presence decides the default accelerator, not the coverage backend:
-# the backend already knows whether it can run under KVM.
-_kvm = Path("/dev/kvm").exists()
-ACCEL = os.environ.get(
-    "ASTERFUZZ_ACCEL", "kvm" if (_kvm and COV != "plugin") else "tcg")
+ACCEL = os.environ.get("ASTERFUZZ_ACCEL",
+                       "kvm" if Path("/dev/kvm").exists() else "tcg")
 
 
 # Hydra-asterinas inheritance: its libafl havoc sidecar (bytes -> bytes, image

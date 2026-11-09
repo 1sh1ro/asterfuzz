@@ -88,6 +88,16 @@ static long sc6(long n, long a, long b, long c, long d, long e, long f)
 #define NR_unlinkat  263
 #define NR_readlinkat 267
 #define NR_exit_group 231
+/* Fuzzer coverage control (kernel/core/src/syscall/cov.rs). A `--coverage`
+ * build normally dumps its counters once, at poweroff, which makes a
+ * coverage-guided loop pay a full boot per case. These two commands let the
+ * guest capture on demand into a REUSED buffer -- so the host can memsave the
+ * same address every round -- and zero the counters so each case is measured
+ * on its own. Without the `coverage` feature the kernel answers ENOSYS, which
+ * this executor reports once and then treats as "no coverage here". */
+#define NR_cov       1000
+#define COV_CAPTURE  0
+#define COV_RESET    1
 #define AT_FDCWD     (-100)
 #define PROT_RW      0x3
 #define MAP_PRIVATE_ANON 0x22
@@ -141,6 +151,59 @@ static void onum(long v)
 		if (olen >= (int)sizeof(obuf) - 1) oflush();
 		obuf[olen++] = tmp[--i];
 	}
+}
+
+/* Unsigned 64-bit in decimal. `onum` takes a long and is signed-shaped; the
+ * coverage capture returns a 64-bit guest address whose top bit is set on
+ * every kernel pointer, so it must not go through the signed path. */
+static void onum_u64(uint64_t v)
+{
+	char tmp[24];
+	int i = 0;
+	if (v == 0) {
+		tmp[i++] = '0';
+	} else {
+		while (v && i < 20) { tmp[i++] = (char)('0' + (v % 10)); v /= 10; }
+	}
+	while (i > 0) {
+		if (olen >= (int)sizeof(obuf) - 1) oflush();
+		obuf[olen++] = tmp[--i];
+	}
+}
+
+/* ---- coverage control ---------------------------------------------------- */
+/* Two commands the host drives: reset before a program, capture after it.
+ *
+ * COV_CAPTURE writes {ptr, len} into the buffer we hand it. The address is a
+ * KERNEL virtual address and must not be dereferenced here -- the host reads it
+ * with QEMU's HMP `memsave`, which is the only reader that can. It stays valid
+ * until the next capture, so the host must finish reading before the next case
+ * starts; that ordering is the guest's job only insofar as it does not capture
+ * twice, and `sysexec` never does.
+ *
+ * ENOSYS means the kernel has no coverage feature compiled in. Reported once,
+ * as a distinct marker, so a run on a non-coverage kernel is legible rather
+ * than silently producing zero features. */
+static uint64_t cov_pair[2];
+
+static int cov_cmd(long cmd)
+{
+	long r = sc6(NR_cov, cmd, (long)(uintptr_t)cov_pair, 0, 0, 0, 0);
+	if (r < 0) {
+		oput("[SXCOV] err "); onum(-r);
+		oput(cmd == COV_RESET ? " reset\n" : " capture\n");
+		oflush();
+		return 0;
+	}
+	if (cmd == COV_RESET) {
+		oput("[SXCOV] reset ok\n");
+	} else {
+		oput("[SXCOV] capture ptr="); onum_u64(cov_pair[0]);
+		oput(" len="); onum_u64(cov_pair[1]);
+		oput("\n");
+	}
+	oflush();
+	return 1;
 }
 
 /* ---- ABI self-check ------------------------------------------------------ */
@@ -746,10 +809,48 @@ static int run_one(const uint8_t *blob, uint32_t len, int verbose)
 	return 0;
 }
 
+/* `sysexec cov <capture|reset>`: the coverage-control entry point.
+ *
+ * Split from the program-replay path on purpose. The host drives the two
+ * commands around a program, but neither one needs the program reader, the
+ * variable table or the ABI probes -- and a reset that ran the probes would
+ * itself appear in the counters it is supposed to clear.
+ *
+ * `capture` prints `[SXCOV] capture ptr=<addr> len=<bytes>`; the address is a
+ * kernel virtual address for the host's HMP memsave, never dereferenced here.
+ */
+static int cov_main(int argc, char **argv)
+{
+	const char *what;
+	if (argc < 3) {
+		oput("[SXERR] usage: sysexec cov <capture|reset>\n");
+		oflush();
+		return 2;
+	}
+	what = argv[2];
+	if (what[0] == 'r') {
+		if (!cov_cmd(COV_RESET))
+			return 1;
+	} else if (what[0] == 'c') {
+		if (!cov_cmd(COV_CAPTURE))
+			return 1;
+	} else {
+		oput("[SXERR] unknown cov command\n");
+		oflush();
+		return 2;
+	}
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	long want = 0, fd, got = 0;
 	int verbose = 0;
+
+	if (argc >= 2 && argv[1][0] == 'c' && argv[1][1] == 'o'
+	    && argv[1][2] == 'v') {
+		return cov_main(argc, argv);
+	}
 
 	/* Emitted before anything can fail, so a boot that dies inside the
 	 * program reader still says it got this far. */
