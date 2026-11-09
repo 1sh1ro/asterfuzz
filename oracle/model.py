@@ -1743,8 +1743,20 @@ class SysReplay:
                            self._int(self._a(sc, 2)), canon(fd.path))
 
     def sc_fchownat(self, sc):
-        path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         flags = self._int(self._a(sc, 4))
+        # Only AT_SYMLINK_NOFOLLOW and AT_EMPTY_PATH are accepted words, and
+        # AT_EMPTY_PATH is legal only when the "path" argument is an fd with
+        # an empty string. A pathname plus AT_EMPTY_PATH is EINVAL before the
+        # name is even looked at (measured on 5.15:
+        # fchownat(AT_FDCWD, "d1/a_rw", ..., 0x1400) -> EINVAL, 0x100 -> OK).
+        # The old handler ignored the flag word entirely and predicted 0 for
+        # the 0x1400 shape havoc generates constantly -- 121 of 137 collected
+        # divergences in one LKL-style run.
+        if flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH):
+            return E_INVAL
+        if flags & AT_EMPTY_PATH and self._str(self._a(sc, 1)) != "":
+            return E_INVAL
+        path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         e, node, p = self._lookup(path, not (flags & AT_SYMLINK_NOFOLLOW))
         if e:
             return e
