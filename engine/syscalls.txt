@@ -1,5 +1,6 @@
 0	read	fbi			
 1	write	fbi			
+2	open	iti		O_FLAGS:1fdec3	L
 3	close	a			
 4	stat	pb			
 5	fstat	ab			
@@ -10,6 +11,8 @@
 19	readv	fbi			
 20	writev	fbi			
 21	access	pt		ACCESS_MODE:7	E
+32	dup	a			
+33	dup2	ai			
 40	sendfile	ffii			
 72	fcntl	atb		FCNTL_CMDS:1|2|3|4|5|6|7	V
 73	flock	ai			
@@ -18,13 +21,25 @@
 76	truncate	pi			
 77	ftruncate	fi			
 78	getdents	dbi			
+79	getcwd	bi			
+80	chdir	p			
+82	rename	pp			
+83	mkdir	pi			
+84	rmdir	p			
+85	creat	pi			
+86	link	pp			
+87	unlink	p			
+88	symlink	pp			
+89	readlink	pbi			
 90	chmod	pi			
 91	fchmod	ai			
 92	chown	pii			
 93	fchown	aii			
 94	lchown	pii			
+95	umask	i			
 117	setresuid	iii			
 119	setresgid	iii			
+133	mknod	ptc	0	MKNOD_MODE:b000	E
 137	statfs	pb			
 138	fstatfs	ab			
 162	sync				
@@ -60,6 +75,7 @@
 269	faccessat	Dpt		ACCESS_MODE:7	E
 280	utimensat	Dpbt		UTIME_FLAGS:1100	0
 285	fallocate	ftii		FALLOC_MODE:5f	0
+292	dup3	aii			
 294	inotify_init1	t		INOTIFY_INIT_FLAGS:80800	0
 306	syncfs	a			
 316	renameat2	Dpcpt	-100	RENAME_FLAGS:7	0

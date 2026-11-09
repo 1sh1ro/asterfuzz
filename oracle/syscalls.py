@@ -94,7 +94,8 @@ NR = {
     "statx": 332, "fstatat": 262, "faccessat": 269, "faccessat2": 439,
     "stat": 4, "fstat": 5, "lstat": 6, "statfs": 137, "fstatfs": 138,
     "access": 21, "fadvise64": 221, "close_range": 436,
-    "flock": 73, "fcntl": 72, "ioctl": 16, "dup": 32, "dup3": 292,
+    "flock": 73, "fcntl": 72, "ioctl": 16, "dup": 32, "dup2": 33,
+    "dup3": 292, "umask": 95,
     "inotify_init": 253, "inotify_add_watch": 254, "inotify_rm_watch": 255,
     "inotify_init1": 294,
     # the raw injector: numbers with no glibc wrapper, reached directly
@@ -350,6 +351,52 @@ _add(_sc("mknodat", [ArgSpec("dirfd", "CONST", value=-100),
                      ArgSpec("path", "PATH_NEW"),
                      ArgSpec("mode", "TABLE", table="MKNOD_MODE"),
                      ArgSpec("dev", "CONST", value=0)], namespace=True))
+
+# The pre-*at spellings -------------------------------------------------------
+# These are the same operations as their *at counterparts with AT_FDCWD baked
+# in, and they are reachable on the kernel (`ci/reach.json` lists every one).
+# Leaving them out of the table made them unreachable from the generator: the
+# kernel implements them, the model handles several, and nothing ever issued
+# one. That is a coverage hole, not a design choice -- the *at form and the
+# bare form have different argument counts, so a mutation that exercises one
+# never exercises the other.
+_add(_sc("open", [ArgSpec("path", "PATH_EXIST"),
+                  ArgSpec("flags", "FLAGS", table="O_FLAGS"),
+                  ArgSpec("mode", "MODE")], ret="fd_any"))
+_add(_sc("creat", [ArgSpec("path", "PATH_NEW"),
+                   ArgSpec("mode", "MODE")], ret="fd_any"))
+_add(_sc("mkdir", [ArgSpec("path", "PATH_NEW"), ArgSpec("mode", "MODE")],
+         namespace=True))
+_add(_sc("rmdir", [ArgSpec("path", "PATH")], namespace=True))
+_add(_sc("unlink", [ArgSpec("path", "PATH")], namespace=True))
+_add(_sc("rename", [ArgSpec("oldpath", "PATH"), ArgSpec("newpath", "PATH_NEW")],
+         namespace=True))
+_add(_sc("link", [ArgSpec("oldpath", "PATH"), ArgSpec("newpath", "PATH_NEW")],
+         namespace=True))
+_add(_sc("symlink", [ArgSpec("target", "PATH"), ArgSpec("newpath", "PATH_NEW")],
+         namespace=True))
+_add(_sc("readlink", [ArgSpec("path", "PATH"), ArgSpec("buf", "BUF"),
+                     ArgSpec("size", "LEN")], ret="count"))
+_add(_sc("mknod", [ArgSpec("path", "PATH_NEW"),
+                   ArgSpec("mode", "TABLE", table="MKNOD_MODE"),
+                   ArgSpec("dev", "CONST", value=0)], namespace=True))
+_add(_sc("chdir", [ArgSpec("path", "PATH")]))
+_add(_sc("getcwd", [ArgSpec("buf", "BUF"), ArgSpec("size", "LEN")],
+         ret="count"))
+_add(_sc("umask", [ArgSpec("mask", "MODE")]))
+
+# Descriptor duplication ------------------------------------------------------
+# `dup` and `dup2` have no model handler: the model tracks descriptors by
+# variable index and neither call names a variable to receive the new number,
+# so the oracle reports "no model" and skips them. They stay in the table so
+# that the kernel side of the vocabulary matches what the guest can issue -- a
+# syscall the table omits is one no program can ever produce, and the two
+# dup forms are reachable.
+_add(_sc("dup", [ArgSpec("fd", "FD_ANY")], ret="fd_any"))
+_add(_sc("dup2", [ArgSpec("oldfd", "FD_ANY"), ArgSpec("newfd", "LEN")],
+         ret="fd_any"))
+_add(_sc("dup3", [ArgSpec("oldfd", "FD_ANY"), ArgSpec("newfd", "LEN"),
+                  ArgSpec("flags", "LEN")], ret="fd_any"))
 
 # open / close ---------------------------------------------------------------
 # `ret` is what the return value means. openat's is a descriptor, and which

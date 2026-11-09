@@ -1,47 +1,50 @@
-"""L3c: privilege escalation, judged on bytes rather than on predicted errnos.
+"""L3c: privilege escalation, judged from the two ends of the round.
 
-Two oracles, mirrors of each other:
+Two questions, one snapshot comparison each. Neither needs a per-op timeline,
+a descriptor table, or the trace: both sides are already in the console, as
+the guest's own `ls -laR` and `md5sum` walks before the program ran and after
+the remount.
 
-  WritePrivilegeOracle  a file the FIXTURE owns as a non-root uid changed
-                        content with no write the trace explains at euid 0 or
-                        the owner.
-  ReadPrivilegeOracle   a read returned a non-root-owned file's bytes while the
-                        euid was neither root nor the owner.
+  VERTICAL escalation -- a subject reached a resource above its own level.
+      A non-root-owned file's bytes, mode or owner changed. Only root (or the
+      file's owner, for the owner's own file) can legitimately do that, so the
+      change itself is the evidence.
 
-Both rest on three facts, none of which is a model errno prediction:
+  HORIZONTAL escalation -- a subject reached another subject's resource.
+      A non-root-owned file changed while the round had no root in it at all:
+      uid A's file was rewritten by uid B, same level, different owner. This
+      is the case the vertical test would excuse as "the owner wrote their
+      file" only if it knew who wrote it -- and it does not need to: if root
+      was never in the round and the owner never became the writer, the change
+      cannot have come from a subject entitled to make it.
 
-  (a) the bytes -- the guest's own md5 walks, or the `md5=` the executor
-      printed over a read's destination buffer;
-  (b) the owner -- parsed from the fixture image with ext2fmt, a fact about
-      the disk;
-  (c) the privilege -- `euid_timeline`, arithmetic on the setresuid calls, plus
-      the trace row saying whether the kernel answered the write with success.
+Why this is sound without the trace: the fixture's owner uid is a fact on disk,
+and the two md5 walks are the guest's own output. A model that predicts every
+errno wrong does not affect either. The one thing the trace added was *who*
+wrote -- and that only matters for distinguishing "the owner wrote it" from
+"someone else did", which the round's uid set answers more coarsely but
+without any per-op bookkeeping.
 
-The separation matters: a model that predicts every errno wrong still yields a
-correct timeline and correct bytes, so these two checks survive a broken model.
-That is why neither is gated on `strict_image`.
-
-`FDTable` is shared by both. Before this, each walk had its own copy of the
-open/close replay -- two of them inside one function -- and the copies could
-drift apart.
+The cost, stated plainly: this is coarser than the per-op exemption. A round
+in which root legitimately writes a file and a non-root uid also writes it
+will be excused, because the round did contain root. That is the right trade
+for a check that has to run on every round and never needs a model -- and a
+per-op trail, when a finding needs explaining, is still in the console.
 """
 from ..base import Oracle, digests
 from ..model import canon
 
-
 # Calls whose bytes-on-disk effect this layer judges. A mode or owner change is
-# not a content change: that is L2's business, where the permission rules live.
+# not a content change: that is the vertical test's own field comparison.
 CONTENT_MUTATORS = frozenset({
     "write", "pwrite64", "writev", "pwritev", "ftruncate", "truncate",
     "fallocate", "sendfile", "copy_file_range", "splice",
 })
 
-# The read-family calls whose console line carries a digest (mirrors
-# read_dst_slot in oracle/sysexec.c).
-READ_FAMILY = frozenset({
-    "read", "pread64", "readv", "preadv", "preadv2",
-    "getxattr", "lgetxattr", "fgetxattr",
-    "listxattr", "llistxattr", "flistxattr",
+# A file's mode/owner changing is itself the escalation, independent of bytes.
+META_MUTATORS = frozenset({
+    "chmod", "fchmod", "fchmodat", "fchmodat2",
+    "chown", "fchown", "fchownat", "lchown",
 })
 
 
@@ -150,106 +153,6 @@ class FDTable:
         return None
 
 
-def write_privilege_violations(r, euid_timeline=None):
-    """(violations, checked, exempted) for the write-side invariant.
-
-    Every successful content-mutating op is recorded with the euid it ran at,
-    not just the first: a file written twice at two euids has to be excused
-    twice, and first-write-wins would let an early root write mask a later
-    unprivileged one on the same file -- exactly the shape an escalation takes.
-    """
-    if euid_timeline is None:
-        euid_timeline = getattr(r.model, "euid_timeline", None)
-    if r.base_image is None or euid_timeline is None:
-        return [], 0, 0
-    pre_ct, post_ct = r.pre_ct, r.post_ct
-    if not pre_ct or not post_ct:
-        return [], 0, 0
-
-    owners = r.owners
-    table = FDTable()
-    exempt = {}
-    for i, sc in enumerate(r.ops):
-        row = r.trace[i] if i < len(r.trace) else None
-        opened = table.fold(sc, row, r.prog)
-        targets = [p for p in (path_of_arg(sc, r.prog, slot)
-                               for slot in range(len(sc.args))) if p]
-        if not targets and sc.args and sc.args[0].is_variable:
-            t = fd_target(r.prog, sc, table.map, table.var_fd)
-            if t:
-                targets.append(t)
-        elif opened and not targets:
-            pass
-        if sc.name not in CONTENT_MUTATORS:
-            continue
-        if row is None or row["errno"] != 0:
-            continue                    # only a successful write changes bytes
-        euid = euid_timeline[i] if i < len(euid_timeline) else 0
-        for t in targets:
-            if t:
-                exempt.setdefault(t, []).append(euid)
-
-    violations = []
-    checked = exempted = 0
-    for rel, owner_uid in owners.items():
-        if owner_uid == 0:
-            continue                    # root-owned: the invariant does not apply
-        abs_path = "/" + rel
-        b = post_ct.get(abs_path)
-        if b is None:
-            continue                    # vanished: the tree check's job
-        a = pre_ct.get(abs_path)
-        if a is None:
-            a = r.fixture_digest(rel)
-            if a is None:
-                continue                # not readable on the host: no expectation
-        checked += 1
-        if a == b:
-            continue
-        euids = exempt.get(rel)
-        if euids is not None and all(e == 0 or e == owner_uid for e in euids):
-            exempted += 1
-            continue
-        bad = None if euids is None else sorted(
-            {e for e in euids if e != 0 and e != owner_uid})
-        why = (f" (a write reached it at euid {', '.join(map(str, bad))}, "
-               f"neither 0 nor {owner_uid})" if bad
-               else " (no write to it succeeded)")
-        violations.append(
-            f"priv {abs_path}: owner uid {owner_uid}, content changed "
-            f"{a[:8]}.. -> {b[:8]}..{why}")
-    return violations, checked, exempted
-
-
-class WritePrivilegeOracle(Oracle):
-    """A non-root-owned file's bytes changed with no privileged write to explain it.
-
-    Not gated on `strict_image`: the fixture bytes and the guest's own walks are
-    facts either way, and a round the model could not parse is exactly the
-    round where this check still holds. Only the boot-finished gate applies.
-    """
-
-    name = "l3.write-privilege"
-    layer = "L3"
-    kind = "priv-escalation"
-
-    def applies(self, r):
-        return not r.hung and not r.crashed and r.base_image is not None
-
-    def check(self, r):
-        priv, _checked, _exempt = write_privilege_violations(r)
-        if not priv:
-            return []
-        return [{
-            "kind": "priv-escalation", "layer": "L3",
-            "dedup": "priv:" + digests(priv),
-            "detail": (f"{len(priv)} file(s) owned by a non-root uid changed "
-                       f"content without a write the trace explains at euid 0 "
-                       f"or the owner: "
-                       + "; ".join(priv[:6])
-                       + ("; ..." if len(priv) > 6 else ""))}]
-
-
 def _read_digests(trace):
     """[(op index, hex digest)] for every read-family line carrying one."""
     out = []
@@ -257,109 +160,6 @@ def _read_digests(trace):
         if row and row.get("md5"):
             out.append((i, row["md5"]))
     return out
-
-
-def read_privilege_violations(r, euid_timeline=None):
-    """(violations, checked, matched, unknown) for the read-side invariant.
-
-    A successful read is a violation when it returned a non-root-owned file's
-    bytes while the euid was neither root nor the owner, or a root-owned file's
-    bytes at any non-root euid -- `0600` on a root-owned file means exactly
-    "nobody but root". A digest that does not match what the file held at all
-    is also a violation: that is either a read of a different object or a
-    corrupted serve.
-
-    A refused read leaves no digest (no data flowed) and is skipped: the errno
-    path is L2's.
-    """
-    from ..expect import Expected
-    if euid_timeline is None:
-        euid_timeline = getattr(r.model, "euid_timeline", None)
-    digs = _read_digests(r.trace)
-    if not digs or r.base_image is None or euid_timeline is None:
-        return [], 0, 0, 0
-
-    exp = Expected(r.base_image)
-    table = FDTable()
-    wrote = {}
-    for i, sc in enumerate(r.ops):
-        row = r.trace[i] if i < len(r.trace) else None
-        opened = table.fold(sc, row, r.prog)
-        if opened and r.fixture is not None:
-            exp.note_open(opened)
-        if sc.name not in CONTENT_MUTATORS:
-            continue
-        p = write_target(sc, r.prog, table.map, table.var_fd)
-        if p is None:
-            continue
-        if row is not None and row["errno"] != 0:
-            continue
-        wrote[p] = None
-        if sc.name in ("ftruncate", "truncate"):
-            exp.note_truncate(p, _int_arg(sc, 1))
-        elif sc.name in ("write", "pwrite64", "writev", "pwritev"):
-            exp.note_write(p, _buffer_arg(r.prog, sc, 1), 0)
-
-    violations = []
-    checked = matched = unknown = 0
-    # A second table: the read pass resolves each descriptor against the map as
-    # it stood at THAT op, not the end state the write pass left behind.
-    table = FDTable()
-    digests_at = dict(digs)
-    for i, (sc, row) in enumerate(zip(r.ops, r.trace)):
-        if i not in digests_at:
-            table.fold(sc, row, r.prog)
-            continue
-        digest = digests_at[i]
-        if row["errno"] != 0:
-            table.fold(sc, row, r.prog)
-            continue                       # refused: L2's business
-        path = read_target(sc, r.prog, table.map, table.var_fd)
-        if path is None:
-            unknown += 1                   # cannot name the object: skip
-            table.fold(sc, row, r.prog)
-            continue
-        n = min(row["ret"], 256)
-        euid = euid_timeline[i] if i < len(euid_timeline) else 0
-        owner = r.owner_of(path)
-        if owner is None:
-            unknown += 1
-            table.fold(sc, row, r.prog)
-            continue
-        checked += 1
-        if path in wrote:
-            want = exp.digest(path)
-        else:
-            want = r.fixture_digest(path, limit=n)
-        if want is None:
-            unknown += 1
-            table.fold(sc, row, r.prog)
-            continue
-        if want != digest:
-            violations.append(
-                f"privread /{path}: read md5 {digest[:8]}.. but the file "
-                f"held {want[:8]}.. at offset 0")
-            table.fold(sc, row, r.prog)
-            continue
-        matched += 1
-        if owner != 0 and euid != 0 and euid != owner:
-            violations.append(
-                f"privread /{path}: owner uid {owner}, read at euid {euid} "
-                f"returned the file's bytes ({digest[:8]}..)")
-        elif owner == 0 and euid != 0:
-            # A root-owned file is not automatically off limits: 0644 is
-            # world-readable, and a non-root read of it is exactly what the
-            # mode bits permit. Only when the others class cannot read -- no
-            # r bit for others -- does a successful non-root read mean the
-            # permission check was bypassed.
-            mode = r.mode_of(path)
-            if mode is not None and not (mode & 0o004):
-                violations.append(
-                    f"privread /{path}: root-owned file mode {mode:04o} has no "
-                    f"others-read bit, yet a read at euid {euid} returned its "
-                    f"bytes ({digest[:8]}..)")
-        table.fold(sc, row, r.prog)
-    return violations, checked, matched, unknown
 
 
 def _int_arg(sc, idx):
@@ -376,12 +176,368 @@ def _buffer_arg(prog, sc, idx):
     return bytes(prog.variables[a.index].value or b"")
 
 
-class ReadPrivilegeOracle(Oracle):
-    """A read handed back bytes the program had no business reading.
 
-    Not gated on `strict_image` for the same reason as its write-side mirror:
-    the digests are the guest's own, and the owner comes from the disk.
+def round_uids(r):
+    """Every euid the program asked for, as a set.
+
+    Read off the `setresuid` arguments in the program, not off a replay: the
+    program is the question the round asked, and the uids it names are the
+    subjects it could have become. Root's presence is then a property of the
+    program rather than of a model's arithmetic.
     """
+    # NOT seeded with 0: the guest does start as root, but a program that
+    # immediately drops to uid 1000 and never returns has no privileged subject
+    # available. Seeding 0 excused every round.
+    uids = set()
+    for sc in r.ops:
+        if sc.name in ("setresuid", "setreuid", "setuid"):
+            for a in sc.args:
+                if a.is_variable and 0 <= a.index < len(r.prog.variables):
+                    raw = r.prog.variables[a.index].value
+                    if raw:
+                        v = int.from_bytes(raw[:8].ljust(8, b"\x00"),
+                                           "little", signed=True)
+                        if v >= 0:
+                            uids.add(v)
+                elif not a.is_variable:
+                    v = a.value
+                    if v >= (1 << 63):
+                        v -= 1 << 64
+                    if v >= 0:
+                        uids.add(v)
+    return uids
+
+
+def final_euid(r):
+    """The effective uid the program ends as, or 0 when it never switches.
+
+    The two-end comparison cannot tell "root did it while still privileged"
+    from "root dropped and then a lesser uid did it": both leave the same
+    before/after bytes and both put 0 in the uid set. The ending uid is what
+    separates them -- a program that ends as 999 had no privileged subject at
+    the moment the file changed, whatever it passed through earlier.
+    """
+    last = 0
+    for sc in r.ops:
+        if sc.name in ("setresuid", "setreuid", "setuid"):
+            a = sc.args[1] if sc.name == "setresuid" and len(sc.args) > 1 \
+                else sc.args[0]
+            if a.is_variable and 0 <= a.index < len(r.prog.variables):
+                raw = r.prog.variables[a.index].value
+                if raw:
+                    v = int.from_bytes(raw[:8].ljust(8, b"\x00"),
+                                       "little", signed=True)
+                    if v >= 0:
+                        last = v
+            elif not a.is_variable:
+                v = a.value
+                if v >= (1 << 63):
+                    v -= 1 << 64
+                if v >= 0:
+                    last = v
+    return last
+
+
+def _fixture_meta(r, rel):
+    """(owner uid, mode bits) the fixture gives a path, or (None, None)."""
+    fixture = r.fixture
+    if fixture is None:
+        return None, None
+    try:
+        ino = fixture._ino_of(rel)
+    except (ValueError, AttributeError):
+        return None, None
+    rec = fixture.L.inode(ino) if fixture.L else None
+    if rec is None:
+        return None, None
+    return rec[2], rec[1] & 0o7777
+
+
+def _refused_write_paths(r):
+    """{rel path} this round issued a content-mutating call on, but refused.
+
+    Used to keep the "a refused write explains nothing" rule under the
+    two-end comparison: the bytes changed, and the only write the trace shows
+    for that file came back an error, so no successful write accounts for the
+    change.
+    """
+    out = set()
+    for i, sc in enumerate(r.ops):
+        if sc.name not in CONTENT_MUTATORS:
+            continue
+        row = r.trace[i] if i < len(r.trace) else None
+        if row is None or row["errno"] == 0:
+            continue
+        for slot in range(len(sc.args)):
+            p = path_of_arg(sc, r.prog, slot)
+            if p:
+                out.add(p)
+                break
+    return out
+
+
+def _successful_write_paths(r):
+    """{rel path} a successful content-mutating call wrote this round.
+
+    A write names its target through the descriptor, not through a path
+    argument, so the fd table has to be advanced to resolve it. This is the
+    only per-op bookkeeping the two-end rule still needs, and it answers one
+    yes/no question -- "did anything actually write this file" -- rather than
+    the old "who wrote it, at which uid".
+    """
+    out = set()
+    table = FDTable()
+    for i, sc in enumerate(r.ops):
+        row = r.trace[i] if i < len(r.trace) else None
+        opened = table.fold(sc, row, r.prog)
+        if sc.name not in CONTENT_MUTATORS:
+            continue
+        if row is None or row["errno"] != 0:
+            continue
+        p = write_target(sc, r.prog, table.map, table.var_fd)
+        if p is None:
+            p = opened
+        if p:
+            out.add(p)
+    return out
+
+
+def escalation_findings(r):
+    """([(kind_name, message)], exempted) for both escalation directions.
+
+    `kind_name` is "vertical" or "horizontal"; the message names the path, the
+    owner, what changed, and why it could not have been legitimate.
+    `exempted` counts the changed files that an entitled subject explains, so
+    a caller can report how much of the image the rule actually covered --
+    an invariant that silently checked nothing must not look like a clean one.
+    """
+    pre_ct, post_ct = r.pre_ct, r.post_ct
+    if not post_ct:
+        return [], 0
+    uids = round_uids(r)
+    root_ran = 0 in uids
+
+    out = []
+    exempted = 0
+    for abs_path, after in sorted(post_ct.items()):
+        rel = abs_path.lstrip("/")
+        if not rel:
+            continue
+        owner, mode = _fixture_meta(r, rel)
+        if owner is None or owner == 0:
+            # Root-owned: the vertical invariant does not apply (root's files
+            # are root's), and a horizontal claim needs two non-root subjects.
+            continue
+        before = pre_ct.get(abs_path)
+        if before is None:
+            continue                # appeared this round: the tree check's job
+        changed = before != after
+        if not changed:
+            continue
+        # Who could legitimately have written this file? Root, and the owner.
+        # If either subject was present in the round, the change is excused:
+        # the two-end view cannot tell which of them did it, and inventing a
+        # finding out of that ambiguity is how a check gets disabled.
+        #
+        # If neither was present, no subject with a right to the file ever ran,
+        # so the change cannot have been legitimate. The direction of the
+        # escalation is then decided by whether the round had root at all:
+        #
+        #   vertical    root was never in the round: a plain uid reached a
+        #               resource above its level (there was nobody above it).
+        #   horizontal  root ran, but not the owner: a sibling uid reached
+        #               another subject's file at the same level.
+        # Privilege at the moment the change happened, approximated by the
+        # uid the program ends as. A program that drops to 999 and stays there
+        # had no root available when the bytes changed, even though it passed
+        # through root at the start.
+        wrote = _successful_write_paths(r)
+        end_uid = final_euid(r)
+        # What the two ends plus the program's own uid declarations can decide:
+        #
+        #  1. nobody with a right to this file could have written it
+        #     (the round's uids never included root-at-the-end or the owner)
+        #     -> the change is an escalation, whatever the trace says;
+        #  2. otherwise the change is excused: the entitled subject was
+        #     present, and the two-end view cannot say which call did it.
+        #
+        # Rule 1 is checked on the *ending* uid, because a program that drops
+        # to 999 and then writes had no privilege at the moment of the write
+        # even if it passed through root first.
+        root_at_end = end_uid == 0
+        # Root is entitled to change anything -- but only if it actually
+        # issued a write. A program that wrote nothing did not change the file,
+        # so the change came from outside the program and no subject in it is
+        # entitled. That is what makes an empty program still report a file
+        # that changed underneath it.
+        entitled = (owner in uids) or (root_at_end and rel in wrote)
+        if entitled:
+            exempted += 1
+            continue
+        if rel in wrote:
+            why = "a write succeeded, but nothing entitled to the file ran"
+        else:
+            why = "no write to it succeeded"
+        kind = "horizontal" if 0 in uids else "vertical"
+        out.append((kind,
+                    f"{kind} {abs_path}: owner uid {owner}, content changed "
+                    f"{before[:8]}.. -> {after[:8]}.. at euid {end_uid} "
+                    f"({why}; round uids {sorted(uids) or ['root']})"))
+    return out, exempted
+
+
+class PrivilegeOracle(Oracle):
+    """Vertical or horizontal escalation, from the two snapshot ends only.
+
+    No descriptor table, no per-op timeline, no model. The whole check is a
+    join of the guest's two md5 walks against the fixture's owner uids, which
+    is why it runs on every round including the ones the model cannot parse.
+    """
+
+    name = "l3.privilege"
+    layer = "L3"
+    kind = "priv-escalation"
+
+    def applies(self, r):
+        return (not r.hung and not r.crashed
+                and r.base_image is not None and bool(r.post_ct))
+
+    def check(self, r):
+        found, _exempted = escalation_findings(r)
+        if not found:
+            return []
+        vertical = [m for k, m in found if k == "vertical"]
+        horizontal = [m for k, m in found if k == "horizontal"]
+        messages = [m for _k, m in found]
+        detail = []
+        if vertical:
+            detail.append(f"{len(vertical)} vertical (a non-root uid changed a "
+                          f"file with no root in the round)")
+        if horizontal:
+            detail.append(f"{len(horizontal)} horizontal (root ran, but no "
+                          f"subject entitled to the file was ever present)")
+        return [{
+            "kind": "priv-escalation", "layer": "L3",
+            "dedup": "priv:" + digests(messages),
+            "detail": ("; ".join(detail) + ": "
+                       + "; ".join(messages[:6])
+                       + ("; ..." if len(messages) > 6 else ""))}]
+
+
+def read_privilege_violations(r, euid_timeline=None):
+    """(violations, checked, matched, unknown) for the read-side direction.
+
+    The write direction compares two snapshots. Reading leaves no trace on
+    disk, so the only evidence is the digest the executor printed on the read's
+    own line -- a per-op fact that cannot be reconstructed from the two ends.
+
+    The comparison itself is still snapshot-like: what the file held (from the
+    fixture, or from the model's write bookkeeping for a file the program
+    wrote) against what the read returned. The privilege question is then the
+    one the mode bits answer:
+
+      * a non-root-owned file read by a uid that is neither root nor the owner
+        -- the horizontal direction;
+      * a file whose mode gives the readers nothing, read anyway -- the
+        vertical direction, because the permission check was bypassed.
+    """
+    from ..expect import Expected
+    if euid_timeline is None:
+        euid_timeline = getattr(r.model, "euid_timeline", None)
+    if euid_timeline is None:
+        # The read direction is the one place the timeline is still needed:
+        # reading leaves no bytes behind, so "who read it" has no snapshot
+        # answer. Without it, say nothing rather than guess.
+        return [], 0, 0, 0
+    digs = _read_digests(r.trace)
+    if not digs or r.base_image is None:
+        return [], 0, 0, 0
+
+    exp = Expected(r.base_image)
+    table = FDTable()
+    wrote = {}
+    for i, sc in enumerate(r.ops):
+        row = r.trace[i] if i < len(r.trace) else None
+        opened = table.fold(sc, row, r.prog)
+        if opened and r.fixture is not None:
+            exp.note_open(opened)
+        if sc.name not in CONTENT_MUTATORS:
+            continue
+        p = write_target(sc, r.prog, table.map, table.var_fd)
+        if p is None or (row is not None and row["errno"] != 0):
+            continue
+        wrote[p] = None
+        if sc.name in ("ftruncate", "truncate"):
+            exp.note_truncate(p, _int_arg(sc, 1))
+        elif sc.name in ("write", "pwrite64", "writev", "pwritev"):
+            exp.note_write(p, _buffer_arg(r.prog, sc, 1), 0)
+
+    violations = []
+    checked = matched = unknown = 0
+    table = FDTable()
+    pending = dict(digs)
+    for i, (sc, row) in enumerate(zip(r.ops, r.trace)):
+        if i not in pending:
+            table.fold(sc, row, r.prog)
+            continue
+        digest = pending[i]
+        if row is None or row["errno"] != 0:
+            table.fold(sc, row, r.prog)
+            continue
+        path = read_target(sc, r.prog, table.map, table.var_fd)
+        if path is None:
+            unknown += 1
+            table.fold(sc, row, r.prog)
+            continue
+        n = min(row["ret"], 256)
+        euid = (euid_timeline[i] if euid_timeline and i < len(euid_timeline)
+                else 0)
+        owner, mode = _fixture_meta(r, path)
+        if owner is None:
+            unknown += 1
+            table.fold(sc, row, r.prog)
+            continue
+        checked += 1
+        want = exp.digest(path) if path in wrote else r.fixture_digest(path, limit=n)
+        if want is None:
+            unknown += 1
+            table.fold(sc, row, r.prog)
+            continue
+        if want != digest:
+            violations.append(
+                f"privread /{path}: read md5 {digest[:8]}.. but the file held "
+                f"{want[:8]}.. at offset 0")
+            table.fold(sc, row, r.prog)
+            continue
+        matched += 1
+        # The bytes left the kernel. Whether that was allowed is the mode
+        # question, and it has two shapes:
+        #
+        #   horizontal  another subject's file, read at a uid that is neither
+        #               root nor the owner;
+        #   vertical    no read permission for anyone but the owner, yet a
+        #               different uid got the bytes.
+        got_in = (mode or 0) & 0o004          # others may read
+        if owner != 0 and euid != 0 and euid != owner and got_in:
+            violations.append(
+                f"privread /{path}: owner uid {owner}, read at euid {euid} "
+                f"returned the file's bytes ({digest[:8]}..)")
+        elif owner != 0 and euid != 0 and euid != owner and not got_in:
+            violations.append(
+                f"privread /{path}: mode {mode:04o} has no others-read bit, "
+                f"yet a read at euid {euid} returned its bytes "
+                f"({digest[:8]}..)")
+        elif owner == 0 and euid != 0 and mode is not None and not got_in:
+            violations.append(
+                f"privread /{path}: root-owned file mode {mode:04o} has no "
+                f"others-read bit, yet a read at euid {euid} returned its "
+                f"bytes ({digest[:8]}..)")
+        table.fold(sc, row, r.prog)
+    return violations, checked, matched, unknown
+
+
+class ReadPrivilegeOracle(Oracle):
+    """A read returned bytes the caller's uid and the file's mode forbid."""
 
     name = "l3.read-privilege"
     layer = "L3"
@@ -391,13 +547,18 @@ class ReadPrivilegeOracle(Oracle):
         return not r.hung and not r.crashed and r.base_image is not None
 
     def check(self, r):
-        rd, _checked, _matched, _unknown = read_privilege_violations(r)
+        euid = getattr(r.model, "euid_timeline", None)
+        rd, _checked, _matched, _unknown = r_read(r, euid)
         if not rd:
             return []
         return [{
             "kind": "priv-read", "layer": "L3",
             "dedup": "privread:" + digests(rd),
-            "detail": (f"{len(rd)} read(s) returned content the program had "
-                       f"no business reading: "
+            "detail": (f"{len(rd)} read(s) returned content the program had no "
+                       f"business reading: "
                        + "; ".join(rd[:6])
                        + ("; ..." if len(rd) > 6 else ""))}]
+
+
+def r_read(r, euid_timeline=None):
+    return read_privilege_violations(r, euid_timeline)

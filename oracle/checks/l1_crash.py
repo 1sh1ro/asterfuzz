@@ -15,10 +15,55 @@ import re
 from .. import config
 from ..base import Oracle
 
-PANIC_SIGNS = ["Uncaught panic", "Kernel panic", "not yet implemented",
-               "attempt to divide by zero", "Triple fault"]
+# Every way the guest can report that it died. The first five are what
+# Asterinas's own panic printer emits (kernel/core/src/thread/oops.rs); the
+# rest are the arch and allocator failures that reach the serial line without
+# going through it, plus the sanitizer shapes a differently-built kernel would
+# print. A signature this list misses is a crash the run reports as a clean
+# boot, which is the worst failure mode a fuzzer's L1 can have.
+PANIC_SIGNS = [
+    # Asterinas / Rust kernel panic printer
+    "Uncaught panic",
+    "Kernel panic",
+    "not yet implemented",
+    "attempt to divide by zero",
+    "Triple fault",
+    # Rust panics that bypass the kernel's own handler (e.g. in a task that
+    # aborts before oops runs), and the abort paths that follow them
+    "panicked at",
+    "thread panicked",
+    "RUST_BACKTRACE",
+    # allocator and memory-subsystem failures: the guest prints these and then
+    # either halts or loops, and neither shows up as "Uncaught panic"
+    "Failed to allocate",
+    "Heap allocation error",
+    "out of memory",
+    "OutOfMemory",
+    "NoMemory",
+    # CPU-level faults that end the boot before any Rust code can report. These
+    # are matched with `FAULT_PATTERNS` rather than as bare substrings: the
+    # words "page fault" appear in filenames the fuzzer itself creates, and a
+    # substring match reports the ls line as a crash.
+    "unhandled signal",
+    # sanitizer output, so a kernel built with them is judged too
+    "AddressSanitizer",
+    "KASAN:",
+    "kernel BUG at",
+    "BUG: unable to handle",
+    "BUG: KASAN",
+]
 
 PANIC_AT_RE = re.compile(r"\bat (/\S+?\.rs):\d+")
+
+# CPU-level faults, anchored to the phrasing the CPU and the kernel use. Case
+# insensitive because Asterinas prints "Page Fault" while other printers use
+# "page fault", and a filename can contain either.
+FAULT_PATTERNS = [
+    re.compile(r"\bEXCEPTION:\s*(Double|Page|General Protection)\s*Fault", re.I),
+    re.compile(r"\bDouble Fault\b", re.I),
+    re.compile(r"\bGeneral protection fault\b", re.I),
+    re.compile(r"\binvalid opcode\b", re.I),
+]
 
 
 def panic_signature(console: str, keyword: str):
@@ -82,6 +127,13 @@ class CrashOracle(Oracle):
                 key, detail = panic_signature(r.console, sig)
                 return [{"kind": "crash", "layer": "L1",
                          "dedup": key, "detail": detail}]
+        for pat in FAULT_PATTERNS:
+            m = pat.search(r.console)
+            if m:
+                word = m.group(0).strip()
+                return [{"kind": "crash", "layer": "L1",
+                         "dedup": "crash:fault:" + word.lower().replace(" ", "-"),
+                         "detail": f"panic signature: {word}"}]
         return []
 
 

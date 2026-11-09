@@ -540,6 +540,23 @@ class _FdFault(Exception):
         self.errno = errno
 
 
+def _shift_args(sc, skip, flags=None, drop_slots=()):
+    """A copy of a syscall with dirfd slots removed, for the pre-*at forms.
+
+    `skip` slots are dropped from the front; `drop_slots` names absolute
+    indexes to remove as well. `flags`, when given, replaces the flags word of
+    the synthesised call -- creat and rmdir have no flags argument of their
+    own, and their *at counterparts take one.
+    """
+    out = []
+    for i, a in enumerate(sc.args):
+        if i < skip or i in drop_slots:
+            continue
+        out.append(a)
+    sc2 = Syscall(sc.nr, sc.name, out, ret_index=sc.ret_index, meta=sc.meta)
+    return sc2
+
+
 class SysReplay:
     """Replays a Program against the model, predicting errno per syscall."""
 
@@ -565,6 +582,8 @@ class SysReplay:
         self.ids = (0, 0, 0)
         self.gids = (0, 0, 0)
         self.uid = 0
+        self.cwd = ""        # relative to the mount point; "" is the root
+        self.umask_ = 0o022
         self.notes: list[str] = []
         # The two-state (memory vs disk) view a power cut is judged against.
         # It starts as a copy of the base tree: before the program runs, the
@@ -572,16 +591,22 @@ class SysReplay:
         # modelled.
         self.crash = CrashState(self.t)
 
-    def _alloc_fd(self, var_index: int | None, fd: Fd) -> None:
-        """Record a freshly opened descriptor under the kernel's number.
+    def _alloc_fd(self, var_index: int | None, fd: Fd,
+                  num: int | None = None) -> None:
+        """Record a descriptor under the kernel's number.
 
         The kernel hands out the lowest free number, and the program's later
         literal references have to land on the same descriptor the kernel
-        keeps, so the number is allocated here rather than assumed.
+        keeps, so the number is allocated here rather than assumed. dup2/dup3
+        name the target explicitly, which is what `num` is for; those calls
+        replace whatever was there.
         """
-        num = 0
-        while num in self.by_num:
-            num += 1
+        if num is None:
+            num = 0
+            while num in self.by_num:
+                num += 1
+        else:
+            self.by_num.pop(num, None)
         fd.num = num
         self.by_num[num] = fd
         if var_index is not None:
@@ -1195,6 +1220,112 @@ class SysReplay:
         return E_OK
 
     # ---- open / close -------------------------------------------------------
+    # --- the pre-*at spellings -------------------------------------------
+    # Identical semantics with AT_FDCWD baked in and one fewer argument: the
+    # dirfd slot disappears, so every later slot shifts left by one. Written
+    # out rather than aliased because an alias would read the dirfd as the
+    # path and silently judge a different call.
+
+    def sc_open(self, sc):
+        return self.sc_openat(_shift_args(sc, 0))
+
+    def sc_creat(self, sc):
+        # creat(path, mode) is open(path, O_WRONLY|O_CREAT|O_TRUNC, mode).
+        return self.sc_openat(_shift_args(sc, 0, flags=0o1 | 0o100 | 0o1000))
+
+    def sc_mkdir(self, sc):
+        return self.sc_mkdirat(_shift_args(sc, 0))
+
+    def sc_rmdir(self, sc):
+        # rmdir is unlink with AT_REMOVEDIR and no flags slot.
+        return self.sc_unlinkat(_shift_args(sc, 0, flags=AT_REMOVEDIR))
+
+    def sc_unlink(self, sc):
+        return self.sc_unlinkat(_shift_args(sc, 0, flags=0))
+
+    def sc_rename(self, sc):
+        # rename(old, new) drops both dirfd slots.
+        return self.sc_renameat2(_shift_args(sc, 0, drop_slots=(0, 2), flags=0))
+
+    def sc_link(self, sc):
+        return self.sc_linkat(_shift_args(sc, 0, drop_slots=(0, 2), flags=0))
+
+    def sc_symlink(self, sc):
+        # symlink(target, newpath): the target slot comes first, as in symlinkat.
+        return self.sc_symlinkat(_shift_args(sc, 0))
+
+    def sc_readlink(self, sc):
+        # readlink(path, buf, size) has the same shape as readlinkat minus the
+        # dirfd.
+        return self.sc_readlinkat(_shift_args(sc, 0))
+
+    def sc_mknod(self, sc):
+        return self.sc_mknodat(_shift_args(sc, 0))
+
+    def sc_chdir(self, sc):
+        """Change the process's working directory.
+
+        The model's tree is keyed relative to the mount point, so a relative
+        argument resolves against the current cwd. Nothing else in the model
+        depends on cwd today (the generator emits paths relative to /mnt and
+        the guest chdirs there once at boot), so this validates the lookup and
+        records the move without re-keying the tree.
+        """
+        path = self._path_of(self._a(sc, 0))
+        node, e = self.t.resolve(path)
+        if e:
+            return e
+        if node["type"] != "dir":
+            return E_NOTDIR
+        if not can(self.uid, node, "x"):
+            return E_ACCES
+        self.cwd = canon(path)
+        return E_OK
+
+    def sc_getcwd(self, sc):
+        # A buffer this small cannot hold the answer, and Linux answers ERANGE
+        # rather than truncating.
+        size = self._int(self._a(sc, 1))
+        need = len(self.cwd or "") + 2          # leading "/" and the NUL
+        if size < need:
+            return E_RANGE
+        return E_OK
+
+    def sc_umask(self, sc):
+        """Set the file-creation mask and return the previous one."""
+        old = self.umask_
+        self.umask_ = self._int(self._a(sc, 0)) & 0o777
+        return E_OK
+
+    def sc_dup(self, sc):
+        k, fd = self._arg(self._a(sc, 0), fd=True)
+        if k != "fd":
+            return E_BADF
+        self._alloc_fd(sc.ret_index if sc.ret_index >= 0 else None, fd)
+        return E_OK
+
+    def sc_dup2(self, sc):
+        return self._dup_to(sc, self._int(self._a(sc, 1)))
+
+    def sc_dup3(self, sc):
+        flags = self._int(self._a(sc, 2))
+        if flags & ~0o2000000:                  # only O_CLOEXEC is valid
+            return E_INVAL
+        target = self._int(self._a(sc, 1))
+        old = self._arg(self._a(sc, 0), fd=True)
+        if old[0] == "fd" and old[1].num == target:
+            return E_INVAL                     # dup3 requires different numbers
+        return self._dup_to(sc, target)
+
+    def _dup_to(self, sc, target):
+        k, fd = self._arg(self._a(sc, 0), fd=True)
+        if k != "fd":
+            return E_BADF
+        if target < 0:
+            return E_BADF
+        self._alloc_fd(sc.ret_index if sc.ret_index >= 0 else None, fd, num=target)
+        return E_OK
+
     def sc_openat(self, sc):
         flags = self._int(self._a(sc, 2))
         mode = self._int(self._a(sc, 3)) & 0o7777

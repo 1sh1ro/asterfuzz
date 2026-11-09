@@ -83,7 +83,7 @@ def _registry():
         l2_errno.ErrnoMatrixOracle(),
         l3_preserved.PreservedOracle(),
         l3_content.ContentOracle(),
-        l3_privilege.WritePrivilegeOracle(),
+        l3_privilege.PrivilegeOracle(),
         l3_readback.ReadbackOracle(),
         l3_privilege.ReadPrivilegeOracle(),
         l4_leak.LeakOracle(),

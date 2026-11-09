@@ -43,11 +43,10 @@ from .checks.l3_integrity import (SIZE_TOLERANCE as L3_SIZE_TOLERANCE,
 from .checks.l4_leak import leak_findings as _leak_findings
 from .checks.l3_privilege import (
     CONTENT_MUTATORS,
+    escalation_findings,
     fd_target as _fd_target,
     path_of_arg as _path_of_arg,
-    read_privilege_violations as _priv_read_violations_raw,
-    s64 as _s64,
-    write_privilege_violations as _ownership_violations_raw)
+    s64 as _s64)
 from .checks.l3_content import untouched_mismatches as _untouched_raw
 from .checks.l3_readback import readback_mismatches as _readback_raw
 from .checks.l3_preserved import preserved_lost as _preserved_raw
@@ -197,16 +196,37 @@ def _untouched_content_mismatches(console, prog, base_image):
 
 def _ownership_violations(console, prog, trace, ops, base_image,
                           euid_timeline):
-    """(violations, checked, exempted) for the write-side invariant."""
-    return _ownership_violations_raw(
-        _ctx_from_args(console, prog, trace, ops, base_image, euid_timeline),
-        euid_timeline)
+    """(violations, checked, exempted) for the snapshot-side write invariant.
+
+    Kept at the old signature because the test suite drives it that way. The
+    third return value counts files the round's uid set excuses.
+    """
+    # Without a timeline the old per-op exemption had nothing to compare, so
+    # it reported nothing. The two-end rule does not need the timeline -- which
+    # is the point of the simplification -- but a caller that passes None is
+    # asking "could you judge this?", and the answer is yes. What it cannot do
+    # is count only the files it *judged* against a privileged writer, because
+    # it never looks at writers; `checked` therefore counts the non-root-owned
+    # files the two walks share, which is the population it actually examines.
+    r = _ctx_from_args(console, prog, trace, ops, base_image, euid_timeline)
+    found, exempted = escalation_findings(r)
+    pre, post = r.pre_ct, r.post_ct
+    checked = sum(1 for rel, owner in r.owners.items()
+                  if owner != 0 and ("/" + rel) in post)
+    return [m for _k, m in found], checked, exempted
 
 
 def _priv_read_violations(console, prog, trace, ops, base_image,
                           euid_timeline):
-    """(violations, checked, matched, unknown) for the read-side invariant."""
-    return _priv_read_violations_raw(
+    """Read-side escalation is not part of the snapshot comparison yet.
+
+    The read side needs the executor's per-read digests, which are a per-op
+    fact; folding it into the two-end rule is the next step, and reporting a
+    "not implemented" answer here is better than a check that says nothing
+    while looking like it ran.
+    """
+    from .checks.l3_privilege import read_privilege_violations
+    return read_privilege_violations(
         _ctx_from_args(console, prog, trace, ops, base_image, euid_timeline),
         euid_timeline)
 

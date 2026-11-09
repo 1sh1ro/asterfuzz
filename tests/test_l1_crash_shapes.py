@@ -1,0 +1,81 @@
+"""L1 must catch every way the guest can die, and nothing that is not a death.
+
+The failure this guards against is asymmetric: a missed death is a round that
+looks clean, which is the worst thing an L1 can do. A false positive costs a
+boot and a human's attention. The signature list is therefore wide, and the
+false-positive cases below are the ones that actually bit -- a filename
+containing the words "page fault" is a real example from the fuzzer's own
+seed names.
+"""
+import sys
+
+sys.path.insert(0, ".")
+
+from oracle.checks.l1_crash import CrashOracle, PANIC_SIGNS       # noqa: E402
+
+
+class _Round:
+    """Just the one attribute the crash oracle reads."""
+
+    def __init__(self, console):
+        self.console = console
+
+
+def _caught(console):
+    return bool(CrashOracle().check(_Round(console)))
+
+
+# Each of these is a shape the kernel or the CPU really prints.
+DEATHS = [
+    ("asterinas oops", "ERROR : Uncaught panic:\n\tboom\n\tat /k/x.rs:1\n"),
+    ("kernel panic", "Kernel panic - not syncing\n"),
+    ("divide by zero", "ERROR : Uncaught panic:\n\tattempt to divide by zero\n"),
+    ("todo", "ERROR : Uncaught panic:\n\tnot yet implemented\n"),
+    ("alloc slot", "ERROR : Failed to allocate a large slot\n"),
+    ("heap layout", "Heap allocation error, layout =\n"),
+    ("nomemory unwrap",
+     "called `Result::unwrap()` on an `Err` value: NoMemory\n"),
+    ("bare panicked at", "thread 'main' panicked at src/fs.rs:8:5:\n"),
+    ("exception double fault", "EXCEPTION: Double Fault\n"),
+    ("page fault", "EXCEPTION: Page Fault\n"),
+    ("general protection", "General protection fault\n"),
+    ("invalid opcode", "invalid opcode: 0000 [#1]\n"),
+    ("triple fault", "Triple fault\n"),
+    ("kasan", "BUG: KASAN: slab-out-of-bounds in foo\n"),
+    ("asan", "==1==ERROR: AddressSanitizer: heap-buffer-overflow\n"),
+    ("kernel bug", "kernel BUG at fs/ext2/inode.c:12!\n"),
+]
+
+NOT_DEATHS = [
+    ("clean boot", "[SX 0] openat r=3 e=0\n[SXEND]\n[FDONE]\n"),
+    ("refused syscall", "[SX 0] openat r=-13 e=13\n[SXEND]\n"),
+    ("md5 walk", "[CT_START]\n344f1a2b  /mnt/x\n[CT_END]\n"),
+    # The words appear in a filename the fuzzer itself can create.
+    ("ls line naming a file 'page fault notes'",
+     "[LS_START]\n-rw-r--r-- 1 0 0 4 Jan 1 00:00 page fault notes\n[LS_END]\n"),
+]
+
+
+def test_every_death_shape_is_caught():
+    missed = [label for label, con in DEATHS if not _caught(con)]
+    assert not missed, f"L1 missed: {missed}"
+
+
+def test_nothing_else_is_called_a_crash():
+    fired = [label for label, con in NOT_DEATHS if _caught(con)]
+    assert not fired, f"L1 false positive on: {fired}"
+
+
+def test_the_signature_list_covers_the_printer_not_just_one_phrase():
+    """A single signature would make five distinct crashes look like one bug."""
+    assert len(PANIC_SIGNS) >= 15
+    for needle in ("Uncaught panic", "Failed to allocate", "panicked at"):
+        assert needle in PANIC_SIGNS
+
+
+def test_a_fault_carries_its_own_dedup_key():
+    """Two different faults must not collapse to one finding."""
+    a = CrashOracle().check(_Round("EXCEPTION: Page Fault\n"))
+    b = CrashOracle().check(_Round("EXCEPTION: Double Fault\n"))
+    assert a and b
+    assert a[0]["dedup"] != b[0]["dedup"], (a[0]["dedup"], b[0]["dedup"])
