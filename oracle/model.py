@@ -1744,17 +1744,16 @@ class SysReplay:
 
     def sc_fchownat(self, sc):
         flags = self._int(self._a(sc, 4))
-        # Only AT_SYMLINK_NOFOLLOW and AT_EMPTY_PATH are accepted words, and
-        # AT_EMPTY_PATH is legal only when the "path" argument is an fd with
-        # an empty string. A pathname plus AT_EMPTY_PATH is EINVAL before the
-        # name is even looked at (measured on 5.15:
-        # fchownat(AT_FDCWD, "d1/a_rw", ..., 0x1400) -> EINVAL, 0x100 -> OK).
-        # The old handler ignored the flag word entirely and predicted 0 for
-        # the 0x1400 shape havoc generates constantly -- 121 of 137 collected
-        # divergences in one LKL-style run.
+        # Measured flag matrix on Linux 5.15 over an ext2 tree, as root:
+        #   0x0000 OK   0x0100 OK   0x0400 EINVAL
+        #   0x1000 OK   0x1100 OK   0x1400 EINVAL   0x1500 EINVAL
+        # AT_SYMLINK_FOLLOW (0x400) is a linkat word and fchownat rejects it.
+        # AT_EMPTY_PATH (0x1000) is accepted here even with a real pathname --
+        # unlike the fchownat(2) text, which suggests an fd is required. The
+        # handler ignored the flag word entirely before, so havoc's 0x1400
+        # shape (NOFOLLOW|EMPTY_PATH) was predicted successful and accounted
+        # for 121 of 137 divergences in one collected run.
         if flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH):
-            return E_INVAL
-        if flags & AT_EMPTY_PATH and self._str(self._a(sc, 1)) != "":
             return E_INVAL
         path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         e, node, p = self._lookup(path, not (flags & AT_SYMLINK_NOFOLLOW))
