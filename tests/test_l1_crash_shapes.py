@@ -79,3 +79,37 @@ def test_a_fault_carries_its_own_dedup_key():
     b = CrashOracle().check(_Round("EXCEPTION: Double Fault\n"))
     assert a and b
     assert a[0]["dedup"] != b[0]["dedup"], (a[0]["dedup"], b[0]["dedup"])
+
+
+def test_the_hang_message_names_the_ceiling_that_applied():
+    """A caller that passes its own timeout must not be told about 150s.
+
+    The acceptance probes boot with a 25s ceiling; the message used to name the
+    configured default and then report a duration that contradicted it.
+    """
+    from oracle.checks.l1_crash import HangOracle
+
+    class _R:
+        console = ""
+        hung = True
+        dur = 25.0
+        timeout_s = 25
+
+    detail = HangOracle().check(_R())[0]["detail"]
+    assert "25s QEMU timeout" in detail, detail
+    assert "150s" not in detail, detail
+
+
+def test_the_hang_message_falls_back_to_the_configured_ceiling():
+    """No timeout_s on the round: the configured value is the only one known."""
+    from oracle.checks.l1_crash import HangOracle
+    from oracle import config
+
+    class _R:
+        console = ""
+        hung = True
+        dur = 150.0
+        timeout_s = None
+
+    detail = HangOracle().check(_R())[0]["detail"]
+    assert f"{config.BOOT_TIMEOUT_S}s" in detail, detail
