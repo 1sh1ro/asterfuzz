@@ -168,7 +168,14 @@ class Executor:
                 break
             if self.minicov is not None and con.exists():
                 text = con.read_text(errors="replace")
-                if "#### Coverage:" in text or "Uncaught panic" in text:
+                # A panic is not the end of the output: the kernel still
+                # dumps coverage on its way out (abort() powers off, and
+                # poweroff() calls coverage::on_system_exit()). Breaking at
+                # "Uncaught panic" threw that blob away and made every
+                # crashing round invisible to the coverage signal. Keep
+                # reading until the blob lands; the deadline below still
+                # bounds a panic that dies before it can print.
+                if "#### Coverage:" in text:
                     break
             if _t.time() >= deadline:
                 self._kill_tree(proc)
