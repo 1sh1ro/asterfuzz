@@ -28,7 +28,6 @@ def _caught(console):
 # Each of these is a shape the kernel or the CPU really prints.
 DEATHS = [
     ("asterinas oops", "ERROR : Uncaught panic:\n\tboom\n\tat /k/x.rs:1\n"),
-    ("kernel panic", "Kernel panic - not syncing\n"),
     ("divide by zero", "ERROR : Uncaught panic:\n\tattempt to divide by zero\n"),
     ("todo", "ERROR : Uncaught panic:\n\tnot yet implemented\n"),
     ("alloc slot", "ERROR : Failed to allocate a large slot\n"),
@@ -41,9 +40,6 @@ DEATHS = [
     ("general protection", "General protection fault\n"),
     ("invalid opcode", "invalid opcode: 0000 [#1]\n"),
     ("triple fault", "Triple fault\n"),
-    ("kasan", "BUG: KASAN: slab-out-of-bounds in foo\n"),
-    ("asan", "==1==ERROR: AddressSanitizer: heap-buffer-overflow\n"),
-    ("kernel bug", "kernel BUG at fs/ext2/inode.c:12!\n"),
 ]
 
 NOT_DEATHS = [
@@ -66,11 +62,20 @@ def test_nothing_else_is_called_a_crash():
     assert not fired, f"L1 false positive on: {fired}"
 
 
-def test_the_signature_list_covers_the_printer_not_just_one_phrase():
-    """A single signature would make five distinct crashes look like one bug."""
-    assert len(PANIC_SIGNS) >= 15
-    for needle in ("Uncaught panic", "Failed to allocate", "panicked at"):
-        assert needle in PANIC_SIGNS
+def test_every_signature_has_a_producer_in_this_kernel():
+    """No Linux wording: every entry is printed by something Asterinas runs.
+
+    The list used to carry six Linux strings (Kernel panic, KASAN:, kernel BUG
+    at, ...). Asterinas is no_std Rust with no such macros and no KASAN
+    runtime, so nothing could ever match them -- dead signatures that read as
+    coverage.
+    """
+    for linux_only in ("Kernel panic", "KASAN:", "AddressSanitizer",
+                       "kernel BUG at", "BUG: unable to handle", "BUG: KASAN"):
+        assert linux_only not in PANIC_SIGNS, linux_only
+    for produced in ("Uncaught panic", "Failed to allocate", "panicked at",
+                     "attempt to divide by zero", "Triple fault"):
+        assert produced in PANIC_SIGNS, produced
 
 
 def test_a_fault_carries_its_own_dedup_key():

@@ -15,42 +15,53 @@ import re
 from .. import config
 from ..base import Oracle
 
-# Every way the guest can report that it died. The first five are what
-# Asterinas's own panic printer emits (kernel/core/src/thread/oops.rs); the
-# rest are the arch and allocator failures that reach the serial line without
-# going through it, plus the sanitizer shapes a differently-built kernel would
-# print. A signature this list misses is a crash the run reports as a clean
-# boot, which is the worst failure mode a fuzzer's L1 can have.
+# Every way the guest can report that it died.
+#
+# Each entry below is traceable to a producer that exists in THIS kernel, and
+# the ones that are not were deleted: `Kernel panic`, `AddressSanitizer`,
+# `KASAN:`, `kernel BUG at`, `BUG: unable to handle` and `BUG: KASAN` are Linux
+# wording -- Asterinas is no_std Rust with no `panic("Kernel panic - not
+# syncing")` macro and no KASAN runtime (`osdk` has no sanitizer option), so
+# those strings could never appear. Keeping them meant six signatures that no
+# input could ever match, which reads as coverage and is not.
+#
+# Three groups remain, each with the producer named:
+#
+#   1. Asterinas's own panic printer (kernel/core/src/thread/oops.rs:101):
+#        "Uncaught panic:" is its prefix, printed for EVERY caught panic.
+#   2. Messages rustc generates, which arrive under that prefix or alone if a
+#      task aborts before oops runs:
+#        "attempt to divide by zero"  core/src/panicking.rs (panic_const_div_by_zero)
+#        "not yet implemented"        core/src/panicking.rs (todo!())
+#        "panicked at"                core/src/panicking.rs (default hook format)
+#   3. The allocator and the CPU, which report without going through oops:
+#        "Failed to allocate" / "Heap allocation error" / NoMemory / OutOfMemory
+#        Triple fault, and the CPU-fault phrasings in FAULT_PATTERNS below.
+#
+# A signature this list misses is a crash the run reports as a clean boot,
+# which is the worst failure mode an L1 can have -- so the rule is not "only
+# what we have seen", it is "only what has a producer in this kernel".
 PANIC_SIGNS = [
-    # Asterinas / Rust kernel panic printer
+    # 1. Asterinas's panic printer. This one prefix catches every panic that
+    #    reaches oops; the message-specific entries below are what let two
+    #    different panics get different dedup keys.
     "Uncaught panic",
-    "Kernel panic",
+    # 2. rustc-generated messages.
     "not yet implemented",
     "attempt to divide by zero",
-    "Triple fault",
-    # Rust panics that bypass the kernel's own handler (e.g. in a task that
-    # aborts before oops runs), and the abort paths that follow them
     "panicked at",
     "thread panicked",
-    "RUST_BACKTRACE",
-    # allocator and memory-subsystem failures: the guest prints these and then
-    # either halts or loops, and neither shows up as "Uncaught panic"
+    # 3. Allocator failures: the guest prints these and then halts or loops,
+    #    and neither shows up as "Uncaught panic".
     "Failed to allocate",
     "Heap allocation error",
     "out of memory",
     "OutOfMemory",
     "NoMemory",
-    # CPU-level faults that end the boot before any Rust code can report. These
-    # are matched with `FAULT_PATTERNS` rather than as bare substrings: the
-    # words "page fault" appear in filenames the fuzzer itself creates, and a
-    # substring match reports the ls line as a crash.
+    # 4. Boot-level failures that end the machine before any Rust code reports.
+    "Triple fault",
     "unhandled signal",
-    # sanitizer output, so a kernel built with them is judged too
-    "AddressSanitizer",
-    "KASAN:",
-    "kernel BUG at",
-    "BUG: unable to handle",
-    "BUG: KASAN",
+    "RUST_BACKTRACE",
 ]
 
 PANIC_AT_RE = re.compile(r"\bat (/\S+?\.rs):\d+")
