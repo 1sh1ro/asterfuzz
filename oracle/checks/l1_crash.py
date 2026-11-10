@@ -153,10 +153,15 @@ class HangOracle(Oracle):
 
     def check(self, r):
         if r.hung:
+            # The ceiling that actually applied, not the configured default: a
+            # caller that passes its own timeout (an acceptance probe uses 25s)
+            # otherwise gets a message naming 150s and a duration that
+            # contradicts it.
+            ceiling = r.timeout_s or config.BOOT_TIMEOUT_S
             return [{
                 "kind": "hang", "layer": "L1", "dedup": "hang:timeout",
                 "detail": (f"guest did not finish before the "
-                           f"{config.BOOT_TIMEOUT_S}s QEMU timeout (killed "
+                           f"{ceiling}s QEMU timeout (killed "
                            f"after {r.dur:.1f}s); boot was cut mid-op-list, so "
                            f"the L2 tail and the L3 remount dump are "
                            f"discarded for this round")}]
