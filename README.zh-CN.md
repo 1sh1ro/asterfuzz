@@ -210,7 +210,7 @@ queue 条目不可复现。
 
 | 路径 | 是什么 |
 |---|---|
-| `oracle/model.py` | Linux 语义模型：符号树、描述符表、uid/capability 状态、96 个系统调用处理器，以及 sync 边界持久层 |
+| `oracle/model/` | Linux 语义模型，按职责拆分：`errors`/`xattr_rules`/`paths`/`perms`/`tree`/`state`/`image`/`shadow`，以及 `syscalls/` 下按系统调用族拆分的 73 个处理器与 sync 边界持久层 |
 | `oracle/oracle.py` | `check()` 和各层的辅助函数 |
 | `oracle/crashcase.py` | SymC3 的四 case 分类器（纯函数，无 I/O）|
 | `oracle/sysexec.c` | guest 执行器：裸系统调用、批处理 TOC、逐调用 md5 摘要 |

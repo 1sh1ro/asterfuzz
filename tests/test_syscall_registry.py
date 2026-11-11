@@ -17,12 +17,13 @@ from pathlib import Path
 from oracle import syscalls as S
 from oracle.model import SysReplay
 
-MODEL = Path(__file__).resolve().parent.parent / "oracle" / "model.py"
+MODEL = Path(__file__).resolve().parent.parent / "oracle" / "model"
 
 
 def _modelled_names():
     """Every sc_* the model dispatches on, aliases included."""
-    src = MODEL.read_text(encoding="utf-8")
+    src = "\n".join(p.read_text(encoding="utf-8")
+                    for p in sorted(MODEL.rglob("*.py")))
     names = set(re.findall(r"def (sc_[a-z0-9_]+)\(", src))
     names |= {a for a, _ in re.findall(r"(sc_[a-z0-9_]+) = (sc_[a-z0-9_]+)",
                                         src)}

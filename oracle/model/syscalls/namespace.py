@@ -1,0 +1,267 @@
+"""Creating, removing, renaming and linking names."""
+
+from ..errors import (
+    AT_REMOVEDIR, E_ACCES, E_EXIST, E_INVAL, E_ISDIR, E_NOENT, E_NOTDIR,
+    E_NOTEMPTY, E_OK, E_PERM, LINKAT_FLAG_VALUES, RENAME_ALL_FLAGS,
+    RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT, UNLINKAT_FLAG_VALUES,
+)
+from ..paths import canon
+from ..perms import can, sticky_blocks
+
+
+class _NamespaceOps:
+    """SysReplay methods: namespace mutation."""
+
+    def sc_mkdirat(self, sc):
+        path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
+        mode = self._int(self._a(sc, 2)) & 0o7777
+        p = self.t.final_path(path)
+        e = self._check_name(p)
+        if e:
+            return e
+        e, parent = self._parent(p, check_perm=False)
+        if e:
+            return e
+        # The kernel resolves the name for creation first, so a name that is
+        # already taken is EEXIST even when the caller could not have created
+        # it anyway. Checking permission first reported EACCES here, which is
+        # a divergence manufactured entirely by check order.
+        if self.t.exists(p):
+            return E_EXIST
+        if not self._parent_writable(parent):
+            return E_ACCES
+        # mkdir -m lands the requested mode verbatim: it is specified to
+        # bypass the umask, and the guest confirms it -- `mkdir -m 0644`
+        # really produces drw-r--r--.
+        self.t.nodes[p] = self.t._node("dir", uid=self.uid, mode=mode, nlink=2)
+        parent["nlink"] += 1
+        self.crash.touch(p)
+        self.crash.touch(self.t.parent_of(p))
+        return E_OK
+    def sc_unlinkat(self, sc):
+        path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
+        flags = self._int(self._a(sc, 2))
+        # The kernel validates the flag word before it looks at the path at
+        # all, so a bad word is EINVAL whatever the name resolves to. The set
+        # of accepted words is not "any subset of these bits" -- measured
+        # against Linux, AT_SYMLINK_NOFOLLOW alone and AT_NO_AUTOMOUNT alone
+        # are both EINVAL, and only 0 and AT_REMOVEDIR are accepted for the
+        # common cases. Enumerated rather than masked because the mask
+        # admits words the kernel refuses.
+        if flags not in UNLINKAT_FLAG_VALUES:
+            return E_INVAL
+        rmdir = bool(flags & AT_REMOVEDIR)
+        # canon, not norm: every other lookup in this file resolves "." and
+        # ".." first, because the tree is keyed by canonical relative path.
+        # Leaving it textual here means unlink of "a/../b" reports ENOENT on a
+        # file that every neighbouring syscall resolves just fine.
+        p = canon(path)
+        node, e = self.t.resolve(p, follow_final=False)
+        if e:
+            return e
+        if rmdir:
+            if p == "":
+                return E_INVAL
+            if node["type"] != "dir":
+                return E_NOTDIR
+        elif node["type"] == "dir":
+            return E_ISDIR
+        e, parent = self._parent(p)
+        if e:
+            return e
+        if sticky_blocks(self.uid, parent, node):
+            return E_PERM
+        if rmdir:
+            if any(k != p and k.startswith(p + "/") for k in self.t.nodes):
+                return E_NOTEMPTY
+            parent["nlink"] -= 1
+        else:
+            # With more than one link left the object survives under its other
+            # names; only this name goes away, so the node is not freed.
+            node["nlink"] -= 1
+        del self.t.nodes[p]
+        self.crash.note_unlink(p)
+        self.crash.touch(self.t.parent_of(p))
+        return E_OK
+    def sc_renameat2(self, sc):
+        old = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
+        new = self._abs(self._a(sc, 2), self._str(self._a(sc, 3)))
+        flags = self._int(self._a(sc, 4))
+        if flags & ~RENAME_ALL_FLAGS:
+            return E_INVAL
+        if flags & RENAME_WHITEOUT and flags & RENAME_EXCHANGE:
+            # The kernel rejects this combination outright.
+            return E_INVAL
+        if flags & RENAME_EXCHANGE:
+            # Asterinas answers EINVAL for RENAME_EXCHANGE on ext2 (and exfat,
+            # and virtiofs) -- the flag reaches the filesystem, which has no
+            # exchange primitive, and comes back as an error. Modeling the
+            # Linux swap instead would predict a rename the guest never
+            # performed, and the whole program after it would be judged
+            # against a filesystem state that does not exist. The run
+            # mounts ext2, so that is the answer here.
+            return E_INVAL
+        src = self.t.final_path(old)
+        e, snode, src = self._lookup(src)
+        if e:
+            return e
+        # rename(x, x) is a successful no-op, and POSIX requires it to be
+        # checked *before* anything else: without this the code below deletes
+        # the source node when the destination resolves to the same object,
+        # then deletes it a second time and raises on the missing key.
+        if canon(new) == src:
+            return E_OK
+        e, sparent = self._parent(src)
+        if e:
+            return e
+        if snode["type"] == "dir" and new.startswith(src.rstrip("/") + "/"):
+            return E_INVAL
+        e, dparent = self._parent(new)
+        if e:
+            return e
+        dnode, e = self.t.resolve(new)
+        if e and e != E_NOENT:
+            return e
+        if flags & RENAME_NOREPLACE and dnode is not None:
+            return E_EXIST
+        if dnode is not None:
+            if snode["type"] == "dir":
+                if dnode["type"] != "dir":
+                    return E_NOTDIR
+                if any(k.startswith(new.rstrip("/") + "/") for k in self.t.nodes):
+                    return E_NOTEMPTY
+            elif dnode["type"] == "dir":
+                return E_ISDIR
+            if sticky_blocks(self.uid, dparent, dnode):
+                return E_PERM
+            del self.t.nodes[new]
+        elif snode["type"] == "dir" and not can(self.uid, dparent, "w"):
+            return E_ACCES
+        if sticky_blocks(self.uid, sparent, snode):
+            return E_PERM
+        del self.t.nodes[src]
+        self.t.nodes[new] = snode
+        for k in [k for k in list(self.t.nodes) if k.startswith(src.rstrip("/") + "/")]:
+            self.t.nodes[new + k[len(src):]] = self.t.nodes.pop(k)
+        self._repath_fds(src, new)
+        self.crash.note_rename(src, new)
+        self.crash.touch(self.t.parent_of(src))
+        self.crash.touch(self.t.parent_of(new))
+        return E_OK
+    def sc_linkat(self, sc):
+        flags = self._int(self._a(sc, 4))
+        if flags not in LINKAT_FLAG_VALUES:
+            return E_INVAL
+        old = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
+        new = self._abs(self._a(sc, 2), self._str(self._a(sc, 3)))
+        snode, e = self.t.resolve(old, follow_final=False)
+        if e:
+            return e
+        if snode["type"] == "dir":
+            return E_PERM
+        if self.uid != 0 and self.uid != snode["uid"]:
+            if not (can(self.uid, snode, "r") and can(self.uid, snode, "w")):
+                return E_PERM
+            if snode["mode"] & 0o4000 or (snode["mode"] & 0o2000
+                                          and snode["mode"] & 0o100):
+                return E_PERM
+        e, dparent = self._parent(new, check_perm=False)
+        if e:
+            return e
+        if self.t.exists(new):
+            return E_EXIST
+        if not self._parent_writable(dparent):
+            return E_ACCES
+        # A hard link is another name for the *same* object, so the node is
+        # shared rather than copied: copying would let an unlink of one name
+        # leave the other with the wrong link count.
+        self.t.nodes[new] = snode
+        snode["nlink"] += 1
+        self.crash.touch(new)
+        self.crash.touch(canon(old))
+        return E_OK
+    def sc_symlinkat(self, sc):
+        # The target is stored verbatim, NOT resolved: `symlink("a/../b", x)`
+        # makes a link whose text is "a/../b", and resolving it here would
+        # hide exactly the dangling-link case worth finding.
+        target = self._str(self._a(sc, 0))
+        new = self._abs(self._a(sc, 1), self._str(self._a(sc, 2)))
+        e, parent = self._parent(new, check_perm=False)
+        if e:
+            return e
+        e = self._check_name(new)
+        if e:
+            return e
+        # symlink never replaces. Without this the model happily rebound an
+        # existing name and reported success, so the guest's EEXIST read as a
+        # divergence on every program that reused a path.
+        if self.t.exists(new):
+            return E_EXIST
+        if not self._parent_writable(parent):
+            return E_ACCES
+        self.t.nodes[new] = self.t._node("symlink", uid=self.uid, target=target)
+        self.crash.touch(new)
+        self.crash.touch(self.t.parent_of(new))
+        return E_OK
+    def sc_mknodat(self, sc):
+        path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
+        mode = self._int(self._a(sc, 2))
+        typ = mode & 0o170000
+        # The S_IFMT field is validated before the name is resolved, because
+        # Linux validates it before it looks at anything else. It accepts a
+        # regular file, a fifo, a socket or either device type, and treats an
+        # absent type as S_IFREG; every other value in that field is EINVAL.
+        # S_IFLNK is one of those even though it names a real kind of inode,
+        # because mknod cannot create a symlink. Measured on Linux:
+        #
+        #   0o100000 0o010000 0o020000 0o060000 0o140000 0o000644  -> 0
+        #   0o120000 0o110000 0o030000                               -> EINVAL
+        #
+        # The run reaches 0o110000 by mutating the mode word, and before
+        # this check the model happily created the node -- so the file showed
+        # up in the model's final tree, the kernel never made it, and L3
+        # reported it as a missing path.
+        if typ not in (0, 0o100000, 0o010000, 0o140000, 0o020000, 0o060000):
+            return E_INVAL
+        p = self.t.final_path(path)
+        e = self._check_name(p)
+        if e:
+            return e
+        e, parent = self._parent(p, check_perm=False)
+        if e:
+            return e
+        if self.t.exists(p):
+            return E_EXIST
+        if not self._parent_writable(parent):
+            return E_ACCES
+        if typ == 0o010000:
+            self.t.nodes[p] = self.t._node("fifo", uid=self.uid, mode=mode)
+        elif typ == 0o100000:
+            self.t.nodes[p] = self.t._node("file", uid=self.uid, mode=mode)
+        else:
+            # Device nodes need CAP_MKNOD; the guest runs as root so it has
+            # them, and creating one is harmless on a scratch image.
+            self.t.nodes[p] = self.t._node("file", uid=self.uid, mode=mode)
+        self.crash.touch(p)
+        self.crash.touch(self.t.parent_of(p))
+        return E_OK
+    def sc_readlinkat(self, sc):
+        path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
+        node, e = self.t.resolve(path, follow_final=False)
+        if e:
+            return e
+        if node["type"] != "symlink":
+            return E_INVAL
+        # The bufsiz argument does not change the errno prediction either way:
+        # L2 compares errnos only, and the byte count is data the model does
+        # not track.
+        return E_OK
+    def sc_renameat(self, sc):
+        # renameat is renameat2 with no flags word; `_a` defaults the missing
+        # fifth argument to 0, so the handler is literally the same code.  It
+        # was missing, and a syscall the model cannot judge is one the oracle
+        # reports as "no model" and skips -- which reads as coverage and is
+        # not: the canary's rename-into-a-missing-directory case was silently
+        # unjudged until this was noticed.
+        return self.sc_renameat2(sc)
+

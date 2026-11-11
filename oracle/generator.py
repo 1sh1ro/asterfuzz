@@ -2,7 +2,7 @@
 
 A test case is a mounted image plus a sequence of syscalls run against it, so
 everything here operates on a `Program`: a variable table and a syscall list.
-Nothing here knows the expected answer -- that lives in model.py and is
+Nothing here knows the expected answer -- that lives in `oracle/model/` and is
 computed by replaying the finished program.
 
 Three mutation classes, drawn separately with their own weights, because they
@@ -546,7 +546,7 @@ class Generator:
         """Update the generator's belief about what is live.
 
         Deliberately separate from the model's: this is what the *generator*
-        thinks so it can build on its own output, while model.py independently
+        thinks so it can build on its own output, while the model independently
         replays the program. If they shared state a divergence could never be
         observed, and every finding in this run has come from the two
         disagreeing.

@@ -10,7 +10,28 @@
 | L4 | 文件系统自己的账平了吗？ | `leak.check_leak` |
 | L5 | 掉电后的状态合法吗？ | `crashcase.classify` |
 
+## 模型布局
+
+L2 的判据全在 `oracle/model/`，按职责分文件，`__init__.py` 只做对外导出：
+
+| 文件 | 内容 |
+|---|---|
+| `errors.py` | errno 常量、AT_*/RENAME_* 标志、模型强制的上限 |
+| `xattr_rules.py` | xattr 名字合法性与值长度 |
+| `paths.py` | `norm` / `canon`：路径名的唯一解释处 |
+| `perms.py` | POSIX 权限位与 sticky 判定 |
+| `tree.py` | `Tree`、`Fd` |
+| `state.py` | `Replay`、`CrashState`、dirfd 故障 |
+| `image.py` | ext2 镜像 → `Tree`，以及参数适配 |
+| `shadow.py` | 分歧后用内核自己的回答重建树 |
+| `syscalls/` | 按系统调用族拆分的处理器（namespace / fd / io / meta / xattr / watch / mount / cred / sync），`SysReplay` 由这些 mixin 组装 |
+| `syscalls/base.py` | 描述符表、参数强制、路径解析、回放驱动 |
+
+拆分是纯搬移：397 个测试在拆分前后一致通过；处理器仍由 `getattr(self, "sc_"+name)` 派发，因此能力检测改为 `hasattr`（处理器分布在 mixin 里）。
+
 ## L1 崩溃与挂死
+
+
 
 console 里出现 `PANIC_SIGNS` 之一即判崩溃：`Uncaught panic`、`Kernel panic`、`not yet implemented`、`attempt to divide by zero`、`Triple fault`。
 
