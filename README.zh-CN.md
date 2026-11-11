@@ -179,6 +179,29 @@ oracle 包也可以独立运行，完全不依赖 Rust 引擎就能驱动两个�
 python -m oracle.main --help
 ```
 
+### 选择被测文件系统
+
+`--fs`（或环境变量 `ASTERFUZZ_FS`）决定镜像维度构建、变异并挂载哪种文件系统。
+`ext2` 是默认值，也是目前唯一有符号模型的类型：
+
+```sh
+python -m oracle.main run -n 50 --fs exfat
+```
+
+每种类型是 `oracle/fs/` 下的一个包，回答同样四个问题：如何造原始种子、
+如何变异镜像（含可挂载性闸门）、镜像里有哪些名字、模型从哪棵树开始回放。
+`ext2` 复用 `oracle/ext2fmt.py` 与 `model.tree_from_image`，并保留原来的扁平
+`WORKDIR/...` 布局。`exfat` 自带 boot region / FAT / 目录项读取器，复用原先只能
+手工调用的结构 poke（`tools/exfat_poke.py`），且 `MODEL = False`：L2、L3 的模型
+半边、L4、L5 都需要还不存在的 exFAT `SysReplay`，所以运行时会打印
+`model=off (L1-only)`，只判定 L1 与不依赖模型的检查，而不是对着空树制造差异。
+
+非 ext2 的运行产物放在 `WORKDIR/fs/<name>/`（种子、目标镜像、ISO、console 日志），
+两种类型不会互相覆盖；`ASTERFUZZ_SEED_IMAGE` 与 `ASTERFUZZ_ISO` 对任何类型仍然
+优先。exFAT 种子用 `mkfs.exfat` + loop 挂载构建（它没有 `mke2fs -d` 那样的
+按目录填充选项），因此需要一次 root；镜像建好后会复用。种子树里的符号链接与
+FIFO 在 exFAT 上不存在。
+
 完整调用方式、吞吐上限、以及如何复现一条发现，见 `engine/README.md`。
 
 ## 让声明保持诚实的工具链
@@ -215,7 +238,7 @@ queue 条目不可复现。
 | `oracle/crashcase.py` | SymC3 的四 case 分类器（纯函数，无 I/O）|
 | `oracle/sysexec.c` | guest 执行器：裸系统调用、批处理 TOC、逐调用 md5 摘要 |
 | `engine/src/` | Rust 引擎：变异器、语料、执行器、oracle 桥 |
-| `tests/` | 378 个测试（另 17 个在缺 fixture 时跳过）：模型语义、算子分布、各层检查器的门控、掉电矩阵、两个越权不变式 |
+| `tests/` | 397 个测试（另 17 个在缺 fixture 时跳过）：模型语义、算子分布、各层检查器的门控、掉电矩阵、两个越权不变式 |
 
 ## 关于配置的说明
 
