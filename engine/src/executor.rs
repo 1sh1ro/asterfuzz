@@ -14,6 +14,40 @@ use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+
+/// The llvm-profdata that matches the kernel's minicov instrumentation.
+///
+/// The default is the one in the rustup toolchain that builds the kernel,
+/// NOT any system llvm-profdata: the kernel's profraw is written by the
+/// instrumentation the toolchain compiles in, and an older tool (Ubuntu's
+/// LLVM 14, say) rejects it with
+///
+///     warning: unsupported instrumentation profile format version
+///     error: no profile can be merged
+///
+/// Every parse then "fails open" to zero features and the run reports
+/// functions_covered=0 while the blobs themselves are fine -- which is
+/// exactly what happened: 25/25 blobs collected, 0 features extracted.
+/// `profdata_version_ok` guards the other failure direction (a profdata
+/// too new to exist).
+pub(crate) fn profdata_path() -> String {
+    std::env::var("ASTERFUZZ_LLVM_PROFDATA").unwrap_or_else(|_| {
+        format!(
+            "{}/.rustup/toolchains/nightly-2026-07-21-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata",
+            std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".to_string())
+        )
+    })
+}
+
+/// The toolchain's lib dir, for LD_LIBRARY_PATH when spawning profdata.
+pub(crate) fn profdata_libdir() -> String {
+    std::env::var("ASTERFUZZ_LD_LIBRARY_PATH").unwrap_or_else(|_| {
+        format!(
+            "{}/.rustup/toolchains/nightly-2026-07-21-x86_64-unknown-linux-gnu/lib",
+            std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".to_string())
+        )
+    })
+}
 use std::time::Instant;
 
 use crate::input::SysInput;
@@ -191,8 +225,7 @@ impl QemuExec {
                      from the guest and works either way."
                 );
             }
-            let profdata = std::env::var("ASTERFUZZ_LLVM_PROFDATA")
-                .unwrap_or_else(|_| "/home/ubuntu/af14/llvm-profdata".to_string());
+            let profdata = profdata_path();
             if !std::path::Path::new(&profdata).exists() {
                 eprintln!(
                     "[afl] FATAL: minicov requested but llvm-profdata not found at {profdata}; \
