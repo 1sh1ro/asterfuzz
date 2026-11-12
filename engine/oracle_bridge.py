@@ -22,11 +22,18 @@ call runs with strict_image=False -- L1 and the kernel-view preservation
 check still fire, the per-op errno matrix does not.
 """
 import json
+import pathlib
 import sys
 
-sys.path.insert(0, "/home/ubuntu")
+# Resolve the package from THIS file's location, not a hardcoded path. The
+# bridge lives at <repo>/engine/oracle_bridge.py and the package is <repo>/.
+# The old "/home/ubuntu" entry pointed at the superseded flat layout, whose
+# oracle.check() has a different signature -- every round then failed with
+# "unexpected keyword argument 'base_image'" and the run reported zero
+# findings while looking healthy.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
-from asterfuzz import config, model as M, oracle as OR, program as P
+from oracle import config, model as M, oracle as OR, program as P
 
 
 def main(argv):

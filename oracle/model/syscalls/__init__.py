@@ -4,6 +4,7 @@ from ..state import Replay
 from .base import _BaseOps
 from .namespace import _NamespaceOps
 from .fd import _FdOps
+from .legacy import _LegacyOps
 from .io import _IoOps
 from .meta import _MetaOps
 from .xattr import _XattrOps
@@ -13,11 +14,11 @@ from .cred import _CredOps
 from .sync import _SyncOps
 
 
-
 class SysReplay(
     _BaseOps,
     _NamespaceOps,
     _FdOps,
+    _LegacyOps,
     _IoOps,
     _MetaOps,
     _XattrOps,

@@ -327,23 +327,18 @@ impl QemuExec {
                 status, dur, why
             ));
         }
-        // A panic before [SXBOOT] is a boot that never ran, not a syscall
-        // finding: the guest died in device init, so there is no workload to
-        // attribute it to. Left alone it scores as a 0-edge success and
-        // quietly dilutes the corpus -- and the same check would also hide a
-        // genuine L1 crash the moment one happened after [SXBOOT] instead.
-        if !timed_out && console.contains("Uncaught panic") && !console.contains("[SXBOOT]") {
-            let line = console
-                .lines()
-                .find(|l| l.contains("Uncaught panic"))
-                .unwrap_or("panic");
-            return Err(format!(
-                "guest panicked before [SXBOOT] (exit {:?}, {:.2}s): {}",
-                status,
-                dur,
-                line.trim()
-            ));
-        }
+        // A panic before [SXBOOT] is NOT a launch failure. The guest mounted a
+        // hostile image and died in device init -- in the partition parser or
+        // the ext2 root-inode lookup -- which is precisely what L1 reports.
+        // This used to return `Err`, so the oracle never saw the console and
+        // the engine could only call it "baseline boot failed", aborting after
+        // three consecutive ones. With image fixtures that is the common case,
+        // not a corner: a fixture built to be malformed panics during mount
+        // every time.
+        //
+        // Coverage stays `None` -- there is no blob, and a crash before system
+        // exit has none -- so the round earns no novelty and cannot dilute the
+        // corpus. The oracle judges the console and L1 does the reporting.
         Ok(RunResult { minicov_blob, console, timed_out, dur })
     }
 
@@ -497,7 +492,12 @@ fn wait_with_timeout(
         }
         if let Some(cp) = console_path {
             if let Ok(c) = std::fs::read_to_string(cp) {
-                if c.contains("#### Coverage:") || c.contains("Uncaught panic") {
+                // A panic is not the end of the output: the kernel still
+                // dumps coverage on its way out. Returning at "Uncaught panic"
+                // threw that blob away and made every crashing round invisible
+                // to the coverage signal. The deadline still bounds a panic
+                // that dies before it can print.
+                if c.contains("#### Coverage:") {
                     return (false, None);
                 }
             }

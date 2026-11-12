@@ -31,8 +31,11 @@ class _BaseOps:
         # 8192)`) resolves through here; before this table existed the model
         # answered EBADF for every one of them while the kernel answered
         # with the console's own behaviour.
-        con = lambda: Fd("char", None, 0, 0)
-        self.by_num: dict[int, Fd] = {0: con(), 1: con(), 2: con()}
+        # Each console descriptor carries its own number: dup2/dup3 compare
+        # the source against the requested target, and a -1 placeholder there
+        # made dup3(0, 0) look like a valid call.
+        self.by_num: dict[int, Fd] = {
+            i: Fd("char", None, 0, 0, num=i) for i in range(3)}
         # (real, effective, saved). The guest starts as root, so (0,0,0).
         self.ids = (0, 0, 0)
         self.gids = (0, 0, 0)
@@ -43,16 +46,22 @@ class _BaseOps:
         # disk and memory agree. See CrashState for what is and is not
         # modelled.
         self.crash = CrashState(self.t)
-    def _alloc_fd(self, var_index: int | None, fd: Fd) -> None:
-        """Record a freshly opened descriptor under the kernel's number.
+    def _alloc_fd(self, var_index: int | None, fd: Fd,
+                  num: int | None = None) -> None:
+        """Record a descriptor under the kernel's number.
 
         The kernel hands out the lowest free number, and the program's later
         literal references have to land on the same descriptor the kernel
-        keeps, so the number is allocated here rather than assumed.
+        keeps, so the number is allocated here rather than assumed. dup2/dup3
+        name the target explicitly, which is what `num` is for; those calls
+        replace whatever was there.
         """
-        num = 0
-        while num in self.by_num:
-            num += 1
+        if num is None:
+            num = 0
+            while num in self.by_num:
+                num += 1
+        else:
+            self.by_num.pop(num, None)
         fd.num = num
         self.by_num[num] = fd
         if var_index is not None:

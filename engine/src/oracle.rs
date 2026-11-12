@@ -154,6 +154,14 @@ impl Oracle {
         // looks for /home/ubuntu/wd2out/int5.prog, which does not exist. An
         // absolute workdir makes the engine's own cwd irrelevant to the oracle.
         let wd = std::fs::canonicalize(&wd).unwrap_or(wd);
+        // The script needs the same treatment for the same reason: the bridge
+        // is spawned with cwd /home/ubuntu, so a relative `-oracle` resolves
+        // there instead of here and every round fails to start the oracle.
+        // Canonicalize against the engine's own cwd, which is what the user
+        // meant by a relative path.
+        let script = std::fs::canonicalize(script)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| script.to_string());
         Oracle { script: PathBuf::from(script), workdir: wd, post_image: None }
     }
 

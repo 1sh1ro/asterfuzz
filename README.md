@@ -10,7 +10,8 @@ mutates both dimensions and judges the result on a real QEMU boot.
 
 ```
 engine/   Rust fuzzing engine (LibAFL 0.13). Mutations, corpus, coverage.
-oracle/   Python model + five-layer differential oracle. Also a standalone
+oracle/   Python model + a per-defect-class oracle registry (five layers).
+          Also a standalone
           two-dimension test driver of its own.
 tools/    Seed image construction and verification, corpus minimisation, diff
           routing, canary replay, crash-consistency tooling.
@@ -113,13 +114,18 @@ on normal exit or panic; the engine exports the raw profile via QEMU HMP
 Monitor `memsave` and extracts function and region features using
 `llvm-profdata` (replacing the earlier TCG plugin that never fired under KVM).
 On top of that, five layers judge what the kernel *did*, not just which
-branches it took:
+branches it took. One defect class, one oracle: the checks live in
+`oracle/checks/`, each declaring its own layer, finding kind and gate,
+and `oracle.py` only parses the console once, dispatches the registry and
+enforces one finding per dedup key. Adding a check is a module plus two
+lines of registration; `oracle.py` does not change. See
+[docs/ORACLE.md](docs/ORACLE.md).
 
 | Layer | Question | Evidence |
 |---|---|---|
 | L1 | Did it crash or hang? | panic signature in the console; timeout flag with a wall-clock fallback |
 | L2 | Did each call return the errno Linux would? | per-op comparison against a symbolic model of the whole filesystem state |
-| L3 | Did the filesystem survive the round? | after remount: the tree, then file *contents*, then an ownership invariant |
+| L3 | Did the filesystem survive the round? | after remount: the tree, file *contents*, inode backing, and horizontal/vertical privilege escalation |
 | L4 | Does the filesystem's own accounting balance? | superblock free counts against a bit-by-bit walk of the bitmap |
 | L5 | Is the state after a power cut legal? | power-cut injection, classified against Hydra/SymC3's four cases |
 

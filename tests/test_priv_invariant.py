@@ -367,14 +367,23 @@ def test_missing_md5_walks_report_nothing():
     assert (v, checked) == ([], 0)
 
 
-def test_no_euid_timeline_reports_nothing():
-    """An old Replay without the timeline must not crash, and must not judge."""
+def test_no_euid_timeline_still_judges():
+    """The two-end rule does not need the timeline.
+
+    The old per-op exemption compared the euid at each write against the
+    file's owner, so a Replay without an euid timeline had nothing to compare
+    and stayed silent. The snapshot rule reads the bytes and the program's own
+    uid declarations instead, so it can still answer -- and a file that
+    changed under a program that wrote nothing is exactly the case it must
+    report.
+    """
     files = {"f": (1001, b"x")}
     img = make_image(files)
     p = Program(buffers=False)
     con = console_with({"/f": md5(b"x")}, {"/f": md5(b"y")})
     v, checked, _ = oracle._ownership_violations(con, p, [], [], img, None)
-    assert (v, checked) == ([], 0)
+    assert len(v) == 1 and "uid 1001" in v[0]
+    assert checked == 1
 
 
 # ---------------------------------------------------------------------------

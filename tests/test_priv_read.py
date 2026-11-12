@@ -88,10 +88,16 @@ def make_image(files):
     cur = 24
     order = sorted(files)
     for rel in order:
-        uid, data = files[rel]
+        spec = files[rel]
+        # (uid, data) keeps the old shape; (uid, data, mode) lets a test build a
+        # file whose permission bits are part of the premise. Without this the
+        # "0600 root-owned" test silently built 0644 and pinned the wrong
+        # behaviour: a world-readable file read by a non-root euid is legal.
+        uid, data = spec[0], spec[1]
+        mode = spec[2] if len(spec) > 2 else 0o644
         blk = nxt; nxt += 1
         img[blk * bs:blk * bs + len(data)] = data
-        write_inode(ino, 0o100000, len(data), 0o644, uid, blk)
+        write_inode(ino, 0o100000, len(data), mode, uid, blk)
         need = (8 + len(rel) + 3) & ~3
         rec = (bs - cur) if rel == order[-1] else need
         struct.pack_into("<I", img, base + cur, ino)
@@ -230,7 +236,7 @@ def test_owner_euid_reading_its_own_file_is_clean():
 def test_root_owned_file_read_at_non_root_euid_is_a_violation():
     """The 0600-root-owned case: mode bits said nobody but root, and a
     non-root euid got the bytes anyway."""
-    files = {"s": (0, b"root only!!")}
+    files = {"s": (0, b"root only!!", 0o600)}
     img = make_image(files)
     p = read_prog("s")
     drop(p, 1001)
@@ -246,6 +252,31 @@ def test_root_owned_file_read_at_non_root_euid_is_a_violation():
                    "[SX 2] read r=12 e=0 md5=" + md5(b"root only!!")])
     (v, c, m, u), _ = check_reads(con, p, image=img)
     assert len(v) == 1 and "root-owned" in v[0] and "euid 1001" in v[0]
+
+
+def test_root_owned_world_readable_file_read_at_non_root_euid_is_clean():
+    """The 0644 counter-case: others have the r bit, so the read is legal.
+
+    This is the shape the old code got wrong -- it flagged any root-owned file
+    read at a non-root euid without looking at the mode, so every 0644 file in
+    the seed image produced a false escalation.
+    """
+    files = {"w": (0, b"world readable", 0o644)}
+    img = make_image(files)
+    p = read_prog("w")
+    drop(p, 1001)
+    p.syscalls = [
+        Syscall(117, "setresuid", [Arg.var(3)] * 3, ret_index=-1),
+        Syscall(257, "openat", [Arg.lit(AT_FDCWD), Arg.var(0), Arg.lit(0),
+                                Arg.lit(0)], ret_index=1),
+        Syscall(0, "read", [Arg.var(1), Arg.var(2), Arg.lit(64)],
+                ret_index=-1),
+    ]
+    con = console(["[SX 0] setresuid r=0 e=0",
+                   "[SX 1] openat r=3 e=0",
+                   "[SX 2] read r=14 e=0 md5=" + md5(b"world readable")])
+    (v, c, m, u), _ = check_reads(con, p, image=img)
+    assert v == [], v
 
 
 # ---------------------------------------------------------------------------
