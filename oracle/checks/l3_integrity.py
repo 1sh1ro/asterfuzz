@@ -93,6 +93,7 @@ class IntegrityOracle(Oracle):
     name = "l3.integrity"
     layer = "L3"
     kind = "integrity"
+    gate = "strict image + model"
 
     def applies(self, r):
         return r.model is not None and r.strict_image

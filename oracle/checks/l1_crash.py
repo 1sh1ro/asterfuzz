@@ -131,6 +131,7 @@ class CrashOracle(Oracle):
     name = "l1.crash"
     layer = "L1"
     kind = "crash"
+    gate = "always"
 
     def check(self, r):
         for sig in PANIC_SIGNS:
@@ -161,6 +162,7 @@ class HangOracle(Oracle):
     name = "l1.hang"
     layer = "L1"
     kind = "hang"
+    gate = "always"
 
     def check(self, r):
         if r.hung:

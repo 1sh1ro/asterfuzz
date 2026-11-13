@@ -19,6 +19,7 @@ class CrashConsistencyOracle(Oracle):
     name = "l5.crash-consistency"
     layer = "L5"
     kind = "crashcase"
+    gate = "power cut + strict image + model"
 
     def applies(self, r):
         return (r.crash_state is not None and not r.hung and not r.crashed

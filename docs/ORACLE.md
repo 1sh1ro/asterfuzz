@@ -78,7 +78,20 @@ L2 的判据全在 `oracle/model/`，按职责分文件，`__init__.py` 只做�
 | `syscalls/` | 按系统调用族拆分的处理器（namespace / fd / io / meta / xattr / watch / mount / cred / sync），`SysReplay` 由这些 mixin 组装 |
 | `syscalls/base.py` | 描述符表、参数强制、路径解析、回放驱动 |
 
-拆分是纯搬移：397 个测试在拆分前后一致通过；处理器仍由 `getattr(self, "sc_"+name)` 派发，因此能力检测改为 `hasattr`（处理器分布在 mixin 里）。
+拆分是纯搬移：测试在拆分前后一致通过；处理器仍由 `getattr(self, "sc_"+name)` 派发，因此能力检测改为 `hasattr`（处理器分布在 mixin 里）。
+
+## 运行时的 oracle 状态
+
+注册表里是 12 个 oracle。`python -m oracle.main oracles` 不需要镜像或启动，直接列出每个
+oracle 的 name / layer / gate。
+
+每轮 `check()` 返回的 `oracles` 里，每个**已注册** oracle 都有一行
+`{name, layer, kind, gate, applied, findings}`——gate 不成立时 `applied=false` 也有一行。
+"这轮没读证据"和"读了但没发现"是两件事，只报 findings 会让前者看起来像后者。
+
+- 运行结束打印汇总：每个 oracle 的 `applied N/轮数`、findings 数、gate；
+- `--oracle-trace` 每轮打印启用了哪些、哪些被 gate；
+- `cov_curve.csv` 追加 `oracles` 列（本轮的 applied/total）。
 
 ## L1 崩溃与挂死
 

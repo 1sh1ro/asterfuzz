@@ -48,6 +48,7 @@ class LeakOracle(Oracle):
     name = "l4.leak"
     layer = "L4"
     kind = "leak"
+    gate = "boot finished + strict image + both images"
 
     def applies(self, r):
         return (not r.hung and not r.crashed and r.strict_image

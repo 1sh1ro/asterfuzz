@@ -101,6 +101,7 @@ class ReadbackOracle(Oracle):
     name = "l3.readback"
     layer = "L3"
     kind = "integrity"
+    gate = "boot finished + strict image + fixture"
 
     def applies(self, r):
         return (not r.hung and not r.crashed and r.strict_image
