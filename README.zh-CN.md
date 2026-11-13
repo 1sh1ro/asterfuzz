@@ -186,28 +186,88 @@ oracle 包也可以独立运行，完全不依赖 Rust 引擎就能驱动两个�
 python -m oracle.main --help
 ```
 
-### 选择被测文件系统
+## 被测文件系统
 
-`--fs`（或环境变量 `ASTERFUZZ_FS`）决定镜像维度构建、变异并挂载哪种文件系统。
-`ext2` 是默认值，也是目前唯一有符号模型的类型：
+### 目前支持
+
+| 类型 | 选择方式 | 镜像维度 | 种子构造 | 符号模型 |
+|---|---|---|---|---|
+| ext2 | 默认 | 在 superblock 推导出的 guard 之上 havoc / 块对齐 splice | `mke2fs -d` 从暂存目录填充；不需要 root，不需要 loop | 有（`MODEL = True`）：L2、L3 的模型半边、L4、L5 |
+| exFAT | `--fs exfat` | 结构 poke（boot region 与 FAT 字段），每次写入都修复主 boot checksum 与备份 boot region；sectors 0..23 之上 havoc；块对齐 splice | `mkfs.exfat --full-format` + loop 挂载填充；需要一次 root，之后复用镜像 | 无（`MODEL = False`）：L1 与不依赖模型的检查（`l3.preserved`、`l3.content`、`l3.privilege`、`l3.read-privilege`） |
 
 ```sh
 python -m oracle.main run -n 50 --fs exfat
 ```
 
-每种类型是 `oracle/fs/` 下的一个包，回答同样四个问题：如何造原始种子、
-如何变异镜像（含可挂载性闸门）、镜像里有哪些名字、模型从哪棵树开始回放。
-`ext2` 复用 `oracle/ext2fmt.py` 与 `model.tree_from_image`，并保留原来的扁平
-`WORKDIR/...` 布局。`exfat` 自带 boot region / FAT / 目录项读取器，复用原先只能
-手工调用的结构 poke（`tools/exfat_poke.py`），且 `MODEL = False`：L2、L3 的模型
-半边、L4、L5 都需要还不存在的 exFAT `SysReplay`，所以运行时会打印
-`model=off (L1-only)`，只判定 L1 与不依赖模型的检查，而不是对着空树制造差异。
+`ext2` 保留原来的扁平 `WORKDIR/...` 布局；其他类型用 `WORKDIR/fs/<name>/`
+（种子、目标镜像、ISO、console 日志），两种类型不会互相覆盖；
+`ASTERFUZZ_SEED_IMAGE` 与 `ASTERFUZZ_ISO` 对任何类型仍然优先。ISO 构建时把
+`AFASTYPE=<MOUNT_TYPE>` 写进 guest 命令行，guest 用它挂载 `/dev/vda`。
 
-非 ext2 的运行产物放在 `WORKDIR/fs/<name>/`（种子、目标镜像、ISO、console 日志），
-两种类型不会互相覆盖；`ASTERFUZZ_SEED_IMAGE` 与 `ASTERFUZZ_ISO` 对任何类型仍然
-优先。exFAT 种子用 `mkfs.exfat` + loop 挂载构建（它没有 `mke2fs -d` 那样的
-按目录填充选项），因此需要一次 root；镜像建好后会复用。种子树里的符号链接与
-FIFO 在 exFAT 上不存在。
+### 怎么适配
+
+一个驱动就是 `oracle/fs/<name>/` 一个包，再在 `oracle/fs/__init__.py` 里加一行，
+`oracle.main run --fs <name>` 即可使用：
+
+| 接口 | 含义 |
+|---|---|
+| `NAME`、`MOUNT_TYPE` | `--fs` 的取值与 guest 的 `mount -t` 字符串 |
+| `MODEL` | 符号模型是否认识这种 on-disk 格式 |
+| `make_seed(path) -> bytes` | 造（或复用）一个已填充的原始镜像 |
+| `make_image_mutator(seed)` | 可调用 `(base, donor, rng) -> bytes`，带 `.usable(img)` 可挂载性闸门 |
+| `image_kinds(img)` | 生成器用的 `{path: FO_*}` 名字词表 |
+| `tree(img)` | 模型回放用的起始 `Tree` |
+| `detect(img)` | 按 magic 识别类型，`oracle.mkseeds` 用 |
+
+每一项实际要解决什么：
+
+1. **种子。** 优先不需要 root 的构造方式（ext2 的 `mke2fs -d`）。格式没有
+   populate-from-directory 选项时，loop 挂载一次、写树、卸载、保留成品镜像；
+   需要 root 就明说，不能把空镜像喂给下游。
+2. **Guard。** 解析出内核真正会读的元数据边界；边界之下做 havoc 只会让挂载失败、
+   浪费一次 boot。
+3. **`usable()`。** 挂不上的候选学不到东西：先检查内核最先检查的结构（magic、
+   boot checksum、根簇/根 inode），并在每次结构 poke 后修复校验和——exFAT 要同时
+   修复主 checksum 和备份 boot region。
+4. **树读取器。** 名字、类型、大小是生成器取路径的来源，必须和变异器用同一份解析，
+   否则模型与生成器的认知会分叉。
+5. **能力差异。** 格式之间能表达的东西不同：exFAT 没有符号链接、FIFO、硬链接、
+   POSIX 权限位和 xattr，uid/gid 来自挂载选项。种子树要按能力过滤，这些调用在模型
+   支持之前应当预期 ENOTSUP。
+
+`MODEL = True` 还要求在 `oracle/model/` 里有对应的 on-disk 语义：该格式的树构造，
+以及文件系统特有的 errno 规则（ext2 模型里已有若干，例如 `FA_EXT2_MODES`）。没有
+这些之前保持 `MODEL = False`：`main.py` 会传 `strict_image=False`，运行打印
+`model=off (L1-only)`，L2、L3 的模型半边、L4、L5 静默，而不是对着空树制造差异。
+
+`tests/test_fs_registry.py` 是模板：用真实 boot region 当 checksum 基准、用规格形状
+的卷测读取器、测变异器长度与 `usable()`、注册表默认值、以及按类型的产物目录。
+
+### 未来候选
+
+| 候选 | 镜像变异 | 需要什么 |
+|---|---|---|
+| ext4 | 大部分适用 | extents / 64bit / checksum 解析；extent 出现后 ext2 模型不够用 |
+| overlayfs | 部分（upper 层） | 两层 + 挂载选项枚举，以及带挂载点栈的模型 |
+| procfs / cgroupfs | 不适用 | 伪文件系统：节点/控制文件模板，不是镜像 |
+| tmpfs | 不适用 | 没有 on-disk 格式；分配器与 cgroup 语义 |
+| btrfs / xfs | 可以，但昂贵 | 每种文件系统都要完整格式解析器与模型；工作量在解析器本身 |
+| virtiofs | 不适用 | host 侧 `virtiofsd` + 第二个设备；属于部署，不是 fuzzer |
+
+`mount(2)`、inotify、range lock 是**系统调用词表**，不是文件系统：需要的是
+`oracle/syscalls.py` 的表项与模型状态，完全不涉及镜像。它们和 `--fs` 维度分开推进。
+
+### 需要改动哪里
+
+- `oracle/fs/<name>/` —— 驱动（种子、变异器、名字词表、树、detect）。
+- `oracle/fs/__init__.py` —— `PROFILES` 里加一行。
+- `oracle/config.py` —— 非 `ext2` 类型不需要改：按类型的目录与 seed/ISO 名字已经
+  从 `--fs` 推导。
+- `oracle/model/` —— 只在打开 `MODEL` 时需要：该格式的树构造与各系统调用族里的
+  errno 规则。
+- `engine/src/image.rs` 与 `engine/src/executor.rs` —— Rust 引擎的路径池仍只解析
+  ext2，且写死 `seed_ext2.img`；要让引擎跑其他类型，得由 Python 侧提供路径池与
+  fixture（计划中），或者再写一份 Rust 解析器。
 
 完整调用方式、吞吐上限、以及如何复现一条发现，见 `engine/README.md`。
 
