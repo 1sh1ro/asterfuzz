@@ -1,6 +1,6 @@
 """asterfuzz: two-dimension fuzzer with coverage-guided feedback.
 
-Dimension A: ext2 disk image bytes (struct pokes + havoc).
+Dimension A: filesystem image bytes (ext2 by default; --fs picks the type).
 Dimension B: syscall programs -- a mountable image plus a sequence of raw
     syscalls issued against it, in the shape Hydra fuzzes Asterinas. A
     program is a parsed list of calls with named arguments, not a byte blob,
@@ -24,10 +24,10 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import config, generator as gen_mod, model, oracle
+from . import config, fs as fs_mod, generator as gen_mod, model, oracle
 from . import fuzzer as fuzzer_mod
-from .fuzzer import Executor, Feedback, Corpus, make_image_mutator
-from .program import serialize, FO_FILE, FO_DIR, FO_SYMLINK, FO_FIFO
+from .fuzzer import Executor, Feedback, Corpus
+from .program import serialize, FO_FILE, FO_DIR, FO_SYMLINK
 
 # Share of rounds that run on the pristine seed, i.e. the share whose errno
 # matrix is judged against the symbolic model. The rest draw a perturbed
@@ -140,7 +140,7 @@ def build_sysexec() -> Path:
     return out
 
 
-def build_guest_iso(sysexec: Path):
+def build_guest_iso(sysexec: Path, fstype: str = "ext2"):
     workdir = str(config.WORKDIR)
     rootfs = Path(workdir) / "rootfs"
     subprocess.run(f"rm -rf {rootfs} && mkdir -p {rootfs}/bin", shell=True,
@@ -157,10 +157,10 @@ def build_guest_iso(sysexec: Path):
                    shell=True, check=True)
     subprocess.run(f"cp {workdir}/initramfs.cpio.gz {iso_root}/boot/initramfs.cpio.gz",
                    shell=True, check=True)
-    # AFASTYPE on the kernel command line picks the filesystem under test
-    # (default ext2). Written into grub.cfg here rather than patched per run:
-    # one ISO per type, no in-place edits of a built image.
-    fstype = os.environ.get("AFASTYPE", "ext2")
+    # AFASTYPE on the kernel command line picks the filesystem under test.
+    # Written into grub.cfg here rather than patched per run: one ISO per
+    # type (and one workdir per type, see config.use_fs), no in-place edits
+    # of a built image.
     cfg = (iso_root / "boot/grub/grub.cfg")
     if cfg.exists():
         t = cfg.read_text()
@@ -170,78 +170,6 @@ def build_guest_iso(sysexec: Path):
     subprocess.run(f"cd {workdir} && grub-mkrescue -o {config.ISO} iso_root "
                    f">/dev/null 2>&1", shell=True, check=True)
     print("[af] guest ISO built")
-
-
-# The tree the pristine fixture holds. A bare mke2fs image carries nothing but
-# `lost+found`, and a generator whose entire path vocabulary is one directory
-# spends its budget re-opening the same entry: the seed's job is to give the
-# syscall sequence somewhere to go, the way Hydra's seeds are a populated
-# filesystem rather than an empty one. This is deliberately ordinary -- nested
-# directories, a few files of differing length, a symlink, a fifo -- because
-# the interesting calls (rename across directories, unlink of a deep name,
-# chmod of something the caller does not own) need those shapes to exist.
-SEED_TREE = {
-    "d1": None,
-    "d1/x": b"x" * 64,
-    "d1/sub": None,
-    "d1/sub/deep": b"deep" * 200,
-    "d1/empty": None,
-    "f1": b"hello asterinas\n",
-    "f2": b"",
-    "top": b"t" * 4096,
-}
-
-
-def make_seed(seed_path: Path) -> bytes:
-    """The pristine fixture, rebuilt if it is too empty to be worth using.
-
-    Built with `mke2fs -d`, which populates the filesystem from a staging
-    directory without mounting anything, so no loop device and no root. The
-    emptiness check matters: an 8 MB image that parses fine and holds one
-    directory is a perfectly good ext2 image and a useless seed, and nothing
-    downstream complains about it -- the run just runs, finds almost no
-    new coverage, and reports a quiet week.
-    """
-    if seed_path.exists() and seed_path.stat().st_size >= 1024:
-        if len(image_paths(seed_path.read_bytes())) > 2:
-            return seed_path.read_bytes()
-        print("[af] seed image holds nothing but lost+found; repopulating")
-    seed_path.parent.mkdir(parents=True, exist_ok=True)
-    stage = config.WORKDIR / "seedtree"
-    subprocess.run(f"rm -rf {stage}", shell=True, check=True)
-    for rel, content in SEED_TREE.items():
-        d = stage / rel
-        if content is None:
-            d.mkdir(parents=True, exist_ok=True)
-            continue
-        d.parent.mkdir(parents=True, exist_ok=True)
-        d.write_bytes(content)
-    # A symlink and a fifo need the staging tree to be built with mknod, not
-    # just written; both are shapes Hydra's seeds carry and both take different
-    # code paths in every *at syscall that names them.
-    subprocess.run(f"ln -sf ../f1 {stage}/d1/link", shell=True, check=True)
-    subprocess.run(f"mkfifo {stage}/d1/pipe", shell=True, check=True)
-    # mke2fs will not size a file it is asked to create ("no size was
-    # specified"), so the fixture is laid down as a zero-filled file first and
-    # formatted in place with -F. Written to a temporary name and moved into
-    # place only on success: a failed mke2fs that truncates the fixture first
-    # leaves a truncated image that still parses as ext2 and still mounts, as
-    # an empty filesystem.
-    tmp = seed_path.with_suffix(".new")
-    subprocess.run(f"rm -f {tmp}", shell=True, check=True)
-    tmp.write_bytes(bytes(8 * 1024 * 1024))
-    r = subprocess.run(
-        f"mke2fs -q -F -b 4096 -I 128 -d {stage} {tmp} 2>&1",
-        shell=True, capture_output=True)
-    if r.returncode != 0 or not tmp.exists():
-        print("[af] ERROR: mke2fs failed:\n"
-              + r.stdout.decode(errors="replace")[:1500]
-              + r.stderr.decode(errors="replace")[:1500])
-        raise SystemExit(1)
-    tmp.replace(seed_path)
-    print("[af] mkfs.ext2 seed created with "
-          f"{len(image_paths(seed_path.read_bytes())) - 1} name(s)")
-    return seed_path.read_bytes()
 
 
 def build_fixtures(seed_image, image_mut, n=6, base_seed=1013, n_from_corpus=2):
@@ -281,27 +209,6 @@ def build_fixtures(seed_image, image_mut, n=6, base_seed=1013, n_from_corpus=2):
     return out
 
 
-def image_kinds(img_data: bytes) -> dict:
-    """What the image holds: path -> FileObject type.
-
-    Read from the same ext2 parse the model uses, so the generator's belief
-    about the fixture and the model's belief cannot drift apart. A generator
-    that thinks a directory is a file sends every op naming it into ENOTDIR
-    and calls that a finding.
-    """
-    tree = model.tree_from_image(img_data)
-    if not tree:
-        return {}
-    tmap = {"dir": FO_DIR, "symlink": FO_SYMLINK, "file": FO_FILE,
-            "fifo": FO_FIFO}
-    return {path: tmap.get(n["type"], FO_FILE)
-            for path, n in tree.nodes.items() if path}
-
-
-def image_paths(img_data: bytes) -> list[str]:
-    return sorted(image_kinds(img_data))
-
-
 def main():
     ap = argparse.ArgumentParser(prog="asterfuzz")
     ap.add_argument("cmd", choices=["run", "show"])
@@ -313,21 +220,31 @@ def main():
     ap.add_argument("--no-cov", action="store_true",
                     help="run blind: skip the minicov dump even if "
                          "ASTERFUZZ_MINICOV is set")
+    ap.add_argument("--fs", choices=fs_mod.names(),
+                    default=os.environ.get("ASTERFUZZ_FS", fs_mod.DEFAULT),
+                    help="filesystem under test (default: ext2). The image "
+                         "dimension, the seed fixture, and AFASTYPE on the "
+                         "guest command line all follow it")
     args = ap.parse_args()
 
+    drv = fs_mod.get(args.fs)
+    config.use_fs(args.fs)
     workdir = str(config.WORKDIR)
     Path(workdir).mkdir(parents=True, exist_ok=True)
     use_cov = not args.no_cov
     rng = random.Random(args.seed)
 
     seed_path = config.SEED_IMAGE
-    seed_image = make_seed(seed_path)
-    image_mut = make_image_mutator(seed_image)
+    seed_image = drv.make_seed(seed_path)
+    image_mut = drv.make_image_mutator(seed_image)
     fixtures = build_fixtures(seed_image, image_mut)
-    base_kinds = image_kinds(seed_image)
+    base_kinds = drv.image_kinds(seed_image)
     base_paths = sorted(base_kinds)
+    print(f"[af] fs={drv.NAME} seed={seed_path} "
+          f"model={'on' if drv.MODEL else 'off (L1-only; no symbolic model)'}",
+          flush=True)
     print(f"[af] fixtures: {len(fixtures)} (index 0 = pristine seed), "
-          f"image holds {len(base_paths) - 1} name(s): "
+          f"image holds {len(base_paths)} name(s): "
           f"{sum(1 for k in base_kinds.values() if k == FO_DIR)} dir, "
           f"{sum(1 for k in base_kinds.values() if k == FO_FILE)} file, "
           f"{sum(1 for k in base_kinds.values() if k == FO_SYMLINK)} symlink",
@@ -353,7 +270,7 @@ def main():
         sysexec = build_sysexec()
         if sysexec is None:
             raise SystemExit(1)
-        build_guest_iso(sysexec)
+        build_guest_iso(sysexec, drv.MOUNT_TYPE)
     ex = Executor(use_cov=use_cov)
     feedback = Feedback()
     corpus = Corpus(seed_prog, seed=args.seed)
@@ -410,7 +327,7 @@ def main():
         prog.active_fds = [f for f in prog.active_fds
                            if f[1] in set(base_paths)]
 
-        base_tree = model.tree_from_image(bytes(img_data))
+        base_tree = drv.tree(bytes(img_data))
         labels = []
         if it > 1:
             labels += g.mutate(prog)
@@ -455,7 +372,8 @@ def main():
 
         replay = model.replay(prog, base=base_tree)
         verdict = oracle.check(console, prog, replay,
-                               strict_image=not image_dirty,
+                               strict_image=(not image_dirty
+                                             and drv.MODEL),
                                dur=dur, timeout_s=config.BOOT_TIMEOUT_S,
                                timed_out=timed_out,
                                base_image=bytes(img_data),

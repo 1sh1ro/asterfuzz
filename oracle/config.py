@@ -22,6 +22,8 @@ BUILD = ASTERINAS / "test/initramfs/build"
 # box; a missing seed is not an error anyone would notice until a round came
 # back with an empty mount, which looks exactly like a filesystem bug.
 WORKDIR = _p("ASTERFUZZ_WORKDIR", "/home/ubuntu/asterfuzz")
+_BASE_WORKDIR = WORKDIR
+FS = os.environ.get("ASTERFUZZ_FS", "ext2")
 SEED_IMAGE = _p("ASTERFUZZ_SEED_IMAGE", WORKDIR / "seed_ext2.img")
 WORKLOAD_IMAGE = WORKDIR / "ops.img"
 TARGET_IMAGE = WORKDIR / "disk.img"
@@ -84,3 +86,33 @@ ROLES = (UID_ROOT, UID_USER)
 BOOT_TIMEOUT_S = 150
 # Grace for process teardown after `timeout` fires.
 BOOT_TIMEOUT_GRACE_S = 3
+
+def use_fs(name: str, base=None) -> Path:
+    """Point the run's files at one filesystem's own directory.
+
+    ext2 keeps the historic flat layout (`WORKDIR/seed_ext2.img`,
+    `WORKDIR/disk.img`, `WORKDIR/asterfuzz.iso`): existing boxes and
+    `ASTERFUZZ_SKIP_BUILD=1` prebuilt ISOs have to keep working untouched.
+    Every other type gets `<base>/fs/<name>/`, so a run of one type cannot
+    overwrite another's seed, target image, ISO, or console log. That is the
+    "different folders" half of adding a type: the code is separated by
+    package (`oracle/fs/<name>/`), the run artifacts by directory.
+
+    Per-path environment overrides still win, because an operator pointing
+    `ASTERFUZZ_SEED_IMAGE` at a hand-built fixture means it for any type.
+    `base` exists for tests; the driver passes nothing.
+    """
+    global FS, WORKDIR, SEED_IMAGE, WORKLOAD_IMAGE, TARGET_IMAGE, ISO
+    global CONSOLE_LOG
+    FS = name
+    root = Path(base) if base is not None else _BASE_WORKDIR
+    if name == "ext2":
+        WORKDIR = root
+    else:
+        WORKDIR = root / "fs" / name
+    SEED_IMAGE = _p("ASTERFUZZ_SEED_IMAGE", WORKDIR / f"seed_{name}.img")
+    WORKLOAD_IMAGE = WORKDIR / "ops.img"
+    TARGET_IMAGE = WORKDIR / "disk.img"
+    ISO = _p("ASTERFUZZ_ISO", WORKDIR / "asterfuzz.iso")
+    CONSOLE_LOG = WORKDIR / "console.log"
+    return WORKDIR

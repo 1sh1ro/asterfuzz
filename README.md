@@ -2,9 +2,10 @@
 
 Coverage-guided syscall-sequence fuzzing for the [Asterinas](https://github.com/asterinas/asterinas) kernel.
 
-A test case here is **a syscall sequence, not a byte blob**. A complete seed is an ext2
-image, mounted, then a sequence of raw syscalls executed against it. The fuzzer
-mutates both dimensions and judges the result on a real QEMU boot.
+A test case here is **a syscall sequence, not a byte blob**. A complete seed is a
+filesystem image (ext2 by default; `--fs` selects another type), mounted, then a
+sequence of raw syscalls executed against it. The fuzzer mutates both dimensions
+and judges the result on a real QEMU boot.
 
 > 中文版见 [README.zh-CN.md](README.zh-CN.md)
 
@@ -252,6 +253,36 @@ the Rust engine at all:
 ```sh
 python -m oracle.main --help
 ```
+
+### Choosing the filesystem under test
+
+`--fs` (or `ASTERFUZZ_FS`) selects which filesystem the image dimension
+builds, mutates, and mounts. `ext2` is the default and the only type with a
+symbolic model:
+
+```sh
+python -m oracle.main run -n 50 --fs exfat
+```
+
+Each type is one package under `oracle/fs/`, answering the same four
+questions: how to build a pristine seed, how to mutate an image (plus the
+mountability gate), which names the image holds, and which tree the model
+replays against. `ext2` reuses `oracle/ext2fmt.py` and
+`model.tree_from_image` and keeps the old flat `WORKDIR/...` layout. `exfat`
+has its own boot-region/FAT/directory reader, reuses the structural pokes
+that used to be a hand-run tool only (`tools/exfat_poke.py`), and is
+`MODEL = False`: L2, the model half of L3, L4, and L5 need an exFAT
+`SysReplay` that does not exist yet, so the run prints
+`model=off (L1-only)` and judges only L1 plus the model-free checks instead
+of manufacturing divergences from an empty tree.
+
+Non-ext2 artifacts live under `WORKDIR/fs/<name>/` — seed, target image, ISO,
+console log — so two types cannot overwrite each other; `ASTERFUZZ_SEED_IMAGE`
+and `ASTERFUZZ_ISO` still override the paths for any type. The exFAT seed is
+built with `mkfs.exfat` plus a loop mount (it has no
+populate-from-directory option like `mke2fs -d`), so it needs root once; the
+finished image is reused afterwards, and the seed tree's symlink and fifo
+simply do not exist on exFAT.
 
 See `engine/README.md` for the full invocation, the throughput ceiling, and how
 to reproduce a finding.

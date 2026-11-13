@@ -22,8 +22,8 @@ import random
 import sys
 from pathlib import Path
 
+from . import fs as fs_mod
 from . import generator as gen_mod
-from .main import image_kinds
 from .program import FO_DIR, FO_FILE, FO_FIFO, FO_SYMLINK, serialize
 
 
@@ -38,10 +38,15 @@ def main(argv):
     base = int(argv[5]) if len(argv) > 5 else 1
 
     img = img_path.read_bytes()
-    kinds = image_kinds(img)
+    name = fs_mod.detect(img)
+    if name is None:
+        print(f"mkseeds: {img_path} is not a filesystem this tree knows; "
+              f"refusing to generate a corpus against it")
+        return 1
+    kinds = fs_mod.get(name).image_kinds(img)
     if not kinds:
-        print(f"mkseeds: {img_path} does not parse as ext2; refusing to "
-              f"generate a corpus against it")
+        print(f"mkseeds: {img_path} parses as {name} but holds no names"
+              f"; refusing to generate a corpus against it")
         return 1
     base_paths = sorted(kinds)
     outdir.mkdir(parents=True, exist_ok=True)

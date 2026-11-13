@@ -28,7 +28,7 @@ these directly (`canary.py`, `cmin.py`, `reach.py`, `select_cases.py`,
 | `mkbatch.py` | Build the batch workload image (sysexec's `AFBATCH1` TOC) for Tier 0 replay |
 | `mkiso.py` | Splice an initramfs into an existing coverage ISO at the ISO9660 level, under the size constraint grub imposes |
 | `dumpsys.py` | Emit the engine's syscall table and operator values from `oracle/syscalls.py` and `ci/operators.json`, and a seed corpus from a directory of `.prog` files |
-| `exfat_poke.py` | Structural exFAT pokes with checksum recompute — the capability for bringing exFAT into the mutation space |
+| `exfat_poke.py` | Structural exFAT pokes with checksum recompute (the same code the `--fs exfat` mutator uses; the hand-run entry point) |
 
 ## Coverage and blobs
 

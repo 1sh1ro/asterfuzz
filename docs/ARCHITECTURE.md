@@ -88,6 +88,25 @@ minicov 打开且没有显式给基线时，引擎自己对每个 fixture 各启
 
 预铸镜像池：`ASTERFUZZ_NO_FIXBUILD=1` 让引擎跳过 fixture 构建，直接使用 `ASTERFUZZ_FIXDIR` 里已有的镜像。标定阶段用它把“测过的”那组镜像原样喂给正式运行。
 
+### 文件系统类型
+
+Python 驱动的镜像维度是可选的：`--fs ext2|exfat`（默认 ext2，环境变量
+`ASTERFUZZ_FS` 同义）。每种类型是 `oracle/fs/<name>/` 下的一个包，提供四件事：
+
+- `make_seed(path)`：造原始种子镜像；
+- `make_image_mutator(seed)`：`(base, donor, rng) -> bytes`，附带 `.usable(img)` 可挂载性闸门；
+- `image_kinds(img)`：镜像里的名字 → `FO_*`，供生成器取路径池；
+- `tree(img)`：模型回放用的起始树。
+
+`MODEL` 标记 `model.tree_from_image` 是否认识这种 on-disk 格式。exFAT 目前是
+`False`，`main.py` 因此传 `strict_image=False`：只跑 L1 与不依赖模型的检查
+（内核视角的保留性、越权不变式），L2、L3 模型半边、L4、L5 静默——这与“镜像被
+扰动到模型读不懂”是同一个既有状态，只是按类型显式化。运行产物按类型分目录
+（`WORKDIR/fs/<name>/`），ext2 保留原来的扁平布局。
+
+Rust 引擎的路径池（`engine/src/image.rs`）仍然只解析 ext2，`--fs` 目前只作用于
+Python 驱动。
+
 ## 配置
 
 所有路径与执行器参数都能用环境变量覆盖（`oracle/config.py`、`engine/src/executor.rs`）：`ASTERFUZZ_QEMU`、`_CPU`、`_ACCEL`、`_ISO`、`_SEED_IMAGE`、`_OVMF`、`_ASTERINAS`、`_MINICOV`、`_MON_SOCK`、`_LLVM_PROFDATA`、`_KERNEL_ELF`、`_LD_LIBRARY_PATH`、`_WORKDIR`。`ASTERFUZZ_SKIP_BUILD=1` 让 oracle 直接使用预构建 ISO，不需要本机有内核源码树。

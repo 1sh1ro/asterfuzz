@@ -30,7 +30,7 @@ import shutil
 import sys
 
 from .analyze_img import describe_bytes
-from .fuzzer import make_image_mutator
+from .fs.ext2 import make_image_mutator
 
 
 def main(argv):
