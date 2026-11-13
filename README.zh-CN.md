@@ -192,8 +192,8 @@ python -m oracle.main --help
 
 | 类型 | 选择方式 | 镜像维度 | 种子构造 | 符号模型 |
 |---|---|---|---|---|
-| ext2 | 默认 | 在 superblock 推导出的 guard 之上 havoc / 块对齐 splice | `mke2fs -d` 从暂存目录填充；不需要 root，不需要 loop | 有（`MODEL = True`）：L2、L3 的模型半边、L4、L5 |
-| exFAT | `--fs exfat` | 结构 poke（boot region 与 FAT 字段），每次写入都修复主 boot checksum 与备份 boot region；sectors 0..23 之上 havoc；块对齐 splice | `mkfs.exfat --full-format` + loop 挂载填充；需要一次 root，之后复用镜像 | 无（`MODEL = False`）：L1 与不依赖模型的检查（`l3.preserved`、`l3.content`、`l3.privilege`、`l3.read-privilege`） |
+| ext2 | 默认 | 在 metadata 区间（位图、inode 表、目录块）内 havoc / 块对齐 splice | `mke2fs -d` 从暂存目录填充；不需要 root，不需要 loop | 有（`MODEL = True`）：L2、L3 的模型半边、L4、L5 |
+| exFAT | `--fs exfat` | 结构 poke（boot region 与 FAT 字段），每次写入都修复主 boot checksum 与备份 boot region；在 metadata 区间（FAT、目录簇、分配位图）内 havoc；块对齐 splice | `mkfs.exfat --full-format` + loop 挂载填充；需要一次 root，之后复用镜像 | 无（`MODEL = False`）：L1 与不依赖模型的检查（`l3.preserved`、`l3.content`、`l3.privilege`、`l3.read-privilege`） |
 
 ```sh
 python -m oracle.main run -n 50 --fs exfat
@@ -217,6 +217,7 @@ python -m oracle.main run -n 50 --fs exfat
 | `make_image_mutator(seed)` | 可调用 `(base, donor, rng) -> bytes`，带 `.usable(img)` 可挂载性闸门 |
 | `image_kinds(img)` | 生成器用的 `{path: FO_*}` 名字词表 |
 | `tree(img)` | 模型回放用的起始 `Tree` |
+| `metadata_ranges(img)` | 内核按元数据解析的字节区间；havoc 与 splice 只在其中进行（`[]` 回退到整条尾巴） |
 | `detect(img)` | 按 magic 识别类型，`oracle.mkseeds` 用 |
 
 每一项实际要解决什么：
@@ -229,8 +230,9 @@ python -m oracle.main run -n 50 --fs exfat
 3. **`usable()`。** 挂不上的候选学不到东西：先检查内核最先检查的结构（magic、
    boot checksum、根簇/根 inode），并在每次结构 poke 后修复校验和——exFAT 要同时
    修复主 checksum 和备份 boot region。
-4. **树读取器。** 名字、类型、大小是生成器取路径的来源，必须和变异器用同一份解析，
-   否则模型与生成器的认知会分叉。
+4. **树读取器与 metadata 区间。** 名字、类型、大小是生成器取路径的来源，必须和
+   变异器用同一份解析；同一份解析也给出变异器瞄准的 metadata 区间。落在文件数据或
+   空闲块里的翻转会被原样读回，不会改变内核行为。
 5. **能力差异。** 格式之间能表达的东西不同：exFAT 没有符号链接、FIFO、硬链接、
    POSIX 权限位和 xattr，uid/gid 来自挂载选项。种子树要按能力过滤，这些调用在模型
    支持之前应当预期 ENOTSUP。

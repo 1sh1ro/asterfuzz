@@ -11,6 +11,7 @@ import struct
 
 from ...model import tree_from_image
 from .kinds import image_kinds, image_paths  # noqa: F401
+from .metadata import metadata_ranges
 from .mutate import make_image_mutator
 from .seed import make_seed
 

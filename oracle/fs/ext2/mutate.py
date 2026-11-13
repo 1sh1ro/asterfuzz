@@ -16,6 +16,14 @@ that observes nothing. The image being mutated is a corpus entry earlier
 rounds already modified, so the guard position is no longer guaranteed to be
 the seed's and is re-derived each round.
 
+Havoc and splice are confined to `metadata_ranges()` -- the group bitmaps,
+inode tables and directory blocks the kernel actually parses -- rather than
+to everything above the guard. On a sparse fixture the tail is almost all
+free blocks and file data, and a flip there is served back verbatim: the
+guest runs no new code. The mountability gate below is what keeps the
+metadata-aimed candidates from becoming fixtures when a flip breaks the
+volume.
+
 The returned mutator also gates which images may become a parent: a
 superblock that no longer parses must not propagate, so main.py consults
 `usable()` before inheriting an entry's image. Without that gate a single
@@ -25,6 +33,7 @@ parse() is what stands in for it.
 """
 from ... import ext2fmt
 from ..base import havoc, splice
+from .metadata import metadata_ranges
 
 
 def make_image_mutator(seed_image):
@@ -57,11 +66,12 @@ def make_image_mutator(seed_image):
                 data[min(len(data) - 1, lo)] ^= 0xFF
             return bytes(data)
 
+        regions = metadata_ranges(data)
         if rng.random() < 0.25:
-            splice(data, donor, rng, L.bs, L.guard)
-        havoc(data, rng, L.guard)
+            splice(data, donor, rng, L.bs, L.guard, regions=regions)
+        havoc(data, rng, L.guard, regions=regions)
         if bytes(data) == base:
-            havoc(data, rng, L.guard)
+            havoc(data, rng, L.guard, regions=regions)
         if bytes(data) == base:
             data[L.guard] ^= 0xFF
         return bytes(data)

@@ -39,6 +39,8 @@ CHECKSUM_SKIP = frozenset({106, 107, 112})   # VolumeFlags, PercentInUse
 
 EOC = 0xFFFFFFF8            # first end-of-chain marker
 BAD_CLUSTER = 0xFFFFFFF7
+ENTRY_BITMAP = 0x81
+ENTRY_UPCASE = 0x82
 ENTRY_FILE = 0x85
 ENTRY_STREAM = 0xC0
 ENTRY_NAME = 0xC1
@@ -230,13 +232,18 @@ def _entry_set(img, layout: Layout, cluster_list, slot):
 
 
 def walk(img: bytes, layout: "Layout | None" = None, max_nodes=4000,
-         max_depth=12) -> dict:
+         max_depth=12, clusters=None) -> dict:
     """What the volume holds: relative path -> node, root included as "".
 
     A node is {"type": "dir"|"file", "size": int}. Directories are entered
     through their entry set; a directory that is not a FAT chain
     (`NoFatChain`, the spec's contiguous allocation) is read as a contiguous
     run instead, which is what mkfs.exfat and every Windows formatter write.
+
+    `clusters`, when given, receives the number of every directory cluster
+    visited. That is the metadata map the mutator aims at: directory entry
+    sets are what a lookup or readdir parses, while file data clusters are
+    not.
     """
     layout = layout or parse(img)
     if layout is None:
@@ -252,18 +259,21 @@ def walk(img: bytes, layout: "Layout | None" = None, max_nodes=4000,
             return
         visited.add(key)
         try:
-            clusters = layout.dir_clusters(first, data_len, no_fat_chain)
+            entry_clusters = layout.dir_clusters(first, data_len,
+                                                 no_fat_chain)
         except ValueError:
             return
-        total = len(clusters) * layout.cluster_bytes // 32
+        if clusters is not None:
+            clusters.update(entry_clusters)
+        total = len(entry_clusters) * layout.cluster_bytes // 32
         slot = 0
         while slot < total:
-            f = _entry_set(img, layout, clusters, slot)
+            f = _entry_set(img, layout, entry_clusters, slot)
             if f is None:
                 # 0x00 is end-of-directory; anything else unknown is skipped
                 # one slot at a time (volume labels, bitmaps, vendor data).
                 off = layout.cluster_off(
-                    clusters[slot // (layout.cluster_bytes // 32)])
+                    entry_clusters[slot // (layout.cluster_bytes // 32)])
                 b = img[off + (slot % (layout.cluster_bytes // 32)) * 32]
                 if b == 0x00:
                     return
@@ -282,3 +292,64 @@ def walk(img: bytes, layout: "Layout | None" = None, max_nodes=4000,
 
     read_dir("", layout.root_cluster, 0, False, 0)
     return out
+
+
+def _bitmap_clusters(img: bytes, layout: Layout) -> list:
+    """Clusters of the allocation bitmap, read from the root entry set.
+
+    The bitmap is metadata: it decides which clusters are in use, and a
+    corrupted one changes what the kernel believes is free. It is a normal
+    entry set (0x81 followed by a 0xC0 stream extension) whose first cluster
+    and length are all the reader needs.
+    """
+    for start in layout.dir_clusters(layout.root_cluster, 0, False):
+        try:
+            base = layout.cluster_off(start)
+        except ValueError:
+            return []
+        per = layout.cluster_bytes // 32
+        for slot in range(per):
+            off = base + slot * 32
+            e = img[off:off + 32]
+            if not e or e[0] == 0x00:
+                return []
+            if e[0] != ENTRY_BITMAP:
+                continue
+            st = img[off + 32:off + 64]
+            if not st or st[0] != ENTRY_STREAM:
+                return []
+            first = struct.unpack_from("<I", st, 20)[0]
+            length = struct.unpack_from("<Q", st, 24)[0]
+            n = max(1, (length + layout.cluster_bytes - 1)
+                    // layout.cluster_bytes)
+            return list(range(first, first + n))
+    return []
+
+
+def metadata_ranges(img: bytes) -> list:
+    """Byte ranges a mount, lookup or readdir parses: FAT, dirs, bitmap.
+
+    File data clusters are excluded: a flip there is served back as data and
+    never changes what the kernel does. The boot region is excluded too --
+    it is checksummed, so a random flip only fails the mount; the aimed pokes
+    in `poke.py` are what mutate it, with the checksum repaired.
+    """
+    layout = parse(img)
+    if layout is None:
+        return []
+    n = len(img)
+    out = [(layout.fat_off * layout.bps,
+            min(n, (layout.fat_off + layout.fat_len) * layout.bps))]
+    clusters = set()
+    try:
+        walk(img, layout, clusters=clusters)
+        clusters.update(_bitmap_clusters(img, layout))
+    except ValueError:
+        pass
+    for c in clusters:
+        try:
+            off = layout.cluster_off(c)
+        except ValueError:
+            continue
+        out.append((off, min(n, off + layout.cluster_bytes)))
+    return sorted({r for r in out if r[1] > r[0]})

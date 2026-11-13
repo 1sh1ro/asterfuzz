@@ -7,7 +7,13 @@ A driver has to answer four questions, and no more:
   * `make_image_mutator(seed)` -- a callable `(base, donor, rng) -> bytes`
     carrying `.usable(img)`, the mountability gate;
   * `image_kinds(img)` -- which names the image holds, for the generator;
-  * `tree(img)` -- the starting tree the symbolic model replays against.
+  * `tree(img)` -- the starting tree the symbolic model replays against;
+  * `metadata_ranges(img)` -- the byte ranges the kernel parses as metadata
+    (bitmaps, inode tables, directory blocks, FAT, directory clusters). The
+    mutator aims its havoc and splice there: on a sparse fixture the rest of
+    the image is free blocks and file data, which the kernel serves back
+    verbatim. `[]` means "could not parse", and the mutator falls back to the
+    old whole-tail behaviour.
 
 `MODEL` says whether `model.tree_from_image` understands the format. It is
 not a promise about the driver: exFAT answers all four and still cannot be
