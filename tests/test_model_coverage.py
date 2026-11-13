@@ -66,8 +66,10 @@ def _build(name, args, tree=None, ids=None):
 # --------------------------------------------------------------------------
 
 def test_every_known_syscall_has_a_model_handler():
+    # `hasattr`, not `__dict__`: the handlers live in the per-family mixins
+    # the replayer is assembled from, and the dispatcher itself is a getattr.
     missing = [n for n in sorted(S.SYSCALLS)
-               if ("sc_" + n) not in SysReplay.__dict__]
+               if not hasattr(SysReplay, "sc_" + n)]
     assert not missing, ("syscalls the model cannot judge: %s -- each one is "
                          "an op the oracle will silently skip" % missing)
 

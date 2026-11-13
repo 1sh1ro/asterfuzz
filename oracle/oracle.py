@@ -2,7 +2,7 @@
 consistency.
 
 L1: crash/hang detection from serial console (panic signatures, timeout).
-L2: errno matrix — the model replay (model.py) derives an expected errno for
+L2: errno matrix — the model replay (`oracle/model/`) derives an expected errno for
     every syscall in the program; a syscall the kernel answered differently is
     a finding. This is the layer that carries the run: the confirmed bugs
     are all errno divergences (a permission check answered the wrong way, a
