@@ -254,35 +254,98 @@ the Rust engine at all:
 python -m oracle.main --help
 ```
 
-### Choosing the filesystem under test
+## Filesystems under test
 
-`--fs` (or `ASTERFUZZ_FS`) selects which filesystem the image dimension
-builds, mutates, and mounts. `ext2` is the default and the only type with a
-symbolic model:
+### Supported today
+
+| type | selected with | image dimension | seed construction | symbolic model |
+|---|---|---|---|---|
+| ext2 | default | havoc/splice above the superblock-derived guard | `mke2fs -d` from a staging tree; no root, no loop device | yes (`MODEL = True`): L2, the model half of L3, L4, L5 |
+| exFAT | `--fs exfat` | structural pokes (boot-region and FAT fields) with boot-checksum and backup-region repair, havoc above sectors 0..23, block splice | `mkfs.exfat --full-format` plus a loop mount to populate; needs root once, then the image is reused | no (`MODEL = False`): L1 and the model-free checks (`l3.preserved`, `l3.content`, `l3.privilege`, `l3.read-privilege`) |
 
 ```sh
 python -m oracle.main run -n 50 --fs exfat
 ```
 
-Each type is one package under `oracle/fs/`, answering the same four
-questions: how to build a pristine seed, how to mutate an image (plus the
-mountability gate), which names the image holds, and which tree the model
-replays against. `ext2` reuses `oracle/ext2fmt.py` and
-`model.tree_from_image` and keeps the old flat `WORKDIR/...` layout. `exfat`
-has its own boot-region/FAT/directory reader, reuses the structural pokes
-that used to be a hand-run tool only (`tools/exfat_poke.py`), and is
-`MODEL = False`: L2, the model half of L3, L4, and L5 need an exFAT
-`SysReplay` that does not exist yet, so the run prints
-`model=off (L1-only)` and judges only L1 plus the model-free checks instead
-of manufacturing divergences from an empty tree.
+`ext2` keeps the historic flat `WORKDIR/...` layout. Every other type gets
+`WORKDIR/fs/<name>/` for its seed, target image, ISO, and console log, so two
+types cannot overwrite each other; `ASTERFUZZ_SEED_IMAGE` and `ASTERFUZZ_ISO`
+still win when set. `AFASTYPE=<MOUNT_TYPE>` is written into the guest command
+line at ISO build time, and the guest mounts `/dev/vda` with it.
 
-Non-ext2 artifacts live under `WORKDIR/fs/<name>/` — seed, target image, ISO,
-console log — so two types cannot overwrite each other; `ASTERFUZZ_SEED_IMAGE`
-and `ASTERFUZZ_ISO` still override the paths for any type. The exFAT seed is
-built with `mkfs.exfat` plus a loop mount (it has no
-populate-from-directory option like `mke2fs -d`), so it needs root once; the
-finished image is reused afterwards, and the seed tree's symlink and fifo
-simply do not exist on exFAT.
+### Adding a filesystem
+
+A driver is one package, `oracle/fs/<name>/`, registered with one line in
+`oracle/fs/__init__.py`. `oracle.main run --fs <name>` then uses it:
+
+| API | meaning |
+|---|---|
+| `NAME`, `MOUNT_TYPE` | the `--fs` value and the guest's `mount -t` string |
+| `MODEL` | whether the symbolic model understands this on-disk format |
+| `make_seed(path) -> bytes` | build (or reuse) a populated pristine image |
+| `make_image_mutator(seed)` | callable `(base, donor, rng) -> bytes` with `.usable(img)`, the mountability gate |
+| `image_kinds(img)` | `{path: FO_*}` vocabulary for the generator |
+| `tree(img)` | the starting `Tree` the model replays against |
+| `detect(img)` | magic-based detection, used by `oracle.mkseeds` |
+
+What each one has to solve:
+
+1. **Seed.** Prefer a builder that needs no root (ext2's `mke2fs -d`). If the
+   format has no populate-from-directory option, mount it once (loop), write
+   the tree, unmount, and keep the finished image; say that root is required
+   instead of handing an empty image downstream.
+2. **Guard.** Parse enough geometry to know which bytes are metadata the
+   kernel reads. Havoc below that only fails the mount and burns a boot.
+3. **`usable()`.** A candidate that cannot mount teaches nothing: check the
+   structures the kernel checks first (magic, boot checksum, root cluster or
+   root inode), and repair checksums after every structural poke -- on exFAT
+   the main boot checksum *and* the backup boot region.
+4. **Tree reader.** Names, types and sizes are what the generator draws paths
+   from, and they must come from the same parser the mutator uses, or the
+   model's belief and the generator's diverge.
+5. **Capabilities.** Formats differ in what exists: exFAT has no symlink,
+   fifo, hard link, POSIX permission bits or xattrs, and uid/gid come from
+   mount options. Filter the seed tree, and expect ENOTSUP on the calls that
+   reach those features until a model knows better.
+
+`MODEL = True` also requires on-disk semantics in `oracle/model/`: a tree
+builder for the format and the filesystem's errno quirks (the ext2 model
+already carries several, e.g. `FA_EXT2_MODES`). Until that exists, leave
+`MODEL = False`: `main.py` passes `strict_image=False`, the run prints
+`model=off (L1-only)`, and L2, the model half of L3, L4 and L5 stay silent
+instead of manufacturing divergences from an empty tree.
+
+`tests/test_fs_registry.py` is the shape to copy: a real boot region as the
+checksum oracle, a spec-shaped volume for the reader, mutator length and
+`usable()` checks, registry defaults, and per-type artifact directories.
+
+### Candidates, and what each one needs
+
+| candidate | image mutation | what it needs |
+|---|---|---|
+| ext4 | yes, mostly | extents/64-bit/checksum parsing; the ext2 model is not enough once extents are in play |
+| overlayfs | partial (upper layer) | two layers plus mount-option enumeration, and a model with a mount stack |
+| procfs / cgroupfs | no | pseudo filesystems: node and control-file templates, not images |
+| tmpfs | no | no on-disk format at all; allocator and cgroup semantics |
+| btrfs / xfs | yes, expensive | a full format parser and model per filesystem; the parser is the work |
+| virtiofs | no | host `virtiofsd` and a second device; deployment, not the fuzzer |
+
+`mount(2)`, inotify and range locks are **syscall vocabulary**, not
+filesystems: they need entries in `oracle/syscalls.py` plus model state, and
+no image at all. They are tracked separately from the `--fs` dimension.
+
+### Where the code changes
+
+- `oracle/fs/<name>/` -- the driver (seed, mutator, kinds, tree, detect).
+- `oracle/fs/__init__.py` -- one line in `PROFILES`.
+- `oracle/config.py` -- nothing when the type is not `ext2`: per-type
+  directories and the seed/ISO names are derived from `--fs` already.
+- `oracle/model/` -- only when switching `MODEL` on: a tree builder for the
+  format and the errno quirks in the per-family handlers.
+- `engine/src/image.rs` and `engine/src/executor.rs` -- the Rust engine still
+  parses ext2 for its path pool and hardcodes `seed_ext2.img`; running the
+  engine on another type means feeding it the pool and fixture set from the
+  Python driver (planned), or writing a second Rust parser.
 
 See `engine/README.md` for the full invocation, the throughput ceiling, and how
 to reproduce a finding.
