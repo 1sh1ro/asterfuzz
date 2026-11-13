@@ -50,6 +50,7 @@ class InodeAccountingOracle(Oracle):
     name = "l3.inode-accounting"
     layer = "L3"
     kind = "integrity"
+    gate = "boot finished + fixture + kernel listing"
 
     def applies(self, r):
         return (not r.hung and not r.crashed

@@ -287,7 +287,8 @@ def check(console: str, ops, model_replay, strict_image: bool,
               post_image, crash_state, hung, crashed, stop_at, trace, dur,
               timeout_s)
 
-    findings = list(base.run_registry(r))
+    oracle_status: list[dict] = []
+    findings = list(base.run_registry(r, trace=oracle_status))
     matrix = [f for f in findings if f["layer"] == "L2"]
 
     seen = set()
@@ -303,6 +304,7 @@ def check(console: str, ops, model_replay, strict_image: bool,
         if (model_replay is not None or base_image is not None) else 0
 
     return {"findings": findings,
+            "oracles": oracle_status,
             "matrix_divergences": len(matrix),
             "integrity_mismatches": len(mism) + content_count,
             "l2_skipped": not strict_image,

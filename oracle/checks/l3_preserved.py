@@ -45,6 +45,7 @@ class PreservedOracle(Oracle):
     name = "l3.preserved"
     layer = "L3"
     kind = "integrity"
+    gate = "boot finished"
 
     def applies(self, r):
         return not r.hung and not r.crashed
