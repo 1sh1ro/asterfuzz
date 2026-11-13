@@ -215,6 +215,16 @@ runner 上内核 ISO + OVMF 是现成的；CI 层面以内核源码树 hash 为�
       长轮数（400）。产出直接喂给阶段 3 的晋升管道。**验收**：一次
       完整运行的数字进入 README 的测试段。
 
+### 阶段 4.5：镜像留存（已完成 ✅）
+
+- [x] 从已结束的运行把有测试价值的 ext2 镜像固化成回归种子：
+      `tools/retain_images.py`（指标 = finding 背书 × `describe_bytes`
+      命名字段差异，按字段签名去重，字典序排序而非加权和）+
+      `tools/imagedelta.py`（种子 delta，双哈希校验）+
+      `tools/canary.py`/`tools/mkcanary.py` 的 `image_delta` 用例接线
+      （带配对程序的留存用例跑完整 oracle，覆盖 L3/L4 证据）。
+      设计与验证记录见 `docs/IMAGE_RETENTION.md`。
+
 ### 阶段 5：吞吐加速器（与上面并行推进）
 
 - [ ] **oops 开关实验**（独立分支，半天）：`PANIC_ON_OOPS` 翻 false、

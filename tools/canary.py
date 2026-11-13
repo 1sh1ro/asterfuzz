@@ -176,12 +176,25 @@ def boot_case(rec, manifest, seed_bytes, work, env, timeout_s=150):
         disk = seed_bytes
     else:
         import mkcanary
-        disk = mkcanary.build_image(rec, seed_bytes)
+        if rec.get("image_delta"):
+            # A retained image (canary/images.json): the delta is applied to
+            # the seed on the runner, same rule as build_image's recipes.
+            disk = mkcanary.build_image_delta(
+                rec, os.path.join(manifest["dir"], "images"), seed_bytes)
+        else:
+            disk = mkcanary.build_image(rec, seed_bytes)
         # An image case still needs *a* workload: the guest's init reads the
         # second disk before it mounts anything, so an absent ops.img is a
         # harness failure indistinguishable from the panic being observed.
-        workload = open(os.path.join(manifest["dir"],
-                                     manifest["carrier"]["file"]), "rb").read()
+        # A retained case may carry the program that ran against it, which
+        # makes the boot a semantic (L2/L3) probe instead of a bare mount.
+        if rec.get("file"):
+            workload = open(os.path.join(manifest["dir"], rec["file"]),
+                            "rb").read()
+        else:
+            workload = open(os.path.join(manifest["dir"],
+                                         manifest["carrier"]["file"]),
+                            "rb").read()
 
     open(os.path.join(work, "ops.img"), "wb").write(
         workload + b"\x00" * ((-len(workload)) % 512))
@@ -227,6 +240,19 @@ def run_case(rec, ctx):
         expects, enabled, notes = predict(rec_case, ctx)
     findings = l1_findings(obs["console"], obs["rc"], obs["timed_out"])
     l2 = l2_findings(obs["console"], expects, enabled, notes)
+    # A retained case (canary/images.json) carries the program that produced
+    # its evidence, and that evidence is usually L3/L4 -- ownership
+    # preservation, integrity -- which l1/l2's serial-log parsing cannot see.
+    # Judge it with the same oracle the engine's bridge uses, over the bytes
+    # the guest actually mounted. `rec` is the merged manifest record and
+    # knows its delta, so the pre-image is rebuilt from the seed + delta.
+    retained = rec.get("image_delta") and rec.get("file")
+    if retained and not obs["timed_out"]:
+        for f in oracle_semantic_findings(rec_case, ctx, obs):
+            sig = f.get("dedup") or ""
+            if f.get("layer", "").startswith("L") and sig not in (
+                    findings + l2):
+                findings.append(sig)
     # The line number is deliberately not part of the signature, but a human
     # reading a red build needs it, so it is recorded next to it.
     pm = PANIC_RE.search(obs["console"])
@@ -253,6 +279,47 @@ def predict(rec, ctx):
         base = Tree()
     r = SysReplay(prog, base).replay()
     return r.expects, r.enabled, r.notes
+
+
+def oracle_semantic_findings(rec, ctx, obs):
+    """The full oracle's judgement for one retained image case.
+
+    The boot wrote its disk back to `<scratch>/<id>/disk.img`; that is the
+    post-image the L3/L4 layers compare against the model. The pre-image is
+    the case's own delta applied to the seed -- the same bytes the guest
+    mounted. Returns a findings list shaped like the engine bridge's.
+    """
+    import imagedelta as delta_mod
+    try:
+        from asterfuzz import model as M, oracle as OR, program as P
+    except ImportError:
+        from oracle import model as M, oracle as OR, program as P
+    disk_path = os.path.join(ctx["scratch"], rec["id"], "disk.img")
+    post = open(disk_path, "rb").read() if os.path.exists(disk_path) else None
+    delta_path = os.path.join(ctx["manifest"]["dir"], rec["image_delta"])
+    doc = delta_mod.from_json(open(delta_path).read())
+    pre = delta_mod.apply(ctx["seed"], doc)
+    prog = P.deserialize(open(os.path.join(ctx["manifest"]["dir"],
+                                           rec["file"]), "rb").read())
+    seed_tree = M.tree_from_image(pre)
+    replay = M.SysReplay(prog, seed_tree).replay()
+    kwargs = dict(dur=obs.get("secs"), timeout_s=ctx["timeout"],
+                  timed_out=obs["timed_out"])
+    # The L3/L4 layers need the pre/post images; an oracle deployed before
+    # them accepts only the positional four. Signature-check rather than
+    # version-check: the question is what *this* check() can consume.
+    import inspect
+    if "base_image" in inspect.signature(OR.check).parameters:
+        kwargs.update(base_image=pre, post_image=post)
+        out = OR.check(obs["console"], prog, replay, False, **kwargs)
+    else:
+        # Older oracle: only L1 (panic/hang) is judgeable here, and l1_findings
+        # already covers that from the serial log. Returning nothing keeps the
+        # case's recorded evidence from being mis-reported as still present.
+        out = {}
+        sys.stderr.write("canary: oracle predates base_image; retained case "
+                         "%s judged L1-only\n" % rec["id"])
+    return out.get("findings", [])
 
 
 def load_baseline(path):
@@ -328,6 +395,18 @@ def main():
                  % manifest_path)
     manifest = json.load(open(manifest_path))
     manifest["dir"] = args.canary
+    # Retained images live in their own file (canary/images.json, written by
+    # tools/retain_images.py) rather than the hand-written manifest: the two
+    # are generated differently and mkcanary.py --check would otherwise see
+    # cases it cannot rebuild. Appending them makes the rest of the pipeline
+    # -- selection, boot, judgement -- work on one case list.
+    images_path = os.path.join(args.canary, "images.json")
+    if os.path.exists(images_path):
+        images = json.load(open(images_path))
+        have = {c["id"] for c in manifest["cases"]}
+        for c in images.get("cases", []):
+            if c["id"] not in have:
+                manifest["cases"].append(c)
     # The program an image case carries along: the cheapest one there is, so
     # that an image finding is about the image and nothing else.
     program_cases = [c for c in manifest["cases"] if c["kind"] == "program"]

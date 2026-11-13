@@ -62,6 +62,8 @@ FA_KEEP_SIZE, FA_PUNCH_HOLE = 0x01, 0x02
 UID_ROOT, UID_USER = 0, 1000
 
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import imagedelta  # noqa: E402
 
 
 def _pkg():
@@ -628,6 +630,26 @@ def build_image(rec, seed_bytes):
         return seed_poke_root_inode_deleted(seed_bytes)
     raise ValueError("unknown image recipe %r" % kind)
 
+
+def build_image_delta(rec, images_dir, seed_bytes):
+    """Materialise a retained case from its delta (canary/images.json).
+
+    Retained images are (base, delta) pairs written by
+    `tools/retain_images.py`; the delta names the seed it was built against
+    and `tools/imagedelta.py` refuses a mismatched base, so a runner that
+    rebuilt the seed image cannot silently decode a plausible but wrong
+    filesystem.
+    """
+    delta_name = rec.get("image_delta")
+    if not delta_name:
+        raise ValueError("case %s has neither recipe nor delta" % rec["id"])
+    path = os.path.join(images_dir, os.path.basename(delta_name))
+    if not os.path.exists(path):
+        raise ValueError("delta missing: %s" % path)
+    doc = imagedelta.from_json(open(path).read())
+    if seed_bytes is None:
+        raise ValueError("case %s needs a seed image" % rec["id"])
+    return imagedelta.apply(seed_bytes, doc)
 
 # ---------------------------------------------------------------------------
 

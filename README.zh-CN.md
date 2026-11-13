@@ -297,6 +297,8 @@ ext2 根本没有实现 `fallocate`，Linux 对每一种 mode 都答 `ENOTSUP`�
 
 [docs/CI_ROADMAP.md](docs/CI_ROADMAP.md) 是 CI/CD 的落地施工图：如实盘点现状（workflow/金丝雀/清单目前零实现），给出关键设计决策（金丝雀的三向判定——新分歧红、已知绿、消失黄；基准集 = 语料子集 + 每 bug 探针；infra/kernel 失败分色）、五个阶段的任务表（每项含文件名与验收标准）、依赖关键路径，以及今天就能跑的第一条命令。
 
+[docs/IMAGE_RETENTION.md](docs/IMAGE_RETENTION.md) 是镜像留存的设计与实现：从一次已结束的运行里按"finding 背书 × 命名字段差异"选出值得固化的镜像（按字段签名去重），以可审查的 delta 形式（`tools/imagedelta.py`，种子 + 编辑列表，双哈希校验）进 `canary/images.json`，由 `tools/canary.py` 连同配对程序重放进金丝雀管线。
+
 `docs/` 里还放着四个已写成报告的内核 bug（各自带复现方法，其中一个还带补丁）：GPT 分区解析 panic、ext2 上 `fallocate` 返回成功、`removexattr` 对 POSIX ACL 名字处理有误、以及 xattr 名字先于路径的顺序 bug。
 
 `oracle/_fallocate_check.py` 是模型判错某个系统调用时值得照搬的做法：把对照内核在整个输入空间上跑一遍，而不是只跑你恰好想得到的那几个用例，把答案抄进检查里，再把这个检查放进仓库。

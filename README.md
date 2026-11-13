@@ -566,6 +566,11 @@ Janus (S&P '19) and Hydra (SOSP '19), the migration engineering inventory with
 an honest comparison against both, the measured bugs and coverage, and a
 tiered CI/CD design (differential canary + known-divergence registry +
 incremental corpus) that never runs a full run on the per-commit path.
+`docs/IMAGE_RETENTION.md` (Chinese) is the image-retention design: how images
+from a finished run are selected as regression seeds (finding-backed × named
+field differences, deduped by field signature), stored as reviewable deltas
+against the seed (`tools/imagedelta.py`), and replayed through the canary
+pipeline with their paired programs.
 `docs/` also carries four written-up kernel bugs with reproducers, plus the patch
 for one of them: the GPT partition parser panics, `fallocate` returning success
 on ext2, `removexattr` mishandling POSIX ACL names, and the xattr name-before-path
