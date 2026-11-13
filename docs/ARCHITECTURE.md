@@ -5,7 +5,8 @@
 | 位置 | 语言 | 职责 |
 |---|---|---|
 | `engine/` | Rust（LibAFL 0.13） | 决定下一轮跑什么：语料、调度、变异、覆盖率 |
-| `oracle/` | Python | 判定：符号模型、五层 oracle、发现去重 |
+| `oracle/` | Python | 判定：符号模型、oracle 注册表、发现去重 |
+| `oracle/checks/` | Python | 一个缺陷类型一个 oracle（见 `docs/ORACLE.md`） |
 | `oracle/sysexec.c` | C（guest 内） | 执行：按 `AFS1` 逐条发原始系统调用 |
 | `tools/` | Python / shell | 种子镜像、语料蒸馏、diff 路由、canary 回放 |
 | `canary/` | JSON | 40 个冻结回归用例（33 个程序 + 7 个镜像探针）与已知分歧基线 |

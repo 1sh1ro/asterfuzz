@@ -48,6 +48,22 @@ these directly (`canary.py`, `cmin.py`, `reach.py`, `select_cases.py`,
 | `repro.sh` | Boot a single program and keep the console |
 | `smoke.sh` / `mksmoke.py` | Smoke tests: does a guest boot, does the oracle still agree with itself |
 
+## Deployment — is this copy older than the code?
+
+A workspace copy is deployed by copying files, not by `git clone`, so a data
+file can be older than the code that reads it and nothing notices until a test
+fails with a message about the data rather than the deployment.
+
+| Tool | What it does |
+|---|---|
+| `checkdata.py` | Verify the data files against the code: every `confirmed` operator names a canary case the baseline carries, every `program` case has its file, and the engine's two committed tables match what the generator emits now. `--json` for a machine-readable report; exits 1 on a gap |
+
+Run it after deploying to a box that has no git history:
+
+```sh
+python3 tools/checkdata.py
+```
+
 ## Acceptance — the harnesses behind a layer's claim
 
 | Tool | What it does |
