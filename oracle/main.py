@@ -209,9 +209,41 @@ def build_fixtures(seed_image, image_mut, n=6, base_seed=1013, n_from_corpus=2):
     return out
 
 
+def print_oracle_registry():
+    """What the run will dispatch to, before any boot: name, layer, gate."""
+    from . import base
+    rows = base.REGISTRY
+    width = max(len(o.name) for o in rows)
+    print(f"[af] {len(rows)} oracles registered:", flush=True)
+    for o in rows:
+        first = (o.__doc__ or "").strip().splitlines()[0] if o.__doc__ else ""
+        print(f"[af]   {o.name:<{width}}  {o.layer:<2}  "
+              f"gate: {o.gate:<44} {first}", flush=True)
+
+
+def print_oracle_summary(totals, rounds):
+    """Per-oracle scoreboard for the run: enabled/applied and what it found.
+
+    `applied` is the honest number: an oracle whose gate did not hold on a
+    round did not read that round's evidence, and a run report that only
+    counts findings makes a check that never ran look like a check that
+    passed.
+    """
+    if not totals or not rounds:
+        return
+    width = max(len(n) for n in totals)
+    print(f"[af] oracle status over {rounds} judged round(s):", flush=True)
+    for name in sorted(totals, key=lambda n: (totals[n]["layer"], n)):
+        row = totals[name]
+        print(f"[af]   {name:<{width}}  {row['layer']:<2}  "
+              f"applied {row['applied']:>3}/{rounds:<3} "
+              f"findings {row['findings']:>3}  gate: {row['gate']}",
+              flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser(prog="asterfuzz")
-    ap.add_argument("cmd", choices=["run", "show"])
+    ap.add_argument("cmd", choices=["run", "show", "oracles"])
     ap.add_argument("-n", type=int, default=10)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--poc", choices=["none"], default="none")
@@ -225,7 +257,14 @@ def main():
                     help="filesystem under test (default: ext2). The image "
                          "dimension, the seed fixture, and AFASTYPE on the "
                          "guest command line all follow it")
+    ap.add_argument("--oracle-trace", action="store_true",
+                    help="per round, print which oracles were enabled and "
+                         "which were gated")
     args = ap.parse_args()
+
+    if args.cmd == "oracles":
+        print_oracle_registry()
+        return
 
     drv = fs_mod.get(args.fs)
     config.use_fs(args.fs)
@@ -280,13 +319,16 @@ def main():
     curve_csv = config.WORKDIR / "cov_curve.csv"
     curve_csv.write_text("round,new_feats,cov_total,queue_size,findings,"
                          "matrix_div,integrity,dur_s,hung,fixture,image_dirty,"
-                         "l2_skipped,n_syscalls,ops_run,labels,verdict\n")
+                         "l2_skipped,n_syscalls,ops_run,labels,verdict,"
+                         "oracles\n")
 
     print(f"[af] start n={args.n} cov={'minicov' if use_cov and config.MINICOV else 'blind'} "
           f"accel={config.ACCEL} seed={args.seed} "
           f"seed_ops={len(seed_prog.syscalls)}", flush=True)
     total_findings = 0
     unique_dedups = set()
+    oracle_totals: dict = {}
+    oracle_rounds = 0
     booted = set()
     duplicates = 0
     launch_fails = 0
@@ -378,6 +420,27 @@ def main():
                                timed_out=timed_out,
                                base_image=bytes(img_data),
                                post_image=config.TARGET_IMAGE.read_bytes())
+
+        # Per-oracle status: a check whose gate did not hold did not read this
+        # round, and a report that only lists findings cannot tell that apart
+        # from a check that looked and found nothing.
+        oracle_rounds += 1
+        for st in verdict.get("oracles", []):
+            row = oracle_totals.setdefault(st["name"], {
+                "layer": st["layer"], "gate": st["gate"],
+                "applied": 0, "findings": 0})
+            row["applied"] += 1 if st["applied"] else 0
+            row["findings"] += st["findings"]
+        oracle_on = sum(1 for st in verdict.get("oracles", []) if st["applied"])
+        oracle_all = len(verdict.get("oracles", []))
+        if args.oracle_trace:
+            on = [s["name"] for s in verdict.get("oracles", []) if s["applied"]]
+            off = [s["name"] for s in verdict.get("oracles", [])
+                   if not s["applied"]]
+            print(f"[af]   oracles {oracle_on}/{oracle_all} applied: "
+                  + (", ".join(on) or "-")
+                  + (f"; gated: {', '.join(off)}" if off else ""), flush=True)
+
         new_feats = feedback.absorb(blob)
 
         # A crash's evidence is the console and the pair it ran on, and both
@@ -470,7 +533,7 @@ def main():
                      f"{int(verdict['hung'])},{fx},{int(image_dirty)},"
                      f"{int(verdict['l2_skipped'])},{len(prog.syscalls)},"
                      f"{verdict['ops_executed']},"
-                     f"{'|'.join(labels)},{kinds}\n")
+                     f"{'|'.join(labels)},{kinds},{oracle_on}/{oracle_all}\n")
         print(f"[{it:03d}] {kinds:16s} new_feats={new_feats:5d} "
               f"cov_total={len(feedback.seen):4d} queue={len(corpus.entries):2d} "
               f"dur={dur:.1f}s ops={verdict['ops_executed']}/{len(prog.syscalls)} "
@@ -484,6 +547,7 @@ def main():
     print(f"[af] done. findings={total_findings} unique_bugs={len(unique_dedups)} "
           f"cov={len(feedback.seen)} queue={len(corpus.entries)} "
           f"boots={len(booted)} dup_skipped={duplicates}", flush=True)
+    print_oracle_summary(oracle_totals, oracle_rounds)
 
 
 if __name__ == "__main__":

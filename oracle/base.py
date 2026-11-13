@@ -25,6 +25,7 @@ class Oracle:
       name     short identifier, used in the run report
       layer    the L-number the rest of the tool speaks in ("L2", "L3", ...)
       kind     the finding kind this oracle emits
+      gate     one line naming what `applies` needs, for the run report
       applies  whether this round's evidence can support any claim at all
       check    Round -> list of finding dicts
     """
@@ -32,6 +33,7 @@ class Oracle:
     name = ""
     layer = ""
     kind = ""
+    gate = "always"
 
     def applies(self, r) -> bool:
         return True
@@ -57,18 +59,31 @@ def digests(messages) -> str:
     return hashlib.sha1(blob).hexdigest()[:12]
 
 
-def run_registry(round_, registry=None):
+def run_registry(round_, registry=None, trace=None):
     """Run every oracle that applies to this round; return its findings.
 
     Oracles run in registry order. That order is the finding order, and the
     first finding of a given kind is what a human reads first, so it is kept
     stable deliberately.
+
+    `trace`, when given, receives one status row per *registered* oracle --
+    applied or not -- so a run can report which checks actually spoke instead
+    of only which findings came out:
+
+        {"name", "layer", "kind", "gate", "applied", "findings"}
+
+    A gated oracle is evidence, not silence: the row says it was registered,
+    what its gate needed, and whether the gate held this round.
     """
     out = []
     for orc in (registry if registry is not None else REGISTRY):
-        if not orc.applies(round_):
-            continue
-        out.extend(orc.check(round_))
+        ok = bool(orc.applies(round_))
+        found = list(orc.check(round_)) if ok else []
+        if trace is not None:
+            trace.append({"name": orc.name, "layer": orc.layer,
+                          "kind": orc.kind, "gate": orc.gate,
+                          "applied": ok, "findings": len(found)})
+        out.extend(found)
     return out
 
 

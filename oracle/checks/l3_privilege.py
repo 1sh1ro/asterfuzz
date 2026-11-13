@@ -397,6 +397,7 @@ class PrivilegeOracle(Oracle):
     name = "l3.privilege"
     layer = "L3"
     kind = "priv-escalation"
+    gate = "boot finished + fixture + post md5 walk"
 
     def applies(self, r):
         return (not r.hung and not r.crashed
@@ -542,6 +543,7 @@ class ReadPrivilegeOracle(Oracle):
     name = "l3.read-privilege"
     layer = "L3"
     kind = "priv-read"
+    gate = "boot finished + fixture"
 
     def applies(self, r):
         return not r.hung and not r.crashed and r.base_image is not None

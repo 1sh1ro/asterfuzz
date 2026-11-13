@@ -94,6 +94,7 @@ class ErrnoMatrixOracle(Oracle):
     name = "l2.errno"
     layer = "L2"
     kind = "errno"
+    gate = "strict image + model"
 
     def applies(self, r):
         return r.strict_image and r.model is not None

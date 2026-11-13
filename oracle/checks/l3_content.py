@@ -48,6 +48,7 @@ class ContentOracle(Oracle):
     name = "l3.content"
     layer = "L3"
     kind = "integrity"
+    gate = "boot finished"
 
     def applies(self, r):
         return not r.hung and not r.crashed
