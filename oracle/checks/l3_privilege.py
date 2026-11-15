@@ -276,6 +276,23 @@ def _refused_write_paths(r):
     return out
 
 
+def _resolved_in_fixture(r, rel):
+    """The path a write actually lands on, final symlink followed.
+
+    A descriptor opened on `d1/link` writes `f1`; crediting only the name the
+    open used made a legitimate root write look unexplained. Returns None when
+    the fixture cannot resolve it (created this round, or unparseable), which
+    callers treat as no extra evidence.
+    """
+    fixture = r.fixture
+    if fixture is None:
+        return None
+    try:
+        return fixture.resolve(rel)
+    except (ValueError, AttributeError):
+        return None
+
+
 def _successful_write_paths(r):
     """{rel path} a successful content-mutating call wrote this round.
 
@@ -299,6 +316,9 @@ def _successful_write_paths(r):
             p = opened
         if p:
             out.add(p)
+            tgt = _resolved_in_fixture(r, p)
+            if tgt and tgt != p:
+                out.add(tgt)
     return out
 
 

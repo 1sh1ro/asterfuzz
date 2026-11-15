@@ -1,7 +1,7 @@
 """Rebuilding the tree from the kernel's own answers after a divergence."""
 
 from ..program import Arg, STRING
-from .errors import AT_FDCWD, O_APPEND, O_CREAT, _s64
+from .errors import AT_FDCWD, O_APPEND, O_CREAT, O_NOFOLLOW, _s64
 from .paths import canon
 
 
@@ -70,6 +70,31 @@ class ShadowReplay:
             return canon(path)
         return None                             # a descriptor we cannot name
 
+    def _follow(self, path):
+        """Resolve the final symlink chain through the tree, or None.
+
+        A write through a descriptor opened on a symlink lands on the target;
+        recording it against the link leaves the target's size stale and L3
+        reports a mismatch the kernel never made. Bounded, and refusing past
+        the bound is the same kind of silence as any other unresolvable path.
+        """
+        hops = 0
+        while True:
+            node = self.t.nodes.get(path)
+            if node is None or node["type"] != "symlink":
+                return path
+            hops += 1
+            if hops > 40:
+                return None
+            target = node.get("target") or ""
+            if not target:
+                return None
+            if target.startswith("/"):
+                path = canon(target)
+            else:
+                parent = path.rsplit("/", 1)[0] if "/" in path else ""
+                path = canon((parent + "/" + target) if parent else target)
+
     def _fd(self, a):
         """[path, flags, pos, kind] for an fd argument, or None.
 
@@ -115,6 +140,10 @@ class ShadowReplay:
             if path is None:
                 return False
             flags = self._n(self._a(sc, 2)) or 0
+            if not (flags & O_NOFOLLOW):
+                path = self._follow(path)
+                if path is None:
+                    return False
             node = self.t.nodes.get(path)
             kind = "dir"
             if node is None:

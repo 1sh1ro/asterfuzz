@@ -11,30 +11,31 @@ left. Both are parsed with the same reader, so this is a byte fact about the
 disk, not a prediction.
 """
 from ..base import Oracle, digests
+from ..imageread import Reader
 
 
 def orphaned_names(r):
     """["/x: name survived, inode freed|missing"] for names with no inode."""
-    fixture = r.fixture
-    if fixture is None or fixture.L is None:
+    # The listing describes the image the guest left, so that image is the
+    # evidence. The fixture is the image it *mounted*: every file the program
+    # created is absent from it by construction, and looking there reported
+    # every creation as an orphan (measured on 122: /d1/empty/node has inode
+    # 22 in the post image and was reported in 5 of 5 rounds).
+    if r.post_image is None:
         return []
-    live = {}
+    reader = Reader(r.post_image)
+    if reader.L is None:
+        return []
+    out = []
     for path in r.real_ls:
         rel = path.lstrip("/")
         if not rel:
             continue
         try:
-            ino = fixture._ino_of(rel)
+            ino = reader._ino_of(rel)
         except (ValueError, AttributeError):
-            live[path] = None
-            continue
-        rec = fixture.L.inode(ino) if ino is not None else None
-        live[path] = rec
-
-    out = []
-    for path, rec in live.items():
-        if path in r.pre_ls and path not in r.real_ls:
-            continue                    # vanished: the preservation check's job
+            ino = None
+        rec = reader.L.inode(ino) if ino is not None else None
         if rec is None:
             out.append(f"{path}: listed after the remount, no inode behind it")
     return out
@@ -54,7 +55,7 @@ class InodeAccountingOracle(Oracle):
 
     def applies(self, r):
         return (not r.hung and not r.crashed
-                and r.fixture is not None and bool(r.real_ls))
+                and r.post_image is not None and bool(r.real_ls))
 
     def check(self, r):
         bad = orphaned_names(r)
