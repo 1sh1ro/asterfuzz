@@ -26,10 +26,11 @@ _spec.loader.exec_module(_tpv)
 class _Round:
     """The only attributes this oracle reads."""
 
-    def __init__(self, ls, image, pre_ls=None):
+    def __init__(self, ls, image, pre_ls=None, post_image=None):
         self.real_ls = ls
         self.pre_ls = pre_ls if pre_ls is not None else dict(ls)
         self.base_image = image
+        self.post_image = post_image if post_image is not None else image
         self.hung = False
         self.crashed = False
         self._fixture = None
@@ -75,3 +76,27 @@ def test_a_crashed_boot_is_not_judged():
     r = _Round({"/ghost": {"type": "file", "size": 3}}, _img())
     r.crashed = True
     assert not o.applies(r)
+
+
+def test_a_file_created_this_round_is_not_an_orphan():
+    """The listing describes the image the guest left, so the inode lookup
+    must use that image. Looking in the mounted fixture reported every file
+    the program created -- measured on 122: /d1/empty/node had inode 22 in the
+    post image and was reported in 5 of 5 rounds."""
+    o = InodeAccountingOracle()
+    base = _img()                                  # has only "a"
+    post = _tpv.make_image({"a": (1000, b"content-a"),
+                            "node": (0, b"")})     # created this round
+    r = _Round({"/a": {"type": "file", "size": 9},
+                "/node": {"type": "file", "size": 0}},
+               base, post_image=post)
+    assert o.check(r) == []
+
+
+def test_without_a_post_image_there_is_no_evidence():
+    o = InodeAccountingOracle()
+    r = _Round({"/ghost": {"type": "file", "size": 3}}, _img(),
+               post_image=False)                  # None, not the fixture
+    r.post_image = None
+    assert not o.applies(r)
+    assert o.check(r) == []

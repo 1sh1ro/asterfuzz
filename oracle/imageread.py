@@ -75,6 +75,45 @@ class Reader:
                 for e in ents:
                     yield e
 
+    def resolve(self, rel_path: str) -> str:
+        """The path a lookup lands on, final symlink followed (bounded).
+
+        `_ino_of` walks dirents literally: it answers for the link itself.
+        A descriptor opened on a link writes the *target*, so the two-end
+        checks need the name that actually changed. Raising here means the
+        path cannot be resolved in this image, which callers treat as "no
+        evidence", never as a mismatch.
+        """
+        from .model.paths import canon
+
+        parts = [p for p in rel_path.strip("/").split("/") if p]
+        done = []
+        hops = 0
+        while parts:
+            name = parts.pop(0)
+            if name == ".":
+                continue
+            if name == "..":
+                if done:
+                    done.pop()
+                continue
+            cur = done + [name]
+            ino = self._ino_of("/".join(cur))
+            rec = self.L.inode(ino) if self.L is not None else None
+            if rec is not None and rec[1] & 0xF000 == ext2fmt.S_IFLNK:
+                hops += 1
+                if hops > 40:
+                    raise ValueError(f"{rel_path}: symlink loop")
+                target = self.L.inline_symlink(ino)
+                if not target:
+                    raise ValueError(f"{rel_path}: empty symlink")
+                if target.startswith("/"):
+                    done = []
+                parts = [p for p in target.strip("/").split("/") if p] + parts
+            else:
+                done.append(name)
+        return "/".join(done)
+
     def read_file(self, rel_path: str) -> bytes:
         """The bytes of a regular file, direct blocks only.
 
