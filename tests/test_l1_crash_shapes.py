@@ -118,3 +118,21 @@ def test_the_hang_message_falls_back_to_the_configured_ceiling():
 
     detail = HangOracle().check(_R())[0]["detail"]
     assert f"{config.BOOT_TIMEOUT_S}s" in detail, detail
+
+
+def test_a_hang_without_a_measured_duration_still_reports():
+    """`dur` is optional: a caller that only knows the guest was killed has no
+    duration to report. Formatting it unconditionally raised TypeError inside
+    the oracle and took the whole verdict down -- a crash in the checker, not
+    in the kernel under test."""
+    from oracle.checks.l1_crash import HangOracle
+
+    class _R:
+        hung = True
+        dur = None
+        timeout_s = 150
+
+    f = HangOracle().check(_R())
+    assert len(f) == 1
+    assert f[0]["dedup"] == "hang:timeout"
+    assert "150s" in f[0]["detail"]

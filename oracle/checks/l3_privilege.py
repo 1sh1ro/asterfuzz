@@ -151,7 +151,40 @@ class FDTable:
         if sc.name == "close" and row is not None and row["errno"] == 0:
             self.map.pop(row["ret"], None)
         return None
+    def fd_of(self, sc):
+        """The descriptor number a call's first argument names, or None.
 
+        A variable argument is resolved through `var_fd` -- the number the
+        kernel actually returned into it -- because argument mutation can leave
+        bytes in the variable that name no live descriptor.
+        """
+        if not sc.args:
+            return None
+        a = sc.args[0]
+        if a.is_variable:
+            return self.var_fd.get(a.index)
+        return s64(a.value)
+
+
+
+
+def _write_pos(sc, row, table, pos):
+    """The file offset a write of this op lands at, and advance the cursor.
+
+    A `write` lands at the descriptor's current position and moves it by the
+    bytes transferred; `pwrite64` lands at its explicit offset and moves
+    nothing. Booking a write at 0 regardless made the model's file content
+    disagree with the kernel's for every append or second write, and the
+    read-back then reported correct bytes as wrong.
+    """
+    fd = table.fd_of(sc)
+    if sc.name in ("pwrite64", "pwritev"):
+        return _int_arg(sc, 3)
+    off = pos.get(fd, 0) if fd is not None else 0
+    if row is not None and row.get("ret"):
+        if fd is not None:
+            pos[fd] = off + row["ret"]
+    return off
 
 def _read_digests(trace):
     """[(op index, hex digest)] for every read-family line carrying one."""
@@ -474,61 +507,88 @@ def read_privilege_violations(r, euid_timeline=None):
     if not digs or r.base_image is None:
         return [], 0, 0, 0
 
+    # Content expectations are built as the *read* side walks the program, not
+    # in a separate pass up front. A single up-front pass applies every content
+    # mutator before the first read is judged, so a read that lands before the
+    # write is compared against bytes the file only acquires later -- and a
+    # correct read is reported as returning content the program never wrote.
+    # Measured on the 122 campaign: l3-priv-read-a89d49196fee607f read /f1 at
+    # op 3 (md5 c756528b.., exactly the fixture's content) and was reported
+    # against the post-truncate md5 3b7d1929.. that op 37 had not yet produced.
     exp = Expected(r.base_image)
-    table = FDTable()
-    wrote = {}
-    for i, sc in enumerate(r.ops):
-        row = r.trace[i] if i < len(r.trace) else None
-        opened = table.fold(sc, row, r.prog)
-        if opened and r.fixture is not None:
-            exp.note_open(opened)
-        if sc.name not in CONTENT_MUTATORS:
-            continue
-        p = write_target(sc, r.prog, table.map, table.var_fd)
-        if p is None or (row is not None and row["errno"] != 0):
-            continue
-        wrote[p] = None
-        if sc.name in ("ftruncate", "truncate"):
-            exp.note_truncate(p, _int_arg(sc, 1))
-        elif sc.name in ("write", "pwrite64", "writev", "pwritev"):
-            exp.note_write(p, _buffer_arg(r.prog, sc, 1), 0)
-
     violations = []
     checked = matched = unknown = 0
     table = FDTable()
     pending = dict(digs)
+    written = set()          # paths a successful content mutator has touched
+    pos = {}                 # fd -> the file offset its next write lands at
     for i, (sc, row) in enumerate(zip(r.ops, r.trace)):
+        # Fold the fd table for this op first, so the mutation below and the
+        # read below both resolve descriptors against the state op i ran in.
+        opened = table.fold(sc, row, r.prog)
+        if opened and r.fixture is not None:
+            exp.note_open(opened)
+        if sc.name in CONTENT_MUTATORS and (row is None
+                                            or row["errno"] == 0):
+            mp = write_target(sc, r.prog, table.map, table.var_fd)
+            if mp is not None:
+                written.add(mp)
+                if sc.name in ("ftruncate", "truncate"):
+                    exp.note_truncate(mp, _int_arg(sc, 1))
+                elif sc.name in ("write", "pwrite64", "writev", "pwritev"):
+                    # The buffer, the position and the count are all the
+                    # model's: only the bytes it believed it wrote, at the
+                    # offset it believed the descriptor stood at.
+                    buf = _buffer_arg(r.prog, sc, 1)
+                    if row is not None and row.get("ret") is not None:
+                        buf = buf[:max(0, row["ret"])]
+                    exp.note_write(mp, buf, _write_pos(sc, row, table, pos))
         if i not in pending:
-            table.fold(sc, row, r.prog)
             continue
         digest = pending[i]
         if row is None or row["errno"] != 0:
-            table.fold(sc, row, r.prog)
             continue
         path = read_target(sc, r.prog, table.map, table.var_fd)
         if path is None:
             unknown += 1
-            table.fold(sc, row, r.prog)
             continue
+        # listxattr returns a NUL-separated list of attribute NAMES, not the
+        # file's bytes, so comparing its digest against the file's content
+        # reports every listing as a mismatch. The guest digests it because it
+        # digests every data-returning call uniformly; the exclusion belongs
+        # here. (l3-priv-read-98a6506c7217663b: 58e0d960.. is the md5 of
+        # "user.io49ernn" + NUL, compared against f1's content.)
+        if sc.name in ("listxattr", "llistxattr", "flistxattr"):
+            unknown += 1
+            continue
+        # The guest digests the first min(ret, 256) bytes (sysexec.c
+        # READ_DIGEST_MAX), but `ret` counts the *transferred* length while the
+        # file may be longer. The expectation therefore has to be truncated to
+        # the same window -- comparing a windowed digest against the whole file
+        # reported a correct 800-byte read of an 800-byte file as a mismatch
+        # (l3-priv-read-43aa1d84295df093: 35091066.. is exactly md5 of that
+        # file's first 256 bytes).
         n = min(row["ret"], 256)
         euid = (euid_timeline[i] if euid_timeline and i < len(euid_timeline)
                 else 0)
         owner, mode = _fixture_meta(r, path)
         if owner is None:
             unknown += 1
-            table.fold(sc, row, r.prog)
             continue
         checked += 1
-        want = exp.digest(path) if path in wrote else r.fixture_digest(path, limit=n)
+        # A file this program has already written is judged against the model's
+        # bytes, one it has not against the fixture's. The two agree before the
+        # first successful write and diverge after it, which is exactly the
+        # distinction the up-front pass used to make in the wrong order.
+        want = (exp.digest_window(path, n) if path in written
+                else r.fixture_digest(path, limit=n))
         if want is None:
             unknown += 1
-            table.fold(sc, row, r.prog)
             continue
         if want != digest:
             violations.append(
                 f"privread /{path}: read md5 {digest[:8]}.. but the file held "
                 f"{want[:8]}.. at offset 0")
-            table.fold(sc, row, r.prog)
             continue
         matched += 1
         # The bytes left the kernel. Whether that was allowed is the mode
@@ -553,7 +613,9 @@ def read_privilege_violations(r, euid_timeline=None):
                 f"privread /{path}: root-owned file mode {mode:04o} has no "
                 f"others-read bit, yet a read at euid {euid} returned its "
                 f"bytes ({digest[:8]}..)")
-        table.fold(sc, row, r.prog)
+        # No second fold here: the table was already folded for this op at the
+        # top of the loop, and folding twice would advance the descriptor map
+        # twice for one syscall.
     return violations, checked, matched, unknown
 
 

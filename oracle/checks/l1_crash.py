@@ -171,13 +171,19 @@ class HangOracle(Oracle):
             # otherwise gets a message naming 150s and a duration that
             # contradicts it.
             ceiling = r.timeout_s or config.BOOT_TIMEOUT_S
+            # `dur` is what the caller measured, and a caller that only knows
+            # the guest was killed (a replay from a saved console, an
+            # acceptance probe) has no duration to report. Formatting it
+            # unconditionally raised TypeError inside the oracle, which took
+            # the whole verdict down -- a crash in the checker, not in the
+            # kernel under test.
+            took = f" after {r.dur:.1f}s" if r.dur is not None else ""
             return [{
                 "kind": "hang", "layer": "L1", "dedup": "hang:timeout",
                 "detail": (f"guest did not finish before the "
-                           f"{ceiling}s QEMU timeout (killed "
-                           f"after {r.dur:.1f}s); boot was cut mid-op-list, so "
-                           f"the L2 tail and the L3 remount dump are "
-                           f"discarded for this round")}]
+                           f"{ceiling}s QEMU timeout{took}; boot was cut "
+                           f"mid-op-list, so the L2 tail and the L3 remount "
+                           f"dump are discarded for this round")}]
         if (r.dur is not None and r.timeout_s
                 and r.dur >= r.timeout_s + config.BOOT_TIMEOUT_GRACE_S):
             return [{

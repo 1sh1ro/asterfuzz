@@ -461,3 +461,84 @@ def _findings(con, prog, rep, base_image, post_image):
                        base_image=base_image, post_image=post_image,
                        timed_out=False, dur=10.0, timeout_s=200)
     return [f for f in res["findings"] if f.get("kind") == "priv-read"]
+
+
+# ---------------------------------------------------------------------------
+# Regressions from the 2-hour ext2 campaign on 122 (74 saved cases).
+#
+# Each of these is a finding the oracle reported that the kernel did not
+# deserve. The evidence is the case's own console plus the image it ran on.
+# ---------------------------------------------------------------------------
+
+def _case_dir(name):
+    root = os.environ.get("ASTERFUZZ_CASES")
+    if not root:
+        pytest.skip("ASTERFUZZ_CASES not set: campaign artifacts not present")
+    return os.path.join(root, name)
+
+
+def test_read_before_the_write_uses_the_pre_write_bytes():
+    """The expectation must be built as the reads happen, not in an up-front
+    pass.
+
+    l3-priv-read-a89d49196fee607f read /f1 at op 3 and got the fixture's md5
+    c756528b..; op 37 then truncated the file to 4598 bytes, and the up-front
+    pass compared the earlier read against that later content (3b7d1929..).
+    """
+    d = _case_dir("l3-priv-read-a89d49196fee607f")
+    from oracle import oracle as O
+    from oracle import model as M
+    from oracle.fs import get as fs_get
+    from oracle.program import deserialize
+    drv = fs_get("ext2")
+    prog = deserialize(open(os.path.join(d, "case.prog"), "rb").read())
+    img = open(os.path.join(d, "base.img"), "rb").read()
+    rep = M.replay(prog, base=drv.tree(img))
+    v = O.check(open(os.path.join(d, "console.log")).read(), prog, rep,
+                strict_image=True, base_image=img,
+                post_image=open(os.path.join(d, "post.img"), "rb").read())
+    assert not [f for f in v["findings"] if f["dedup"].startswith("privread:")]
+
+
+def test_a_read_window_is_compared_against_the_same_window():
+    """The guest digests the first min(ret, 256) bytes, so the expectation has
+    to be truncated to that window.
+
+    l3-priv-read-43aa1d84295df093 read 800 bytes of /d1/sub/deep and the
+    checker compared the 256-byte digest 35091066.. against the whole file's
+    8bd9030e...
+    """
+    d = _case_dir("l3-priv-read-43aa1d84295df093")
+    from oracle import oracle as O
+    from oracle import model as M
+    from oracle.fs import get as fs_get
+    from oracle.program import deserialize
+    drv = fs_get("ext2")
+    prog = deserialize(open(os.path.join(d, "case.prog"), "rb").read())
+    img = open(os.path.join(d, "base.img"), "rb").read()
+    rep = M.replay(prog, base=drv.tree(img))
+    v = O.check(open(os.path.join(d, "console.log")).read(), prog, rep,
+                strict_image=True, base_image=img,
+                post_image=open(os.path.join(d, "post.img"), "rb").read())
+    assert not [f for f in v["findings"] if f["dedup"].startswith("privread:")]
+
+
+def test_listxattr_is_not_judged_as_file_content():
+    """listxattr returns attribute NAMES, not the file's bytes.
+
+    l3-priv-read-98a6506c7217663b listed f1's xattrs (the digest is of
+    "user.io49ernn" + NUL) and the checker compared it to f1's content.
+    """
+    d = _case_dir("l3-priv-read-98a6506c7217663b")
+    from oracle import oracle as O
+    from oracle import model as M
+    from oracle.fs import get as fs_get
+    from oracle.program import deserialize
+    drv = fs_get("ext2")
+    prog = deserialize(open(os.path.join(d, "case.prog"), "rb").read())
+    img = open(os.path.join(d, "base.img"), "rb").read()
+    rep = M.replay(prog, base=drv.tree(img))
+    v = O.check(open(os.path.join(d, "console.log")).read(), prog, rep,
+                strict_image=True, base_image=img,
+                post_image=open(os.path.join(d, "post.img"), "rb").read())
+    assert not [f for f in v["findings"] if f["dedup"].startswith("privread:")]

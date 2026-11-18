@@ -89,6 +89,24 @@ class Round:
         return self._post_ct
 
     @property
+    def umount_failed(self) -> bool:
+        """Did the guest's own `umount` before the dump fail?
+
+        The init script syncs, unmounts and remounts before it lists the tree.
+        When the unmount fails, the listing describes a filesystem that was
+        never flushed and `post_image` describes whatever QEMU had been handed
+        at that moment: two different states of the same filesystem. Any check
+        that joins them (inode accounting above all) then reports names the
+        kernel had created but not yet written back as corrupt.
+
+        BusyBox prints `umount: can't unmount /mnt: <errno>` and the script
+        carries on, so this is the only signal that separates a clean round
+        from one whose byte evidence is early.
+        """
+        return ("can't unmount" in self.console
+                or "umount: /mnt: " in self.console)
+
+    @property
     def has_walks(self) -> bool:
         """Both md5 walks present: the byte-fact oracles need both ends."""
         return bool(self.pre_ct) or bool(self.post_ct)
