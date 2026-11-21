@@ -16,8 +16,6 @@
 
 QEMU 循环本身是手写的，没有走 LibAFL 的 `Executor` trait。那个 trait 要求把 observer 元组、事件管理器和退出类型一路穿过 target，而这里的 target 只做一件事——把一坨 blob 写进磁盘、启动、读回位图。直接调 `feedback.is_interesting` 和 LibAFL 自己的 fuzzer 做的是同一个判定，只是省掉了泛型。
 
-### 覆盖率位图是 512 KiB，不是 64 KiB
-
 ### 覆盖率来自 guest 的 minicov，不是 TCG 插件
 
 旧的 TCG 插件路径已删除：它的回调只在 TCG 下触发、KVM 下从不触发，而且本机没有安装该插件。现在唯一的覆盖率机制是内核自带的 minicov——引擎与 Python driver 用同一套 `llvm-profdata` 解析规则（函数入口计数 + 区域计数，各按 AFL `count_class_lookup8` 分桶），因此同一个程序在两边报出相同的 feature 数。
@@ -38,6 +36,7 @@ QEMU 循环本身是手写的，没有走 LibAFL 的 `Executor` trait。那个 t
 | `src/prog.rs` | `Prog`/`Sc`/`Arg`/`Var` 和 `AFS1` 序列化器 |
 | `src/input.rs` | `SysInput` —— LibAFL 的 `Input` 实现 |
 | `src/syscalls.rs` | 系统调用模板表，从 `syscalls.txt` 载入 |
+| `src/operators.rs` | 评审过的参数值，从 `operators.txt` 载入 |
 | `src/mutator.rs` | `SysMutator` —— 两类变异 |
 | `src/executor.rs` | QEMU 启动、workload 暂存、位图读回 |
 | `src/oracle.rs` | 通向 Python oracle 的桥，以及发现项去重 |
@@ -81,12 +80,16 @@ Hydra 设计的另一半是它的 FD 表：按 `fobj->type` 分区成 `active_fi
 # 系统调用表，从 oracle/syscalls.py 生成。
 python3 ../tools/dumpsys.py table > syscalls.txt
 
+# 算子值，从 ci/operators.json 生成。
+python3 ../tools/dumpsys.py operators ../ci/operators.json > operators.txt
+
 # 种子：由引擎将要挂载的那张镜像构建出来的程序。
 python3 ../tools/dumpsys.py seeds ../canary/cases seeds
 
-cargo build --offline
-./target/debug/asterafl -n 400 -seed 777 \
+cargo build --release
+./target/release/asterafl -n 400 -seed 777 \
     -table syscalls.txt \
+    -operators operators.txt \
     -seedimg ../seed_ext2_v2.img \
     -seeds seeds \
     -out out
@@ -104,6 +107,89 @@ cargo build --offline
 ```sh
 python3 -m oracle.mkseeds ../seed_ext2_v2.img seeds_v2
 ```
+
+## 覆盖率过滤（minicov 打开时）
+
+这些变量决定测什么覆盖率、信号是什么。
+
+| 变量 | 作用 |
+|---|---|
+| `ASTERFUZZ_COV_FILTER=10aster_core2fs` | 只保留名字包含该串的函数 —— `aster_core::fs` 的 v0 mangling 形式，不是整个内核 |
+| `ASTERFUZZ_COV_BASELINE=<blob.raw>[:<blob>…]` | 用同一 ISO 的 blob（每张池镜像上跑一次空程序）预置已见集合，harness 与镜像池不会被算成新覆盖率；基线读不了就退出 |
+| `ASTERFUZZ_COV_MEASURE_ONLY=1` | 照常收集并报告覆盖率，但不按新颖性保留输入 |
+| `ASTERFUZZ_SCHEDULE=random` | 恢复 AFL 之前的父代规则（均匀，半数从池尾四条里取）；默认是 AFL 的队列轮转 |
+| `ASTERFUZZ_FIXTURE=<n>` | 每次启动（含种子阶段）都钉在 fixture `n` 上 —— 镜像维度保持不变，用来测它，或重跑一条依赖它的发现 |
+| `ASTERFUZZ_FIXDIR=<dir>` | 每次运行的 fixture 目录；构建器会清空重填，所以**并行运行不能共用默认值** |
+| `ASTERFUZZ_NO_FIXBUILD=1` | 直接读 `ASTERFUZZ_FIXDIR`，不重建 —— 把预先铸好、按覆盖率标定的镜像池交给运行的方式 |
+| `ASTERFUZZ_COV_AUTOBASELINE=0` | 关掉自动基线。默认：minicov 打开且没有 `ASTERFUZZ_COV_BASELINE` 时，引擎在种子阶段前对每个 fixture 各启动一次空程序，把并集预先计入 —— 就是人工标定用的那份 blob，于是引导臂不会悄悄退化到无基线状态（首次启动 "+35,666 个函数"，保留规则追着启动噪声跑）。钉住 `ASTERFUZZ_FIXTURE` 时只对自身做基线，`-n 0` 标定运行仍能收 `mc/1.raw` |
+| `ASTERFUZZ_KEEP_ON_FINDING=0` | 恢复只按覆盖率准入（AFL 之前的规则）。默认：一轮启动产生了本次运行还没见过的发现时也保留输入，于是走到分歧的形状留在队列里继续变异；重新发现不再保留（去重键把关）。只对引导臂生效 —— 盲跑与测量臂是对照组，按定义不保留任何输入 |
+
+覆盖率按 **feature** 计：每个函数的入口计数与每个块/区域计数，各自按 AFL 的
+`count_class_lookup8` 分桶（`parse_profraw_features`）。这是 AFL 覆盖率图在 minicov 上的
+对应物，也是保留规则读的东西。函数计数并排报告，因为文档里此前的每个数字都是函数计数。
+
+这些变量默认全关，空值等于未设 —— 两个最新的除外，它们默认打开。最后一行同时报告两层、
+基线，以及本次运行自己的增量：
+
+```
+[afl] done: boots=43 corpus=23 distinct_findings=8 functions_covered=5259 \
+      fuzzer_added=603 features_covered=9359 fuzzer_added_features=1269 \
+      filtered_total=19997 baseline=4656 baseline_features=8090 coverage_dumps=43/43
+```
+
+两个最新默认值是**开**而不是关，因为忘设一个变量曾经改变每个数字的含义：
+
+* **自动基线**自己铸每 fixture 的基线（空程序，每个 fixture 一次启动，在种子阶段之前），
+  于是「忘了做基线的引导运行」不再可能意外发生；
+* **按发现保留**在 feature 新颖性之外，还接纳「这次启动产生了本次运行没见过的发现」的输入。
+  覆盖率那一半的 A/B 从未显示它改变结果，而每一条确认的 bug 都来自变异加 oracle ——
+  于是循环据以选择的判据现在包含 oracle 的结论。崩溃或挂死的复现程序同样会被保留，
+  这是只按覆盖率的规则从来做不到的。
+
+两者都还没有测过：判定要求并行杠杆上每臂 n >= 20 对实例，那个测量还没做。
+
+## 离线构建
+
+构建宿主（`tabby-14`）是个封闭容器：DNS 能解析，但所有出站 TCP 都超时 —— `crates.io`、
+rsproxy/ustc/tuna 镜像和 apt 都一样。它有什么：带 libclang 的 clang 14/18、`libssl-dev`、
+`libz3-dev`、`pkg-config`，以及 `/opt/rust` 下的 Rust 1.85.0 工具链（不在 `PATH` 上）。
+唯一缺的是 crate 依赖树，所以在一台能到 crates.io 的机器上 vendor 好再搬过去：
+
+```sh
+# 在能到 crates.io 的机器上，在这个目录的副本里
+cargo update -p uuid --precise 1.26.1          # 见下
+cargo vendor --versioned-dirs vendor-deps
+tar czf vendor-deps.tar.gz vendor-deps Cargo.lock
+scp vendor-deps.tar.gz Cargo.lock tabby-14:/home/ubuntu/af14/
+```
+
+```sh
+# 在 tabby-14 上
+cd /home/ubuntu/af14 && tar xzf vendor-deps.tar.gz
+mkdir -p engine/.cargo && cat > engine/.cargo/config.toml <<'EOF'
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "/home/ubuntu/af14/vendor-deps"
+EOF
+cd engine && PATH=/opt/rust/bin:$PATH cargo build --release --offline -j 32
+```
+
+三个坑，每个都付过一次学费：
+
+- **`uuid` 必须钉住。** libafl 的 `std` feature 拉 `uuid`，1.27+ 声明 `rust-version = 1.89`，
+  而宿主工具链是 1.85.0，cargo 拒绝构建。`cargo update -p uuid --precise 1.26.1` 选中最新的、
+  仍声明 1.85.0 的版本。
+- **压缩包必须在下一层解开。** 用 `--strip-components=1 --wildcards "vendor-deps/*"` 解会把
+  110 个 crate 目录散到父目录；随后源替换读到一个空目录，cargo 报
+  "no matching package named `libafl` found"。按原样解（压缩包自带目录），或者把散出去的
+  搬回 `vendor-deps/`。
+- **vendor 树里没有 `libafl_bolts`。** `Cargo.toml` 的 `[patch.crates-io]` 把它指向
+  `vendor/libafl_bolts`（上游源码，替换了 `tuples::type_eq` —— 见那里的注释），所以该路径
+  必须存在；它在仓库里，`cargo vendor` 会解析其余部分。
+
+之后增量重建：只改源码时只重编 `asterafl`，64 核上约 1–2 秒。
 
 ## 吞吐上限，明说
 

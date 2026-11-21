@@ -194,8 +194,8 @@ python3 ../tools/dumpsys.py operators ../ci/operators.json > operators.txt
 # Seeds: programs built against the same image the engine will mount.
 python3 ../tools/dumpsys.py seeds ../canary/cases seeds
 
-cargo build --offline
-./target/debug/asterafl -n 400 -seed 777 \
+cargo build --release
+./target/release/asterafl -n 400 -seed 777 \
     -table syscalls.txt \
     -operators operators.txt \
     -seedimg ../seed_ext2_v2.img \
@@ -229,12 +229,12 @@ These variables decide what coverage is measured and what the signal is.
 | `ASTERFUZZ_COV_FILTER=10aster_core2fs` | keep only functions whose mangled name contains the string — `aster_core`'s `fs` module, not the whole kernel |
 | `ASTERFUZZ_COV_BASELINE=<blob.raw>[:<blob>…]` | seed the seen set from same-ISO blobs (an empty program's boot per pool image), so the harness and the image pool are not counted as new coverage; an unreadable baseline exits |
 | `ASTERFUZZ_COV_MEASURE_ONLY=1` | collect and report coverage, but never keep an input on novelty |
-| `ASTERFUZZ_SCHEDULE=random` | restore the pre-AFL parent rule (uniform, half the time from the last four pool entries); default is AFL's queue walk (§1e) |
-| `ASTERFUZZ_FIXTURE=<n>` | pin every boot (seed pass included) to fixture `n` — the image dimension held constant, for measuring it or re-running a finding that depended on it (§1c) |
+| `ASTERFUZZ_SCHEDULE=random` | restore the pre-AFL parent rule (uniform, half the time from the last four pool entries); default is AFL's queue walk |
+| `ASTERFUZZ_FIXTURE=<n>` | pin every boot (seed pass included) to fixture `n` — the image dimension held constant, for measuring it or re-running a finding that depended on it |
 | `ASTERFUZZ_FIXDIR=<dir>` | per-run fixture directory; the builder deletes and repopulates it, so **parallel runs must not share the default** |
-| `ASTERFUZZ_NO_FIXBUILD=1` | read `ASTERFUZZ_FIXDIR` as-is instead of rebuilding it — how a pre-minted, coverage-calibrated image pool is handed to a run (§1b/§1c) |
-| `ASTERFUZZ_COV_AUTOBASELINE=0` | disable auto-minted baselines. Default: with minicov on and no `ASTERFUZZ_COV_BASELINE`, the engine boots the empty program once per fixture before the seed pass and pre-spends that union as the baseline — the same blob the manual calibration names, so a guided run can no longer silently degrade to the un-baselined regime of §1a/§1b (first boot "+35,666 functions", keep rule chasing boot noise). A pinned `ASTERFUZZ_FIXTURE` baselines only itself, which keeps the `-n 0` calibration runs' `mc/1.raw` harvest working |
-| `ASTERFUZZ_KEEP_ON_FINDING=0` | restore coverage-only admission (the §1e keep rule). Default: an input is also kept when its boot produced a finding the run has not seen, so the shape that reached a divergence stays in the queue to be mutated further; rediscovery does not re-keep (the dedup key gates it). Applies to the guided arm only — blind and measure-only are controls and keep nothing by definition |
+| `ASTERFUZZ_NO_FIXBUILD=1` | read `ASTERFUZZ_FIXDIR` as-is instead of rebuilding it — how a pre-minted, coverage-calibrated image pool is handed to a run |
+| `ASTERFUZZ_COV_AUTOBASELINE=0` | disable auto-minted baselines. Default: with minicov on and no `ASTERFUZZ_COV_BASELINE`, the engine boots the empty program once per fixture before the seed pass and pre-spends that union as the baseline — the same blob the manual calibration names, so a guided run can no longer silently degrade to the un-baselined regime (first boot "+35,666 functions", keep rule chasing boot noise). A pinned `ASTERFUZZ_FIXTURE` baselines only itself, which keeps the `-n 0` calibration runs' `mc/1.raw` harvest working |
+| `ASTERFUZZ_KEEP_ON_FINDING=0` | restore coverage-only admission (the pre-AFL keep rule). Default: an input is also kept when its boot produced a finding the run has not seen, so the shape that reached a divergence stays in the queue to be mutated further; rediscovery does not re-keep (the dedup key gates it). Applies to the guided arm only — blind and measure-only are controls and keep nothing by definition |
 
 Coverage is counted in **features**: every function's entry count and every
 block/region counter, each quantized into AFL's `count_class_lookup8` bucket

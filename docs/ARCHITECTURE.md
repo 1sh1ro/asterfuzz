@@ -16,7 +16,7 @@
 flowchart LR
     subgraph host[宿主机]
         E[engine<br/>探索] -->|写 ops.img| Q
-        E -->|_oracle_bridge.py| O[oracle<br/>判定]
+        E -->|engine/oracle_bridge.py| O[oracle<br/>判定]
         Q[QEMU] -->|console + memsave| E
         O -->|findings JSON| E
     end
@@ -37,7 +37,7 @@ flowchart LR
 4. **启动。** QEMU 用 q35 + OVMF，三块设备：CD-ROM（`--coverage` 构建的 Asterinas ISO）、`/dev/vda`（被测镜像）、`/dev/vdb`（程序）。
 5. **guest 执行。** init 脚本按固定顺序做：`mount vda /mnt` → `[LS0]` 树列表 → `[CT0]` 每个文件的 md5 → `cd /mnt` → `sysexec 0` → `sync` → `umount` → 重新 `mount` → `[LS]` / `[CT]` → `[FDONE]` → `poweroff`。
 6. **取覆盖率。** 内核在退出前打印 `#### Coverage: <vaddr> <len>`；引擎通过 QEMU HMP monitor 的 `memsave` 把这段内存导出成 profraw。
-7. **判定。** 引擎调用 `_oracle_bridge.py`，把 console、程序、轮后镜像交给五层 oracle，拿回 findings。判定在每一轮都跑，与覆盖率无关 —— 覆盖率已经见过的 bug 仍然是 bug。
+7. **判定。** 引擎调用 `engine/oracle_bridge.py`，把 console、程序、轮后镜像交给五层 oracle，拿回 findings。判定在每一轮都跑，与覆盖率无关 —— 覆盖率已经见过的 bug 仍然是 bug。
 8. **入队。** 见下一节。
 
 引擎的两个输入文件都由仓库里的工具生成：`-table` 来自 `tools/dumpsys.py table`（从 `oracle/syscalls.py` 导出，仓库里存了一份 `engine/syscalls.txt`），`-operators` 来自 `tools/dumpsys.py operators ci/operators.json`（仓库里存了 `engine/operators.txt`，和 Python 驱动读的是同一份 `ci/operators.json`）。种子语料用同一张镜像构建（`tools/dumpsys.py seeds` 或 `oracle/mkseeds.py`）。
@@ -46,7 +46,7 @@ flowchart LR
 
 ## 探索与判定的分工
 
-Rust 侧只管搜索：下一轮跑哪个父代、怎么变异、保留谁。Python 侧只管判定：符号模型、errno 对账、发现去重。两边通过 `_oracle_bridge.py` 交换 JSON。
+Rust 侧只管搜索：下一轮跑哪个父代、怎么变异、保留谁。Python 侧只管判定：符号模型、errno 对账、发现去重。两边通过 `engine/oracle_bridge.py` 交换 JSON。
 
 这个切分有一条硬理由：判定规则在 Python 里只有一份实现。把它在 Rust 里再写一遍，两份规格会各自漂移，而判定偏了以后报出来的每条发现都要人工重新核对。
 
@@ -109,4 +109,4 @@ Python 驱动。
 
 ## 配置
 
-所有路径与执行器参数都能用环境变量覆盖（`oracle/config.py`、`engine/src/executor.rs`）：`ASTERFUZZ_QEMU`、`_CPU`、`_ACCEL`、`_ISO`、`_SEED_IMAGE`、`_OVMF`、`_ASTERINAS`、`_MINICOV`、`_MON_SOCK`、`_LLVM_PROFDATA`、`_KERNEL_ELF`、`_LD_LIBRARY_PATH`、`_WORKDIR`。`ASTERFUZZ_SKIP_BUILD=1` 让 oracle 直接使用预构建 ISO，不需要本机有内核源码树。
+所有路径与执行器参数都能用环境变量覆盖（`oracle/config.py`、`engine/src/executor.rs`）：`ASTERFUZZ_QEMU`、`_CPU`、`_ACCEL`、`_ISO`、`_SEED_IMAGE`、`_OVMF`、`_ASTERINAS`、`_MINICOV`、`_MON_SOCK`、`_LLVM_PROFDATA`、`_KERNEL_ELF`、`_LD_LIBRARY_PATH`、`_WORKDIR`、`_FS`、`_OPERATORS`。`ASTERFUZZ_SKIP_BUILD=1` 让 oracle 直接使用预构建 ISO，不需要本机有内核源码树。引擎侧的覆盖率与 fixture 变量（`ASTERFUZZ_COV_*`、`_FIXTURE`、`_FIXDIR`、`_NO_FIXBUILD`、`_SCHEDULE`、`_KEEP_ON_FINDING`）见 `engine/README.md`。

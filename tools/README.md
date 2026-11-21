@@ -16,6 +16,12 @@ these directly (`canary.py`, `cmin.py`, `reach.py`, `select_cases.py`,
 | `reach.py` | Which syscalls can reach which kernel functions (generates `ci/reach.json`) |
 | `operators.py` | The operator knowledge base: extract / draft / validate / plan against kernel sources |
 
+## Routing a diff
+
+| Tool | What it does |
+|---|---|
+| `diff_router.py` | Turn a kernel diff into a mutation budget: line ranges per file → domain rules (`ci/domain-map.json`) → reachable syscalls (`ci/reach.json`) → image/program weights. Files that reach no syscall push the weight to the image dimension; `--changed` routes paths without line ranges, `--json` for a machine-readable plan |
+
 ## Seeds and images
 
 | Tool | What it does |
