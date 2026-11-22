@@ -75,6 +75,14 @@ RENAME_ALL_FLAGS = RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT
 O_ACCMODE, O_WRONLY, O_RDWR = 3, 1, 2
 O_CREAT, O_EXCL, O_TRUNC, O_APPEND = 0o100, 0o200, 0o1000, 0o2000
 O_DIRECTORY, O_NOFOLLOW = 0o200000, 0o400000
+# O_DIRECT reaches ext2's separate direct-I/O implementation, which rejects any
+# transfer that is not block-aligned (both offset and length) with EINVAL before
+# the direct path runs. The model has to say so too: the generator now emits an
+# aligned unit, and the sequence/argument mutators will happily un-align it, at
+# which point a model that predicts success manufactures an L2 divergence out
+# of a correct kernel answer.
+O_DIRECT = 0o40000
+DIRECT_BLOCK = 4096
 
 # fallocate's mode bits. Note what is missing: 0x04. In the kernel this is
 # measured against (5.15) it is a reserved codepoint in uapi/linux/falloc.h,
@@ -1412,6 +1420,12 @@ class SysReplay:
         node = self.t.nodes.get(fd.path)
         if node is None:
             return E_BADF
+        if (fd.flags or 0) & O_DIRECT:
+            # Both the offset and the length must be block multiples; anything
+            # else is rejected before ext2's direct path is entered.
+            if (off is not None and off % DIRECT_BLOCK) or \
+               (count is not None and count % DIRECT_BLOCK):
+                return E_INVAL
         eff = min(count if count is not None else 0, BUF_MAX)
         base = off if off is not None else fd.pos
         node["size"] = max(node["size"], base + max(0, eff))
@@ -1433,6 +1447,11 @@ class SysReplay:
         node = self.t.nodes.get(fd.path)
         if node is None:
             return E_BADF
+        if (fd.flags or 0) & O_DIRECT:
+            count = self._int(self._a(sc, 2))
+            if (off is not None and off % DIRECT_BLOCK) or \
+               (count is not None and count % DIRECT_BLOCK):
+                return E_INVAL
         return E_OK
 
     def sc_lseek(self, sc):

@@ -385,12 +385,13 @@ by mutation and judged by the model-versus-guest errno comparison.
 
 ## Reading further
 
-Every execution is a full QEMU boot of about 22 seconds with no snapshot
-restore; the throughput ceiling and the ways past it are in `engine/README.md`.
+Each execution boots QEMU; the persistent-QEMU (snapshot restore) experiment
+and its measured ceiling are in `engine/README.md`.
 
 `tools/README.md` indexes the tooling; `docs/` carries the design:
 [architecture](docs/ARCHITECTURE.md), [input program](docs/PROGRAM_FORMAT.md),
-[the five layers](docs/ORACLE.md), [CI](docs/CI.md).
+[the five layers](docs/ORACLE.md), [filesystem targets: what can be tested and how](docs/FS_TARGETS.md),
+[CI](docs/CI.md).
 
 ## Note on configuration
 

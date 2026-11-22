@@ -7,6 +7,13 @@ from pathlib import Path
 
 from . import config, coverage, ext2fmt
 
+# Rounds per yield-rate window. The scheduler compares the last window's mean
+# feature yield against the window before it, so this is both the smoothing
+# length and the reaction delay: too long and the collapse is averaged away,
+# too short and one lucky round reads as a recovery. 6 comes from the measured
+# curve of this target (yields 6701, 1845, 874, ... 3, 8, 16).
+YIELD_WINDOW = 6
+
 
 def qemu_stderr_path(workdir) -> Path:
     """Where one run keeps QEMU's stderr.
@@ -74,6 +81,10 @@ class Executor:
         con = config.CONSOLE_LOG
         if con.exists():
             con.unlink()
+        # Clear a lock left by a previous boot before asking for one: the
+        # failure mode this prevents is a single panic ending the campaign
+        # with three "Failed to get write lock" rounds.
+        self._reap_disk_holders(self.workdir)
         self.cov.before_boot(self.workdir)
         # The backend owns these two: minicov needs the monitor (and must NOT
         # have isa-debug-exit, whose job is to end QEMU before the monitor can
@@ -131,8 +142,20 @@ class Executor:
         while True:
             if proc.poll() is not None:
                 break
-            if self.cov.wants_marker_poll and con.exists():
-                if self.cov.finished(con.read_text(errors="replace")):
+            if con.exists():
+                # A panic is the end of the boot even though the guest never
+                # announces coverage: the kernel halted, and the coverage
+                # buffer that a `--coverage` build dumps on its way out is not
+                # printed on this path (measured: a NoMemory panic at 41 s left
+                # zero `#### Coverage:` lines). Waiting for the marker instead
+                # meant every panic cost the full BOOT_TIMEOUT_S and, worse,
+                # left the poll loop and the `timeout` wrapper racing -- the
+                # next boot then died on a held disk.img lock. Checking the
+                # panic signature here makes a crash cost what it costs.
+                text = con.read_text(errors="replace")
+                if "Uncaught panic" in text:
+                    break
+                if self.cov.wants_marker_poll and self.cov.finished(text):
                     break
             if _t.time() >= deadline:
                 self._kill_tree(proc)
@@ -155,14 +178,22 @@ class Executor:
         else:
             feats = self.cov.harvest(console, self.workdir)
         if not self.cov.wants_debug_exit:
-            # The dump's `quit` should end the process; give it a moment,
-            # then force it, so the next boot is not blocked by this one.
+            # The dump's `quit` should end the process; give it a moment, then
+            # force it, so the next boot is not blocked by this one.
             try:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 self._kill_tree(proc)
                 proc.wait()
         else:
+            proc.wait()
+        # A panic leaves QEMU running (the guest halted, it did not exit) and
+        # QEMU keeps the write lock on disk.img. Every later boot then dies in
+        # 0.1 s with `Failed to get "write" lock`, and three of those in a row
+        # abort the run -- so the kill has to happen here, not only on the
+        # timeout path.
+        if proc.poll() is None:
+            self._kill_tree(proc)
             proc.wait()
         if not console and not timed_out:
             # QEMU's own first line of stderr names the real cause. The TCG
@@ -187,6 +218,72 @@ class Executor:
         return console, feats, timed_out, launched
 
     @staticmethod
+    def _reap_disk_holders(workdir):
+        """Kill any QEMU still holding this run's disk.img.
+
+        `_kill_tree` reaches the process group of the boot it started. This is
+        the belt to that braces: a boot whose shell was reaped early (a panic
+        path, a `timeout` that exited first) can leave QEMU orphaned outside
+        the group we know about, and QEMU keeps the write lock on disk.img.
+        Every later boot then dies in 0.1 s with `Failed to get "write" lock`
+        and three of those abort the run -- which is exactly how a single
+        kernel panic used to end a campaign.
+
+        Scanned by /proc cmdline rather than by pgid, because the pgid of an
+        orphan is precisely what we no longer know. Linux only; a no-op
+        elsewhere.
+        """
+        import glob
+
+        def age_seconds(pid):
+            """How long this process has existed, from /proc/<pid>/stat.
+
+            Comparing against /proc/uptime avoids needing a birth timestamp:
+            starttime is in clock ticks since boot, uptime in seconds.
+            """
+            try:
+                with open("/proc/uptime") as f:
+                    up = float(f.read().split()[0])
+                with open(f"/proc/{pid}/stat") as f:
+                    # comm may contain spaces and parens; fields after the last
+                    # ')' start at state, so field 22 (starttime) is index 19.
+                    rest = f.read().rsplit(")", 1)[1].split()
+                    start = int(rest[19]) / os.sysconf("SC_CLK_TCK")
+                return max(0.0, up - start)
+            except (OSError, IndexError, ValueError):
+                return 0.0
+
+        target = str(Path(workdir) / "disk.img")
+        killed = 0
+        for entry in glob.glob("/proc/[0-9]*/cmdline"):
+            try:
+                cmd = open(entry, "rb").read().replace(b"\0", b" ").decode(
+                    errors="replace")
+            except OSError:
+                continue
+            if "qemu-system" not in cmd or target not in cmd:
+                continue
+            pid = int(entry.split("/")[2])
+            if pid == os.getpid():
+                continue
+            # A QEMU younger than this grace period may be the one THIS boot is
+            # about to start, or one a concurrent campaign just spawned; killing
+            # it turns a healthy boot into `exit -9` and, three of those in a
+            # row, into a FATAL that ends the run. An orphan from an earlier
+            # round is always older than this.
+            if age_seconds(pid) < 10.0:
+                continue
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed += 1
+            except OSError:
+                pass
+        if killed:
+            print(f"[af] reaped {killed} orphaned QEMU holding {target}",
+                  flush=True)
+        return killed
+
+    @staticmethod
     def _kill_tree(proc):
         """Kill the boot and everything under it.
 
@@ -197,11 +294,18 @@ class Executor:
         makes the shell a process-group leader, so one killpg reaches all of
         it.
         """
+        # `start_new_session=True` made the shell a session leader, so its pid
+        # IS the process-group id -- and that stays true after the shell itself
+        # has exited. Asking the kernel for it (os.getpgid) is what used to
+        # fail: once the shell is reaped the call raises ProcessLookupError and
+        # the fallback `proc.kill()` targets a dead pid, leaving `timeout` and
+        # QEMU orphaned and holding disk.img. Using proc.pid directly reaches
+        # the group whether or not the leader is still there.
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            os.killpg(proc.pid, signal.SIGKILL)
         except (AttributeError, ProcessLookupError, PermissionError, OSError):
-            # Windows has no process groups and no getpgid; a plain kill is
-            # the best available answer there.
+            # Windows has no process groups; a plain kill is the best
+            # available answer there.
             proc.kill()
 
 # minicov's blob plumbing (marker parse, HMP memsave, blob -> features) lives
@@ -295,6 +399,105 @@ class Corpus:
         # decision stream, and leaving them on OS entropy made two runs with
         # the same --seed diverge from round 2 onward.
         self.rng = random.Random(seed)
+        # Strategy state, see `strategy()`. The yield history is the signal:
+        # features per round, newest last, capped to the window the decision
+        # looks at.
+        self.yields = []
+
+    def note_round(self, new_features, novel_findings):
+        """Record one round's yield: how many NEW features it bought.
+
+        Magnitude, not a yes/no, and that is the point. The first version of
+        this counter tracked "did anything new arrive" and the result was that
+        the exploit arm never handed over: a target like this one yields a
+        trickle of features almost every round (measured: 30 of 39 rounds had
+        new_feats > 0, longest dry spell 2 rounds), so a stall counter sat near
+        zero for the whole run and the explore/fresh arms were dead code.
+
+        The rate is what saturates. Early rounds here yield thousands
+        (6701, 1845, 874), late rounds yield single digits (3, 8, 16) while
+        still being nonzero -- and it is exactly that collapse the schedule
+        has to notice. A finding counts as yield too, on the same scale as one
+        feature: both mean the round taught the run something it did not have.
+
+        The window is deliberately short (YIELD_WINDOW rounds). A longer one
+        smooths away the collapse this exists to detect.
+        """
+        self.yields.append(new_features + novel_findings)
+        if len(self.yields) > 4 * YIELD_WINDOW:
+            del self.yields[:-2 * YIELD_WINDOW]
+
+    def _recent_rate(self):
+        """Mean yield per round over the recent half of the window, or None.
+
+        None means "not enough history to judge" -- the caller must exploit
+        until it has some, because a fresh run's first rounds are all peak
+        yield and reading a trend off one sample is how a scheduler flips to
+        "explore" for no reason.
+        """
+        if len(self.yields) < 2 * YIELD_WINDOW:
+            return None
+        recent = self.yields[-YIELD_WINDOW:]
+        return sum(recent) / len(recent)
+
+    def _prior_rate(self):
+        """Mean yield over the window before the recent one."""
+        if len(self.yields) < 2 * YIELD_WINDOW:
+            return None
+        prior = self.yields[-2 * YIELD_WINDOW:-YIELD_WINDOW]
+        return sum(prior) / len(prior)
+
+    def strategy(self):
+        """Which move to make this round: "exploit", "explore" or "fresh".
+
+        The three answers mirror what the established fuzzers do:
+
+        * "exploit" -- mutate a corpus entry by fitness. Best while the
+          population is still paying: each mutation is a small step from
+          something known to be interesting.
+        * "explore" -- mutate, but draw the parent uniformly. AFL's queue walk
+          does this for every entry in turn; a low-fitness entry is where a
+          whole branch may be hiding (an image that only mounts under one
+          geometry, a program that only reaches a path from an unusual fd
+          state).
+        * "fresh" -- generate a brand-new program. syzkaller calls this
+          GenerateRandom and interleaves it for the same reason: mutation only
+          rearranges what the corpus already holds, so a stale population
+          cannot be escaped by mutating it harder. Measured here: the O_DIRECT
+          constraint is reachable in ~1 of 189 fresh programs and mutation
+          destroys it 9% of the time per edit, so a population that never
+          admits fresh material drifts away from such constraints.
+
+        The decision is on the YIELD RATE, not on a stall count, because the
+        yield is what saturates: this target keeps producing a few new
+        features almost every round long after it has stopped producing
+        hundreds, and a "rounds since nothing new" counter cannot see that
+        difference. Compare the recent window's mean yield against the
+        previous window's:
+
+          recent >= prior * EXPLORE_RATIO   -> exploit (still paying)
+          recent >= prior * FRESH_RATIO     -> explore (slowing down)
+          otherwise                         -> fresh   (collapsed: start over)
+
+        Both ratios are env-overridable so the schedule can be A/B'd rather
+        than argued about.
+        """
+        import os
+        recent, prior = self._recent_rate(), self._prior_rate()
+        if recent is None or prior is None:
+            return "exploit"
+        explore_ratio = float(os.environ.get("ASTERFUZZ_EXPLORE_RATIO", "0.5"))
+        fresh_ratio = float(os.environ.get("ASTERFUZZ_FRESH_RATIO", "0.15"))
+        # A prior of zero means the run already sat at nothing; any yield at
+        # all is a recovery, and dividing by zero would call that a collapse.
+        if prior <= 0:
+            return "exploit" if recent > 0 else "fresh"
+        ratio = recent / prior
+        if ratio >= explore_ratio:
+            return "exploit"
+        if ratio >= fresh_ratio:
+            return "explore"
+        return "fresh"
 
     @staticmethod
     def _hash(prog):
@@ -309,8 +512,18 @@ class Corpus:
         from .program import serialize
         return hash(serialize(prog))
 
-    def sample(self):
+    def sample(self, strategy="exploit"):
+        """Draw a parent. `explore` ignores fitness on purpose.
+
+        Fitness-weighted sampling has one failure mode that matters: an entry
+        that scored nothing yet is invisible, and the reason it scored nothing
+        is often that it has not been tried, not that it is bad. The explore
+        arm draws uniformly so every entry gets its turn -- AFL's queue walk in
+        spirit, without the cursor.
+        """
         pool = self.entries
+        if strategy == "explore":
+            return self.rng.choice(pool)
         weights = [1.0 / (1.0 + e.get("generation", 0) * 0.1) *
                    (1.0 + min(e.get("total_new_features", 0), 30) / 5.0) *
                    self._vitality(e)
@@ -373,6 +586,28 @@ class Corpus:
         entry["crashes"] = entry.get("crashes", 0) + 1
 
     def add(self, prog, new_features, generation):
+        """Admit an input that reached features the run had not seen.
+
+        The corpus has NO size cap, and that is deliberate -- it is what
+        syzkaller, libFuzzer and AFL all do. Each of them admits on coverage
+        novelty alone (`progsMap[sig] = item`, `if (NumNewFeatures)
+        AddToCorpus`, `has_new_bits`) and keeps the library at a workable size
+        by *scheduling* (favored / energy / rarity), not by eviction. Shrinking
+        is a separate offline pass, which this repo already has: tools/cmin.py
+        computes the smallest subset covering the union.
+
+        There used to be a 60-entry cap here that sorted by cumulative
+        `total_new_features` and dropped everything past 45. Two things were
+        wrong with it. It mixed the admission question ("did this teach us
+        anything?") with a different one ("did it teach us the most, ever?"),
+        so early winners held all 15 eviction slots against later, narrower
+        finds. And its stated reason -- a 3 GB box's OOM killer -- belonged to
+        the era when an entry carried the image bytes; an entry is a program
+        now, and the image is a per-round fixture.
+
+        The Rust engine already ran without a cap (`pool.push(inp.clone())`);
+        the Python driver was the one that lagged.
+        """
         if new_features <= 0:
             return False
         # Identity is the program alone. The image is a per-round fixture, not
@@ -389,11 +624,6 @@ class Corpus:
                              "rounds_since_new": 0,
                              "rounds_since_novel_finding": 0,
                              "generation": generation, "hash": h})
-        if len(self.entries) > 60:
-            # 60 entries is ample for a syscall-program corpus and keeps a 3 GB
-            # box clear of the OOM killer alongside the 1 GB guest.
-            self.entries.sort(key=lambda e: -e.get("total_new_features", 0))
-            del self.entries[45:]
         return True
 
     def age(self):

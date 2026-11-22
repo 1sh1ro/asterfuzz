@@ -404,8 +404,18 @@ def main():
     launch_fails = 0
 
     for it in range(1, args.n + 1):
-        entry = corpus.sample()
-        prog = entry["prog"].clone()
+        # Which move to make, decided from how long the population has gone
+        # without teaching anything (see Corpus.strategy). "fresh" is the arm
+        # that starts over from nothing -- it is what syzkaller calls
+        # GenerateRandom, and the reason it exists is that mutation can only
+        # rearrange what the corpus already holds.
+        move = corpus.strategy() if it > 1 else "exploit"
+        if move == "fresh":
+            entry = None
+            prog = g.generate(n_ops=args.ops)
+        else:
+            entry = corpus.sample(strategy=move)
+            prog = entry["prog"].clone()
 
         # The image is a FIXTURE, not a lineage. It used to be inherited from
         # the corpus parent, which meant the "image dimension" spent its whole
@@ -441,12 +451,16 @@ def main():
 
         base_tree = model.tree_from_image(bytes(img_data))
         labels = []
-        if it > 1:
+        if entry is not None:
+            # A fresh program is already new material; mutating it as well
+            # would spend the round's mutation budget on a population of one.
             labels += g.mutate(prog)
             if rng.random() < SPLICE_P:
                 donor = corpus.splice_donor()
                 if donor is not None and donor["prog"] is not prog:
                     labels.append(g.splice(prog, donor["prog"]))
+        else:
+            labels.append("strategy:fresh")
 
         # A program already booted this run costs a full boot and teaches
         # nothing: the run is deterministic, so the verdict and the profile
@@ -508,7 +522,8 @@ def main():
             # re-reading consoles. The first occurrence of a signature also
             # keeps the artifacts; later ones would be 8 MB apiece of the same
             # thing, and the first is the reproducer.
-            entry["crashes_seen"] = entry.get("crashes_seen", 0) + 1
+            if entry is not None:
+                entry["crashes_seen"] = entry.get("crashes_seen", 0) + 1
             for f in crash_findings:
                 first = f["dedup"] not in unique_dedups
                 with (cdir / "crashes.jsonl").open("a") as cf:
@@ -516,9 +531,12 @@ def main():
                         "round": it,
                         "signature": f["dedup"],
                         "detail": f["detail"],
-                        "parent": entry["id"],
-                        "parent_generation": entry.get("generation", 0),
-                        "parent_crashes": entry.get("crashes", 0),
+                        "parent": (entry["id"] if entry is not None
+                                   else -1),
+                        "parent_generation": (entry.get("generation", 0)
+                                              if entry is not None else -1),
+                        "parent_crashes": (entry.get("crashes", 0)
+                                           if entry is not None else 0),
                         "fixture": fx,
                         "image_dirty": image_dirty,
                         "ops": len(prog.syscalls),
@@ -536,15 +554,27 @@ def main():
                         verdict["findings"], indent=2))
             # The parent that killed the guest leaves rotation faster than one
             # that merely repeats a finding: same boot cost, no coverage back.
-            corpus.mark_crash(entry)
+            if entry is not None:
+                corpus.mark_crash(entry)
 
         # A parent that only re-reports findings the run already has has
-        # stopped paying for a boot, even if it trickles new features.
-        corpus.mark_findings(entry, [f["dedup"] for f in verdict["findings"]],
-                             unique_dedups)
+        # stopped paying for a boot, even if it trickles new features. A fresh
+        # program has no parent to age -- there is nothing it was expected to
+        # produce.
+        if entry is not None:
+            corpus.mark_findings(entry,
+                                 [f["dedup"] for f in verdict["findings"]],
+                                 unique_dedups)
+
+        # One line per round feeds the strategy switch: "did anything new
+        # arrive at all" is the signal, not how much (see Corpus.note_round).
+        corpus.note_round(new_feats,
+                          sum(1 for f in verdict["findings"]
+                              if f["dedup"] not in unique_dedups))
 
         if new_feats > 0:
-            entry["rounds_since_new"] = 0
+            if entry is not None:
+                entry["rounds_since_new"] = 0
             added = corpus.add(prog, new_feats, it)
 
             if added or it == 1:
@@ -582,8 +612,8 @@ def main():
                      f"{int(verdict['l2_skipped'])},{len(prog.syscalls)},"
                      f"{verdict['ops_executed']},"
                      f"{'|'.join(labels)},{kinds}\n")
-        print(f"[{it:03d}] {kinds:16s} new_feats={new_feats:5d} "
-              f"cov_total={len(feedback.seen):4d} queue={len(corpus.entries):2d} "
+        print(f"[{it:03d}] {move:7s} {kinds:16s} new_feats={new_feats:5d} "
+              f"cov_total={len(feedback.seen):4d} queue={len(corpus.entries):3d} "
               f"dur={dur:.1f}s ops={verdict['ops_executed']}/{len(prog.syscalls)} "
               f"matrix={verdict['matrix_divergences']} "
               f"integrity={verdict['integrity_mismatches']} fx={fx}"

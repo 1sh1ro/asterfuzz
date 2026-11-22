@@ -87,6 +87,25 @@ MAX_LIVE_FDS = 6
 # O_CREAT / O_EXCL / O_NONBLOCK, needed where the flags word and the path
 # have to agree (see Generator._reconcile_openat).
 O_CREAT, O_EXCL, O_NONBLOCK = 0o100, 0o200, 0o4000
+# O_DIRECT selects the direct-I/O path, which ext2 implements separately
+# (inode/io_range.rs + read_direct_at/write_direct_at). Those entry points are
+# only reachable when the open carries O_DIRECT *and* the following transfer is
+# block-aligned with a block-multiple length -- an unaligned one answers EINVAL
+# before the direct path is entered, which is why random flag sampling never
+# got there. A measured 40-case campaign left io_range.rs at 0% and
+# inode/file.rs at 41% for exactly this reason.
+O_DIRECT = 0o40000
+# The alignment direct I/O requires. ext2's block size here is 4096 (the
+# fixture is mke2fs -b 4096), and the kernel rejects anything else before the
+# direct path runs.
+DIRECT_BLOCK = 4096
+# How often a fresh program carries one direct-I/O unit. One in five: the unit
+# is 5 calls out of a 4..24 call program, so a higher share turns generation
+# into "direct I/O with extra steps" and starves the buffered and metadata
+# paths the rest of the coverage depends on. It also bounds how often a
+# long-lived guest meets the memory-pressure crash this template can trigger
+# (a 54-op program drove Asterinas to "spawn task failed: NoMemory").
+DIRECT_IO_P = 0.2
 
 # Path generation. Hydra's is a flat pool of names under one prefix; the depth
 # and the reuse of existing prefixes here mean generated paths land in
@@ -672,6 +691,15 @@ class Generator:
         for fo in self._image_objects():
             p.add_file_object(fo[0], fo[1], origin="image")
         self._seed_open(p)
+        # One direct-I/O unit per program with some probability, rather than
+        # left to flag sampling: an unaligned transfer answers EINVAL before
+        # ext2's direct path is entered, so sampled O_DIRECT almost never
+        # reaches read_direct_at/write_direct_at (measured: io_range.rs 0%
+        # after 40 cases). Injected early so the sequence mutators can move
+        # the calls apart afterwards -- that is a different, also interesting
+        # program, and the template only guarantees the aligned one exists.
+        if rng.random() < DIRECT_IO_P:
+            self.append_direct_io(p)
         tries = 0
         while len(p.syscalls) < n and tries < n * 8:
             tries += 1
@@ -757,6 +785,58 @@ class Generator:
             p.active_fds.append((fd, path,
                                  FD_DIR if flags & 0o200000 else FD_FILE))
             return
+
+    def append_direct_io(self, p: Program) -> bool:
+        """One aligned O_DIRECT write+read against a fresh file.
+
+        Why this is a template and not left to flag sampling: direct I/O is a
+        separate implementation in ext2 (`inode/io_range.rs` plus
+        `read_direct_at` / `write_direct_at`), and it is entered only when the
+        open carries O_DIRECT *and* the transfer is block-aligned with a
+        block-multiple length. Sampling O_DIRECT out of the flag vocabulary and
+        then drawing offset/len independently produces an unaligned transfer
+        almost every time, which answers EINVAL before the direct path runs --
+        so the code stays at 0% while the run looks busy. Measured on a 40-case
+        campaign: `io_range.rs` 0%, `inode/file.rs` 41%.
+
+        The four calls are a unit: create with O_DIRECT, write one block at
+        offset 0, read it back, close. Keeping them adjacent is what makes the
+        descriptor still carry O_DIRECT at the transfer -- the sequence-level
+        mutators can move them apart later, and that is a different (and also
+        interesting) program.
+        """
+        rng = self.rng
+        path = self._rand_path(p, must_not_exist=True)
+        pvar = p.new_path_str(path)
+        fd = p.new_long(0)
+        p.syscalls.append(Syscall(
+            S.NR["openat"], "openat",
+            [Arg.lit(S.AT_FDCWD), Arg.var(pvar),
+             Arg.lit(0o2 | O_CREAT | O_DIRECT), Arg.lit(0o644)], fd))
+        p.active_fds.append((fd, path, FD_FILE))
+
+        buf = p.new_buf()
+        # length is one block, offset 0: both aligned, which is the only
+        # combination that reaches read_direct_at/write_direct_at.
+        p.syscalls.append(Syscall(
+            S.NR["pwrite64"], "pwrite64",
+            [Arg.var(fd), Arg.var(buf), Arg.lit(DIRECT_BLOCK), Arg.lit(0)],
+            p.new_long(0)))
+        p.syscalls.append(Syscall(
+            S.NR["pread64"], "pread64",
+            [Arg.var(fd), Arg.var(buf), Arg.lit(DIRECT_BLOCK), Arg.lit(0)],
+            p.new_long(0)))
+        # A second block at a second aligned offset exercises the multi-block
+        # mapping walk (IoRangeIter returning more than one run) rather than
+        # the single-run fast path.
+        p.syscalls.append(Syscall(
+            S.NR["pwrite64"], "pwrite64",
+            [Arg.var(fd), Arg.var(buf), Arg.lit(DIRECT_BLOCK),
+             Arg.lit(DIRECT_BLOCK * 2)], p.new_long(0)))
+        p.syscalls.append(Syscall(
+            S.NR["close"], "close", [Arg.var(fd)], p.new_long(0)))
+        p.active_fds = [f for f in p.active_fds if f[0] != fd]
+        return True
 
     def _append_role_switch(self, p: Program):
         rng = self.rng

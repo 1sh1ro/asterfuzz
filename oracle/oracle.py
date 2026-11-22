@@ -1169,13 +1169,32 @@ def check(console: str, ops, model_replay, strict_image: bool,
     # One finding per dedup key is an invariant of this function, not a
     # convention: a duplicated block (the L5 layer was wired in twice at one
     # point) reports every violation twice and inflates any count taken off
-    # findings. Failing here is cheaper than discovering it in a campaign's
-    # numbers.
-    seen_dedups = set()
+    # findings.
+    #
+    # Collapse instead of asserting, because a duplicate here is a legitimate
+    # outcome and used to abort campaigns. Two identical calls in one program
+    # reach the same code with the same arguments, so they produce the same
+    # `name:want:got` key -- the L2 rule that stops after a state-moving
+    # divergence does not fire for a pure reader, so a program that calls
+    # `sendfile` twice on the same descriptor reports the same divergence
+    # twice. That is one bug seen twice, and a run that crashed on it lost the
+    # whole campaign: `AssertionError: duplicate finding: sendfile:0:14` at
+    # round 12 of a two-hour run.
+    #
+    # The merge keeps the FIRST occurrence (its detail names the earliest op
+    # that hit it, which is the one to reproduce) and counts the rest in
+    # `occurrences`, so nothing that read findings as "how many violations"
+    # silently changes meaning.
+    by_dedup = {}
+    merged = []
     for f in findings:
-        if f["dedup"] in seen_dedups:
-            raise AssertionError(f"duplicate finding: {f['dedup']}")
-        seen_dedups.add(f["dedup"])
+        prev = by_dedup.get(f["dedup"])
+        if prev is None:
+            by_dedup[f["dedup"]] = f
+            merged.append(f)
+        else:
+            prev["occurrences"] = prev.get("occurrences", 1) + 1
+    findings = merged
 
     return {"findings": findings, "matrix_divergences": n_matrix,
             "integrity_mismatches": len(mism) + len(content_mism),
