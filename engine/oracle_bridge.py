@@ -5,7 +5,7 @@ model + oracle the Python run uses, and prints the findings as a flat JSON
 array on stdout. Nothing else: the Rust side treats a non-zero exit or an
 unparseable line as "no findings", so this must stay quiet on the happy path.
 
-    python3 _oracle_bridge.py <prog> <console> [timed_out] [dur] [image] [dirty]
+    python3 engine/oracle_bridge.py <prog> <console> [timed_out] [dur] [image] [dirty]
 
 `timed_out` is the word "1" when `timeout` had to kill QEMU, and `dur` is the
 boot's wall-clock duration in seconds (optional). Both matter: a killed boot's
@@ -39,7 +39,7 @@ from oracle import config, model as M, oracle as OR, program as P
 def main(argv):
     if len(argv) not in (3, 4, 5, 6, 7, 8):
         sys.stderr.write(
-            "usage: _oracle_bridge.py <prog> <console> [timed_out] [dur]"
+            "usage: oracle_bridge.py <prog> <console> [timed_out] [dur]"
             " [image] [dirty] [post_image]\n")
         return 2
 

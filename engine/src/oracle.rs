@@ -5,7 +5,7 @@
 //! errno comparison and the finding dedup are all there, and duplicating them
 //! in Rust would mean two implementations of the same specification drifting
 //! apart. So every input that reaches new coverage is written out and handed to
-//! `_oracle_bridge.py`, which returns the findings as JSON on stdout.
+//! `engine/oracle_bridge.py`, which returns the findings as JSON on stdout.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -60,7 +60,7 @@ pub struct Oracle {
 /// Parse the bridge's flat JSON array of findings.
 ///
 /// Hand-rolled rather than pulled from `serde_json`: this crate deliberately
-/// carries no JSON dependency, and the shape is fixed by `_oracle_bridge.py` --
+/// carries no JSON dependency, and the shape is fixed by `engine/oracle_bridge.py` --
 /// an array of flat objects with string values only.
 ///
 /// Two things this has to get right, both of which a first cut got wrong:

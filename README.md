@@ -536,7 +536,7 @@ Each drives a real boot and prints its own verdict.
 |---|---|
 | `oracle/model/` | the Linux semantic model, split by concern: `errors`, `xattr_rules`, `paths`, `perms`, `tree`, `state`, `image`, `shadow`, and the per-family handlers under `syscalls/` (84 syscalls in the table, 82 handlers), plus the sync-boundary persistence layer |
 | `oracle/oracle.py` | `check()` and the per-layer helpers |
-| `oracle/checks/` | one module per defect class: `l1_crash`, `l2_errno`, `l3_preserved`, `l3_content`, `l3_privilege`, `l3_readback`, `l3_integrity`, `l3_inode_accounting`, `l4_leak`, `l5_crashcase` |
+| `oracle/checks/` | one module per defect family (a module may register more than one oracle): `l1_crash`, `l2_errno`, `l3_preserved`, `l3_content`, `l3_privilege`, `l3_readback`, `l3_integrity`, `l3_inode_accounting`, `l4_leak`, `l5_crashcase` |
 | `oracle/crashcase.py` | SymC3's four-case classifier (pure functions, no I/O) |
 | `oracle/sysexec.c` | the guest executor: raw syscalls, batch TOC, per-call md5 digests |
 | `engine/src/` | the Rust engine: mutator, corpus, executor, oracle bridge |

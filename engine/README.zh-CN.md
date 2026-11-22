@@ -26,7 +26,7 @@ QEMU 循环本身是手写的，没有走 LibAFL 的 `Executor` trait。那个 t
 
 修法是 vendor 一个只改了一个函数的 `libafl_bolts` 0.13.2——`type_eq` 现在比较 `type_name::<T>() == type_name::<U>()`，这既不需要特化也不需要 `'static` 约束，生命周期省略也正好符合文档契约。通过 `[patch.crates-io]` 接进来。被改的函数自带注释，crate 里别的什么都没动。升级 LibAFL 不是选项：离线只 vendor 了 0.16.1，而那个版本里 `tuples` 已经搬到了一个源码不存在的 crate。
 
-**QEMU 的镜像锁是静默的。** 另一个 QEMU 持有 `disk.img` 写锁时，新的那个 33ms 就退出，错误信息在 stderr 上——而引擎把 stderr 丢给了 `/dev/null`——于是每一次"执行"都像是一次干净跑完、零覆盖。这不是无害的竞态：无人值守的 run 会把整个迭代预算耗在根本没发生的启动上，然后把结果报成覆盖率停滞。现在 `executor::run` 把"未被杀死的启动却给出空串口日志"当作启动失败处理，连续三次就中止循环。
+**QEMU 的镜像锁过去是静默的。** 另一个 QEMU 持有 `disk.img` 写锁时，新的那个 33ms 就退出，错误信息在 stderr 上——而引擎过去把 stderr 丢给了 `/dev/null`——于是每一次"执行"都像是一次干净跑完、零覆盖。这不是无害的竞态：无人值守的 run 会把整个迭代预算耗在根本没发生的启动上，然后把结果报成覆盖率停滞。现在 executor 把 stderr 写进 console 旁边的 `qemu_stderr.log`，并把第一行带进启动失败的消息；"未被杀死的启动却给出空串口日志"仍算启动失败，连续三次仍会中止循环。
 
 ## 目录
 
@@ -193,7 +193,7 @@ cd engine && PATH=/opt/rust/bin:$PATH cargo build --release --offline -j 32
 
 ## 吞吐上限，明说
 
-每次执行都是一次完整的 Asterinas QEMU 启动，没有快照恢复：**约 25 秒**（v5 实测 22.4 秒/次）。这和 Python run 每轮的成本一样，所以这个引擎的产出速率就是 run 的速率，不是 LibAFL 惯常的每秒上千次执行。架构是对的——覆盖率驱动选择、结构化变异、新颖性门控的语料——但吞吐是被目标程序而不是被框架卡住的。
+每次执行都是一次完整的 Asterinas QEMU 启动，没有快照恢复：**v5 在 `14` 上实测 22.4 秒/次**；同一个 boot 在 HPCCUBE 上约 40 秒、在 `122` 上约 15 秒（见 `../docs/LONGRUN.md`）。这和 Python run 每轮的成本一样，所以这个引擎的产出速率就是 run 的速率，不是 LibAFL 惯常的每秒上千次执行。架构是对的——覆盖率驱动选择、结构化变异、新颖性门控的语料——但吞吐是被目标程序而不是被框架卡住的。
 
 要补上这个差距，得让 target 可恢复：要么是 QEMU fork-server（`libafl_qemu` 基于 QMP `snapshot-save`/`snapshot-load` 的快照支持），要么是一个文件系统状态可快照可恢复的 Asterinas 构建。两个都是正经工程，这里一个都没开始。
 

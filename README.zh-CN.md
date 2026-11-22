@@ -407,7 +407,7 @@ python3 tools/verify_seed.py /path/to/seed.img   # 任何不匹配即退出 1
 |---|---|
 | `oracle/model/` | Linux 语义模型，按职责拆分：`errors`/`xattr_rules`/`paths`/`perms`/`tree`/`state`/`image`/`shadow`，以及 `syscalls/` 下按系统调用族拆分的处理器（表里 84 个系统调用、82 个处理器）与 sync 边界持久层 |
 | `oracle/oracle.py` | `check()` 和各层的辅助函数 |
-| `oracle/checks/` | 一个缺陷类型一个模块：`l1_crash`、`l2_errno`、`l3_preserved`、`l3_content`、`l3_privilege`、`l3_readback`、`l3_integrity`、`l3_inode_accounting`、`l4_leak`、`l5_crashcase` |
+| `oracle/checks/` | 一个缺陷族一个模块（一个模块可以注册多个 oracle）：`l1_crash`、`l2_errno`、`l3_preserved`、`l3_content`、`l3_privilege`、`l3_readback`、`l3_integrity`、`l3_inode_accounting`、`l4_leak`、`l5_crashcase` |
 | `oracle/crashcase.py` | SymC3 的四 case 分类器（纯函数，无 I/O）|
 | `oracle/sysexec.c` | guest 执行器：裸系统调用、批处理 TOC、逐调用 md5 摘要 |
 | `engine/src/` | Rust 引擎：变异器、语料、执行器、oracle 桥 |

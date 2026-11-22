@@ -31,7 +31,7 @@ these directly (`canary.py`, `cmin.py`, `reach.py`, `select_cases.py`,
 | `mkcanary.py` | (Re)generate the canary case programs |
 | `seedan.py` | Standalone ext2 structural dumper: walk and print any image |
 | `mkgeom.py` | Build geometry-variant seed images (the sweep that showed geometry is not a coverage lever) |
-| `mkbatch.py` | Build the batch workload image (sysexec's `AFBATCH1` TOC) for Tier 0 replay |
+| `mkbatch.py` | Build the batch workload image (sysexec's `AFBATCH1` TOC) for the single-boot corpus replay |
 | `mkiso.py` | Splice an initramfs into an existing coverage ISO at the ISO9660 level, under the size constraint grub imposes |
 | `dumpsys.py` | Emit the engine's syscall table and operator values from `oracle/syscalls.py` and `ci/operators.json`, and a seed corpus from a directory of `.prog` files |
 | `exfat_poke.py` | Structural exFAT pokes with checksum recompute (the same code the `--fs exfat` mutator uses; the hand-run entry point) |

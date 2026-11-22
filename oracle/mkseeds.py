@@ -2,9 +2,6 @@
 
     python3 -m oracle.mkseeds <image> <outdir> [count] [ops] [rng_seed]
 
-(On the development server the package is still called `asterfuzz`, so the same
-command there is `python3 -m asterfuzz.mkseeds`.)
-
 The engine's `-seeds` directory has to agree with the image the run
 mounts, and nothing used to enforce that. The corpus that shipped with the
 engine was generated against `seed_ext2.img`; pointing a run at

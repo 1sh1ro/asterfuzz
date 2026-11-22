@@ -70,14 +70,15 @@ touched. Upgrading LibAFL instead was not an option: only 0.16.1 is vendored
 offline, and in that version `tuples` has moved to a crate whose source is not
 present.
 
-**QEMU's image lock is silent.** When another QEMU holds a write lock on
-`disk.img`, the new one exits in 33ms with a message on stderr — which the
-engine sends to `/dev/null` — and every "execution" looks like a clean run with
-zero coverage. That is not a harmless race: an unattended run will grind
-its entire iteration budget through boots that never happened and report the
-result as a coverage plateau. `executor::run` now treats an empty serial log
-from a non-killed boot as a launch failure, and the loop aborts after three
-consecutive ones.
+**QEMU's image lock used to be silent.** When another QEMU holds a write lock
+on `disk.img`, the new one exits in 33ms with a message on stderr. The engine
+used to send that stderr to `/dev/null`, so every "execution" looked like a
+clean run with zero coverage: an unattended run would grind its entire
+iteration budget through boots that never happened and report the result as a
+coverage plateau. The executor now keeps stderr in `qemu_stderr.log` next to
+the console and puts its first line in the launch-failure message. An empty
+serial log from a non-killed boot is still a launch failure, and the loop still
+aborts after three consecutive ones.
 
 ## Layout
 
@@ -323,7 +324,8 @@ alone, about 1–2 s on 64 cores.
 ## The throughput ceiling, stated plainly
 
 Each execution is a full QEMU boot of Asterinas with no snapshot restore:
-**~25 seconds** (22.4 s/exec measured on the v5 run). That is the same cost
+**22.4 s/exec measured on the v5 run on the `14` host**; the same boot is
+40 s on HPCCUBE and 15 s on `122` (see `../docs/LONGRUN.md`). That is the same cost
 the Python run pays per round, so this engine finds at the run's rate, not at
 LibAFL's usual thousands of execs per second. The architecture is right —
 coverage-driven selection, structured mutation, novelty-gated corpus — but
