@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 
 from . import config, generator as gen_mod, model, oracle
+from .fsprofile import profile_for
 from . import fuzzer as fuzzer_mod
 from .fuzzer import Executor, Feedback, Corpus, make_image_mutator
 from .program import serialize, FO_FILE, FO_DIR, FO_SYMLINK, FO_FIFO
@@ -165,7 +166,7 @@ def build_sysexec() -> Path:
     return out
 
 
-def build_guest_iso(sysexec: Path, init_sh: str = None):
+def build_guest_iso(sysexec: Path, init_sh: str = None, fstype: str = "ext2"):
     workdir = str(config.WORKDIR)
     rootfs = Path(workdir) / "rootfs"
     subprocess.run(f"rm -rf {rootfs} && mkdir -p {rootfs}/bin", shell=True,
@@ -185,7 +186,6 @@ def build_guest_iso(sysexec: Path, init_sh: str = None):
     # AFASTYPE on the kernel command line picks the filesystem under test
     # (default ext2). Written into grub.cfg here rather than patched per run:
     # one ISO per type, no in-place edits of a built image.
-    fstype = os.environ.get("AFASTYPE", "ext2")
     cfg = (iso_root / "boot/grub/grub.cfg")
     if cfg.exists():
         t = cfg.read_text()
@@ -217,8 +217,62 @@ SEED_TREE = {
 }
 
 
-def make_seed(seed_path: Path) -> bytes:
+def _make_exfat_seed(seed_path: Path) -> bytes:
+    """An exFAT fixture holding the same tree the ext2 seed holds.
+
+    exFAT has no symlinks and no fifos, so those two shapes are dropped (the
+    profile says as much; the generator's file-object pool consults it).
+    mkfs.exfat cannot populate from a staging dir the way mke2fs -d does, so
+    the image is loop-mounted, the tree written through the mount, and the
+    mount dropped. Needs root for mount; on a box without it, a prebuilt
+    seed at the path is used as-is.
+    """
+    import subprocess as _sp
+    seed_path.parent.mkdir(parents=True, exist_ok=True)
+    img = seed_path.with_suffix(".exfat.new")
+    _sp.run(f"dd if=/dev/zero of={img} bs=1M count=8 status=none", shell=True,
+            check=True)
+    r = _sp.run(f"mkfs.exfat --full-format {img}", shell=True,
+                capture_output=True)
+    if r.returncode != 0:
+        print(f"[af] WARNING: mkfs.exfat failed "
+              f"({r.stderr.decode(errors='replace')[:200]}); "
+              f"falling back to any existing seed")
+        img.unlink(missing_ok=True)
+        return seed_path.read_bytes() if seed_path.exists() else b""
+    mnt = config.WORKDIR / "seedmnt"
+    mnt.mkdir(parents=True, exist_ok=True)
+    # uid= mounts as the invoking user so the population writes do not need
+    # root for the file creation itself, only for the mount.
+    m = _sp.run(f"mount -o loop,uid=$(id -u),gid=$(id -g) {img} {mnt}",
+                shell=True, capture_output=True)
+    if m.returncode != 0:
+        print(f"[af] WARNING: cannot loop-mount exfat seed "
+              f"({m.stderr.decode(errors='replace')[:120]}); "
+              f"using the empty image")
+        img.replace(seed_path)
+        return seed_path.read_bytes()
+    try:
+        for rel, content in SEED_TREE.items():
+            d = mnt / rel
+            if content is None:
+                d.mkdir(parents=True, exist_ok=True)
+                continue
+            d.parent.mkdir(parents=True, exist_ok=True)
+            d.write_bytes(content)
+        _sp.run(f"sync && umount {mnt}", shell=True, check=True)
+    finally:
+        _sp.run(f"umount {mnt} 2>/dev/null", shell=True)
+    img.replace(seed_path)
+    return seed_path.read_bytes()
+
+
+def make_seed(seed_path: Path, fstype: str = "ext2") -> bytes:
     """The pristine fixture, rebuilt if it is too empty to be worth using.
+
+    Dispatches on `fstype`: ext2 below (the original path), exfat through
+    `mkfs.exfat` + a loop mount, ramfs needs no image at all and is the
+    caller's signal to disable the image dimension.
 
     Built with `mke2fs -d`, which populates the filesystem from a staging
     directory without mounting anything, so no loop device and no root. The
@@ -227,6 +281,16 @@ def make_seed(seed_path: Path) -> bytes:
     downstream complains about it -- the run just runs, finds almost no
     new coverage, and reports a quiet week.
     """
+    if fstype == "ramfs":
+        # No image: the guest mounts ramfs from memory. An empty marker file
+        # keeps downstream path handling uniform; the image mutator sees a
+        # zero-length fixture and turns the image dimension off.
+        seed_path.parent.mkdir(parents=True, exist_ok=True)
+        seed_path.write_bytes(b"")
+        return b""
+    if fstype == "exfat":
+        return _make_exfat_seed(seed_path)
+    # ext2 below
     if seed_path.exists() and seed_path.stat().st_size >= 1024:
         if len(image_paths(seed_path.read_bytes())) > 2:
             return seed_path.read_bytes()
@@ -335,6 +399,11 @@ def main():
     ap.add_argument("--poc", choices=["none"], default="none")
     ap.add_argument("--ops", type=int, default=None,
                     help="syscalls per fresh program (default: 4..24)")
+    ap.add_argument("--fstype", default=None,
+                    choices=[None, "ext2", "exfat", "ramfs"],
+                    help="filesystem under test (default ext2; the guest "
+                         "mounts /dev/vda with `mount -t <fstype>`, the seed "
+                         "image and the model profile follow)")
     ap.add_argument("--no-cov", action="store_true",
                     help="run blind: skip the minicov dump even if "
                          "ASTERFUZZ_MINICOV is set")
@@ -343,10 +412,16 @@ def main():
     workdir = str(config.WORKDIR)
     Path(workdir).mkdir(parents=True, exist_ok=True)
     use_cov = not args.no_cov
+    # The target fs: CLI flag wins, AFASTYPE env is the override the engine
+    # and CI already speak, ext2 is the default everything assumed before
+    # targets were selectable. One name drives three things: the guest's
+    # `mount -t` (via grub.cfg), the seed image builder, and the model's
+    # capability profile.
+    fstype = args.fstype or os.environ.get("AFASTYPE", "ext2")
     rng = random.Random(args.seed)
 
     seed_path = config.SEED_IMAGE
-    seed_image = make_seed(seed_path)
+    seed_image = make_seed(seed_path, fstype)
     image_mut = make_image_mutator(seed_image)
     fixtures = build_fixtures(seed_image, image_mut)
     base_kinds = image_kinds(seed_image)
@@ -382,7 +457,8 @@ def main():
         # "shared" transport needs an init that drives SYS_COV and stays
         # alive; the default one powers off after a single case.
         shared = config.COV == "shared"
-        build_guest_iso(sysexec, INIT_SH_SHARED if shared else None)
+        build_guest_iso(sysexec, INIT_SH_SHARED if shared else None,
+                        fstype=fstype)
     ex = Executor(use_cov=use_cov, shared_guest=config.COV == "shared")
     feedback = Feedback()
     corpus = Corpus(seed_prog, seed=args.seed)
@@ -394,7 +470,8 @@ def main():
                          "matrix_div,integrity,dur_s,hung,fixture,image_dirty,"
                          "l2_skipped,n_syscalls,ops_run,labels,verdict\n")
 
-    print(f"[af] start n={args.n} cov={ex.cov.describe()} "
+    print(f"[af] start n={args.n} fstype={fstype} "
+          f"cov={ex.cov.describe()} "
           f"accel={ex.accel} seed={args.seed} "
           f"seed_ops={len(seed_prog.syscalls)}", flush=True)
     total_findings = 0
@@ -496,7 +573,8 @@ def main():
         launch_fails = 0
         booted.add(prog_key)
 
-        replay = model.replay(prog, base=base_tree)
+        replay = model.replay(prog, base=base_tree,
+                              profile=profile_for(fstype))
         verdict = oracle.check(console, prog, replay,
                                strict_image=not image_dirty,
                                dur=dur, timeout_s=config.BOOT_TIMEOUT_S,

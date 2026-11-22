@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 import re
 
 from . import ext2fmt
+from .fsprofile import FsProfile, profile_for
 from .program import STRING, PUCHAR, PVOID, Arg
 
 # --- errno numbers, Linux's --------------------------------------------------
@@ -151,7 +152,7 @@ XATTR_EXT2_PREFIX = {
 POSIX_ACL_NAMES = ("system.posix_acl_access", "system.posix_acl_default")
 
 
-def xattr_name_errno(name: str) -> int:
+def xattr_name_errno(name: str, profile: FsProfile | None = None) -> int:
     """The errno the kernel produces for `name` before touching the inode.
 
     The order is load-bearing and was the source of two false findings:
@@ -166,22 +167,27 @@ def xattr_name_errno(name: str) -> int:
          a spurious ENODATA.
 
     Returns E_OK when the name is well formed.
+
+    `profile` decides which names the *fs* can store (the prefix table);
+    None means ext2's, which is what every existing caller meant.
     """
+    profile = profile or profile_for("ext2")
     if not name or len(name.encode()) > 255:
         return E_RANGE
     if not xattr_ns_ok(name):
         return E_OPNOTSUPP
-    if not any(name.startswith(p) for p in XATTR_EXT2_PREFIX):
+    if not any(name.startswith(p) for p in profile.xattr_prefixes):
         return E_INVAL
     return E_OK
 
 
-def xattr_max_value(ns: str) -> int:
-    """Per-namespace value caps. ext2 stores a value in a whole number of
-    blocks, and the backend refuses anything past 65536 with E2BIG; the
-    per-namespace Linux limits are not enforced here, so guessing them only
-    produced findings that were really E_OK."""
-    return 0x10000
+def xattr_max_value(ns: str, profile: FsProfile | None = None) -> int:
+    """Per-fs value cap. ext2 stores a value in a whole number of blocks and
+    refuses anything past 65536 with E2BIG; the per-namespace Linux limits
+    are not enforced here, so guessing them only produced findings that were
+    really E_OK. A target with no xattr storage caps at 0, which the callers
+    turn into the fs's own answer."""
+    return (profile or profile_for("ext2")).xattr_value_max
 
 
 def norm(p: str) -> str:
@@ -551,8 +557,15 @@ class _FdFault(Exception):
 class SysReplay:
     """Replays a Program against the model, predicting errno per syscall."""
 
-    def __init__(self, prog, base: "Tree | None" = None):
+    def __init__(self, prog, base: "Tree | None" = None,
+                 profile: FsProfile | None = None):
         self.p = prog
+        # Per-target capability set: which xattr prefixes store, which
+        # fallocate modes exist, whether a direct-I/O path runs. Handlers
+        # read fields off this instead of module constants, so a new
+        # filesystem is a new FsProfile instance rather than a second copy
+        # of the rules. None means ext2 -- every existing caller.
+        self.fs = profile or profile_for("ext2")
         # The untouched starting tree. The oracle's shadow replay needs it:
         # after an L2 divergence the replayed tree (.t) is fiction, and the
         # shadow rebuilds from here using the kernel's own answers.
@@ -1420,11 +1433,14 @@ class SysReplay:
         node = self.t.nodes.get(fd.path)
         if node is None:
             return E_BADF
-        if (fd.flags or 0) & O_DIRECT:
+        if (fd.flags or 0) & O_DIRECT and self.fs.direct_io_alignment:
             # Both the offset and the length must be block multiples; anything
-            # else is rejected before ext2's direct path is entered.
-            if (off is not None and off % DIRECT_BLOCK) or \
-               (count is not None and count % DIRECT_BLOCK):
+            # else is rejected before the fs's direct path is entered. The
+            # alignment is a per-target fact (ext2: 4096; a buffered-only
+            # target: no such path at all, and O_DIRECT predicts like O_RDWR).
+            a = self.fs.direct_io_alignment
+            if (off is not None and off % a) or \
+               (count is not None and count % a):
                 return E_INVAL
         eff = min(count if count is not None else 0, BUF_MAX)
         base = off if off is not None else fd.pos
@@ -1447,10 +1463,11 @@ class SysReplay:
         node = self.t.nodes.get(fd.path)
         if node is None:
             return E_BADF
-        if (fd.flags or 0) & O_DIRECT:
+        if (fd.flags or 0) & O_DIRECT and self.fs.direct_io_alignment:
             count = self._int(self._a(sc, 2))
-            if (off is not None and off % DIRECT_BLOCK) or \
-               (count is not None and count % DIRECT_BLOCK):
+            a = self.fs.direct_io_alignment
+            if (off is not None and off % a) or \
+               (count is not None and count % a):
                 return E_INVAL
         return E_OK
 
@@ -1589,10 +1606,11 @@ class SysReplay:
         # a root-opened O_RDWR fd of a 444 file kept answering EOPNOTSUPP
         # (mode 0) and OK (mode 3) after setresuid(1000), where answering
         # with the caller's current credentials would have said EACCES.
-        # ext2 punches holes and does nothing else. Every mode that is not
-        # exactly PUNCH_HOLE|KEEP_SIZE is unsupported, including the plain
-        # allocate that a mode of 0 asks for.
-        if mode != FA_EXT2_MODES:
+        # The supported mode set is a per-target fact. ext2 punches holes
+        # and does nothing else, so every other mode -- including the plain
+        # allocate a mode of 0 asks for -- is EOPNOTSUPP; a target with no
+        # fallocate at all (exfat) rejects every mode.
+        if mode != self.fs.fallocate_modes:
             return E_OPNOTSUPP
         return E_OK                           # punch hole; size is unchanged
 
@@ -2193,7 +2211,7 @@ class SysReplay:
             # a mutated size variable (the bytes of a path string read as an
             # integer) answered E2BIG here while the model, checking the
             # name first, answered EINVAL.
-            if size > xattr_max_value(name.split(".", 1)[0]):
+            if size > xattr_max_value(name.split(".", 1)[0], self.fs):
                 return E_XATTR_E2BIG
             # Linux stores exactly `size` bytes.  Bytes past that were never
             # handed to the kernel and must not reappear in a later read.
@@ -2206,7 +2224,7 @@ class SysReplay:
             # (the live run's fsetxattr(trusted.*, 4064, flags=11) answered
             # 22 where the model reached the not-in-xattrs branch).
             return E_INVAL
-        e = xattr_name_errno(name)
+        e = xattr_name_errno(name, self.fs)
         if e:
             return e
         # Writing system.* (the POSIX ACL names) or trusted.* needs
@@ -2267,7 +2285,7 @@ class SysReplay:
         # 13 where the model reached the not-in-xattrs branch.
         if name.startswith("user.") and not can(self.euid, node, "r"):
             return E_ACCES
-        e = xattr_name_errno(name)
+        e = xattr_name_errno(name, self.fs)
         if e:
             return e
         xa = node.get("xattrs") or {}
@@ -2324,7 +2342,7 @@ class SysReplay:
             # sides were wrong in the same direction.
             node.get("xattrs", {}).pop(name, None)
             return E_OK
-        e = xattr_name_errno(name)
+        e = xattr_name_errno(name, self.fs)
         if e:
             return e
         xa = node.get("xattrs") or {}
@@ -2352,7 +2370,7 @@ class SysReplay:
         if name in POSIX_ACL_NAMES:
             node.get("xattrs", {}).pop(name, None)
             return E_OK
-        e = xattr_name_errno(name)
+        e = xattr_name_errno(name, self.fs)
         if e:
             return e
         xa = node.get("xattrs") or {}
@@ -2576,8 +2594,9 @@ def tree_from_image(img, max_nodes=4000, max_depth=12):
     return t
 
 
-def replay(prog, base: "Tree | None" = None) -> Replay:
-    return SysReplay(prog, base).replay()
+def replay(prog, base: "Tree | None" = None,
+           profile: FsProfile | None = None) -> Replay:
+    return SysReplay(prog, base, profile).replay()
 
 
 # --- shadow replay -----------------------------------------------------------
