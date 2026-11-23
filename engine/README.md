@@ -223,7 +223,7 @@ The corpus must be generated from *that same* image, or most of its paths are
 dead on arrival:
 
 ```sh
-python3 -m oracle.mkseeds ../seed_ext2_v2.img seeds_v2
+python3 -m runner.mkseeds ../seed_ext2_v2.img seeds_v2
 ```
 
 ### Coverage filtering (when minicov is on)

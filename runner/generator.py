@@ -29,9 +29,10 @@ Weights are deliberately not uniform. See `W_*` for why each is what it is.
 
 import random
 
-from . import operators as ops_mod
-from . import syscalls as S
-from .program import (Arg, Program, Syscall, LONG, STRING, PUCHAR,
+from oracle import operators as ops_mod
+from oracle import syscalls as S
+from oracle.syscalls import EXCLUSIVE_TABLES
+from oracle.program import (Arg, Program, Syscall, LONG, STRING, PUCHAR,
                       FD_FILE, FD_DIR, FD_NONE,
                       FO_FILE, FO_DIR, FO_SYMLINK, FO_FIFO)
 
@@ -109,7 +110,6 @@ MAX_DEPTH = 6
 # whence at all -- EINVAL in the argument parser, before the filesystem is
 # consulted. Same for an access mode and for the xattr flags. Bitwise-or over
 # these is a bug that looks like a generator that "isn't finding anything".
-EXCLUSIVE_TABLES = {"WHENCE", "ACCESS_MODE", "XATTR_FLAGS"}
 
 # Tables whose entries are complete values. One is drawn verbatim; a subset
 # draw over F_GETLK|F_SETLK produces a number that is no fcntl command, and

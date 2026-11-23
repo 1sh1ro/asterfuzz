@@ -69,7 +69,7 @@ u32 文件对象数
 
 拆分是一个独立算子：一个长度 N 的写变成两个 N/2，偏移算术引起的局部状态正是这样出现的。
 
-Python 驱动（`oracle/generator.py`）另有自己的权重，多一个角色类（`setresuid` / `setresgid`），因为已确认的 bug 集中在权限上：
+runner（`runner/generator.py`）另有自己的权重，多一个角色类（`setresuid` / `setresgid`），因为已确认的 bug 集中在权限上：
 
 | 算子 | 权重 |
 |---|---|

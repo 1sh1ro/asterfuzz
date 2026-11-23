@@ -1,4 +1,8 @@
-"""asterfuzz: two-dimension fuzzer with coverage-guided feedback.
+"""The Python reference/control driver (not the product search path).
+
+The product path for ext2 is `engine/`. This runner is kept because it is the
+only driver for filesystem types the engine does not handle yet, and because
+it is an independent search policy over the same oracle; see `runner/README.md`.
 
 Dimension A: filesystem image bytes (ext2 by default; --fs picks the type).
 Dimension B: syscall programs -- a mountable image plus a sequence of raw
@@ -24,10 +28,12 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import config, fs as fs_mod, generator as gen_mod, model, oracle
+from oracle import config, fs as fs_mod, model, oracle
+from oracle.status import print_oracle_registry, print_oracle_summary
+from . import generator as gen_mod
 from . import fuzzer as fuzzer_mod
 from .fuzzer import Executor, Feedback, Corpus
-from .program import serialize, FO_FILE, FO_DIR, FO_SYMLINK
+from oracle.program import serialize, FO_FILE, FO_DIR, FO_SYMLINK
 
 # Share of rounds that run on the pristine seed, i.e. the share whose errno
 # matrix is judged against the symbolic model. The rest draw a perturbed
@@ -209,40 +215,8 @@ def build_fixtures(seed_image, image_mut, n=6, base_seed=1013, n_from_corpus=2):
     return out
 
 
-def print_oracle_registry():
-    """What the run will dispatch to, before any boot: name, layer, gate."""
-    from . import base
-    rows = base.REGISTRY
-    width = max(len(o.name) for o in rows)
-    print(f"[af] {len(rows)} oracles registered:", flush=True)
-    for o in rows:
-        first = (o.__doc__ or "").strip().splitlines()[0] if o.__doc__ else ""
-        print(f"[af]   {o.name:<{width}}  {o.layer:<2}  "
-              f"gate: {o.gate:<44} {first}", flush=True)
-
-
-def print_oracle_summary(totals, rounds):
-    """Per-oracle scoreboard for the run: enabled/applied and what it found.
-
-    `applied` is the honest number: an oracle whose gate did not hold on a
-    round did not read that round's evidence, and a run report that only
-    counts findings makes a check that never ran look like a check that
-    passed.
-    """
-    if not totals or not rounds:
-        return
-    width = max(len(n) for n in totals)
-    print(f"[af] oracle status over {rounds} judged round(s):", flush=True)
-    for name in sorted(totals, key=lambda n: (totals[n]["layer"], n)):
-        row = totals[name]
-        print(f"[af]   {name:<{width}}  {row['layer']:<2}  "
-              f"applied {row['applied']:>3}/{rounds:<3} "
-              f"findings {row['findings']:>3}  gate: {row['gate']}",
-              flush=True)
-
-
 def main():
-    ap = argparse.ArgumentParser(prog="asterfuzz")
+    ap = argparse.ArgumentParser(prog="asterfuzz-runner")
     ap.add_argument("cmd", choices=["run", "show", "oracles"])
     ap.add_argument("-n", type=int, default=10)
     ap.add_argument("--seed", type=int, default=1)

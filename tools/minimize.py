@@ -43,7 +43,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from oracle import config, model, oracle  # noqa: E402
-from oracle.fuzzer import Executor  # noqa: E402
+from runner.fuzzer import Executor  # noqa: E402
 from oracle.program import deserialize, serialize  # noqa: E402
 
 

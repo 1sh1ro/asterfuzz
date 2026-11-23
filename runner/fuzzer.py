@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import config
+from oracle import config
 
 
 def qemu_stderr_path(workdir) -> Path:
@@ -420,7 +420,7 @@ class Corpus:
         an argument mutation produces. Hashing the wire form gets that right
         for free and cannot miss a distinction a hand-written walk would.
         """
-        from .program import serialize
+        from oracle.program import serialize
         return hash(serialize(prog))
 
     def sample(self):

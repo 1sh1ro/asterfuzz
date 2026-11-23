@@ -14,6 +14,7 @@
 | [LONGRUN.md](LONGRUN.md) | 长时间 campaign：实例工作目录、sbatch 模板、启动失败处理 |
 | [../tools/README.md](../tools/README.md) | 工具索引；`checkdata.py` 检查部署的数据文件是否比代码旧 |
 | [../engine/README.md](../engine/README.md) | Rust 引擎：调用方式、覆盖率信号、吞吐上限、复现一条发现 |
+| [../runner/README.md](../runner/README.md) | Python 参考/对照驱动：为什么保留、包含什么、什么时候可以删 |
 | [../engine/README.zh-CN.md](../engine/README.zh-CN.md) | 同上，中文 |
 
 阅读顺序：先看顶层 README 的“两个维度”和“判定”，再按需进入本目录。改代码前值得读

@@ -5,9 +5,10 @@
 | 位置 | 语言 | 职责 |
 |---|---|---|
 | `engine/` | Rust（LibAFL 0.13） | 决定下一轮跑什么：语料、调度、变异、覆盖率 |
-| `oracle/` | Python | 判定：符号模型、oracle 注册表、发现去重 |
+| `oracle/` | Python | 判定：符号模型、oracle 注册表、发现去重、程序契约 |
 | `oracle/checks/` | Python | 一个缺陷类型一个 oracle（见 `docs/ORACLE.md`） |
 | `oracle/sysexec.c` | C（guest 内） | 执行：按 `AFS1` 逐条发原始系统调用 |
+| `runner/` | Python | 参考/对照驱动：QEMU harness、语料、生成器；非 ext2 类型目前的唯一驱动 |
 | `tools/` | Python / shell | 种子镜像、语料蒸馏、diff 路由、canary 回放 |
 | `canary/` | JSON | 40 个冻结回归用例（33 个程序 + 7 个镜像探针）与已知分歧基线 |
 | `ci/` | JSON | 系统调用可达性、算子知识、域映射 |
@@ -40,7 +41,7 @@ flowchart LR
 7. **判定。** 引擎调用 `engine/oracle_bridge.py`，把 console、程序、轮后镜像交给五层 oracle，拿回 findings。判定在每一轮都跑，与覆盖率无关 —— 覆盖率已经见过的 bug 仍然是 bug。
 8. **入队。** 见下一节。
 
-引擎的两个表都由仓库里的工具生成：`-table` 来自 `tools/dumpsys.py table`（从 `oracle/syscalls.py` 导出，仓库里存了一份 `engine/syscalls.txt`），`-operators` 来自 `tools/dumpsys.py operators ci/operators.json`（仓库里存了 `engine/operators.txt`，和 Python 驱动读的是同一份 `ci/operators.json`）。种子语料用同一张镜像构建（`tools/dumpsys.py seeds` 或 `oracle/mkseeds.py`）。
+引擎的两个表都由仓库里的工具生成：`-table` 来自 `tools/dumpsys.py table`（从 `oracle/syscalls.py` 导出，仓库里存了一份 `engine/syscalls.txt`），`-operators` 来自 `tools/dumpsys.py operators ci/operators.json`（仓库里存了 `engine/operators.txt`，和 runner 读的是同一份 `ci/operators.json`）。种子语料用同一张镜像构建（`tools/dumpsys.py seeds` 或 `runner/mkseeds.py`）。
 
 `[LS0_START]`/`[LS0_END]` 之间是 guest 在挂载后、程序运行前自己打印的 `ls -laR` 视图，L3 拿它当参照；`[CT0_START]`/`[CT0_END]` 之间是同一时刻每个文件的 md5，用来区分“文件还在”和“内容没被改”。
 
@@ -48,7 +49,7 @@ flowchart LR
 
 Rust 侧只管搜索：下一轮跑哪个父代、怎么变异、保留谁。Python 侧只管判定：符号模型、errno 对账、发现去重。两边通过 `engine/oracle_bridge.py` 交换 JSON；bridge 输出带 `version`，引擎不认识的 schema 算 oracle 失败，不是空轮。
 
-ext2 的搜索产品路径是 `engine/`；`oracle/main.py run` 保留为参考/对照实现（同一套判定、独立的搜索策略），同时仍是非 ext2 类型的唯一驱动（引擎的路径池尚未支持其他格式）。新特性先进引擎，避免两个搜索栈继续各自演化。
+ext2 的搜索产品路径是 `engine/`；`runner/main.py run` 保留为参考/对照实现（同一套判定、独立的搜索策略），同时仍是非 ext2 类型的唯一驱动（引擎的路径池尚未支持其他格式）。新特性先进引擎，避免两个搜索栈继续各自演化。
 
 这个切分有一条硬理由：判定规则在 Python 里只有一份实现。把它在 Rust 里再写一遍，两份规格会各自漂移，而判定偏了以后报出来的每条发现都要人工重新核对。
 
@@ -92,7 +93,7 @@ minicov 打开且没有显式给基线时，引擎自己对每个 fixture 各启
 
 ### 文件系统类型
 
-Python 驱动的镜像维度是可选的：`--fs ext2|exfat`（默认 ext2，环境变量
+runner 的镜像维度是可选的：`--fs ext2|exfat`（默认 ext2，环境变量
 `ASTERFUZZ_FS` 同义）。每种类型是 `oracle/fs/<name>/` 下的一个包，提供四件事：
 
 - `make_seed(path)`：造原始种子镜像；
@@ -107,7 +108,7 @@ Python 驱动的镜像维度是可选的：`--fs ext2|exfat`（默认 ext2，环
 （`WORKDIR/fs/<name>/`），ext2 保留原来的扁平布局。
 
 Rust 引擎的路径池（`engine/src/image.rs`）仍然只解析 ext2，`--fs` 目前只作用于
-Python 驱动。
+runner。
 
 ## 配置
 

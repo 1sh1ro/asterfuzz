@@ -82,7 +82,7 @@ L2 的判据全在 `oracle/model/`，按职责分文件，`__init__.py` 只做�
 
 ## 运行时的 oracle 状态
 
-注册表里是 12 个 oracle。`python -m oracle.main oracles` 不需要镜像或启动，直接列出每个
+注册表里是 12 个 oracle。`python -m runner.main oracles` 不需要镜像或启动，直接列出每个
 oracle 的 name / layer / gate。
 
 每轮 `check()` 返回的 `oracles` 里，每个**已注册** oracle 都有一行

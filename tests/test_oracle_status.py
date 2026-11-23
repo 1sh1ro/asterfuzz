@@ -92,7 +92,7 @@ def test_model_oracles_are_marked_gated_without_a_parsed_image():
 
 
 def test_the_status_command_lists_every_oracle(capsys):
-    from oracle.main import print_oracle_registry
+    from oracle.status import print_oracle_registry
     print_oracle_registry()
     out = capsys.readouterr().out
     assert f"{len(base.REGISTRY)} oracles registered" in out
@@ -102,7 +102,7 @@ def test_the_status_command_lists_every_oracle(capsys):
 
 
 def test_the_summary_reports_applied_rounds_not_only_findings(capsys):
-    from oracle.main import print_oracle_summary
+    from oracle.status import print_oracle_summary
     print_oracle_summary(
         {"l2.errno": {"layer": "L2", "gate": "strict image + model",
                       "applied": 2, "findings": 3}}, rounds=5)

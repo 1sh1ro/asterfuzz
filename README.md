@@ -15,9 +15,11 @@ and judges the result on a real QEMU boot.
 
 ```
 engine/   Rust fuzzing engine (LibAFL 0.13). Mutations, corpus, coverage.
-oracle/   Python: the Linux semantic model, a per-defect-class oracle registry
-          (five layers), a standalone two-dimension driver, and the guest
-          executor's source (sysexec.c).
+oracle/   Python: the Linux semantic model, the per-defect-class oracle
+          registry (five layers), the program/syscall contract, and the guest
+          executor's source (sysexec.c). No search.
+runner/   Python reference/control driver: harness, corpus, generator. Not
+          the product search path; still the driver for non-ext2 types.
 tools/    Seed image construction and verification, corpus minimisation, diff
           routing, canary replay, crash-consistency tooling.
 canary/   40 frozen regression cases and the known-divergence baseline.
@@ -40,6 +42,7 @@ English and a Chinese version.
 | [docs/ORACLE.md](docs/ORACLE.md) | Chinese | judgement: one oracle per defect class, its evidence, gate and dedup key, and how to add one |
 | [docs/CI.md](docs/CI.md) | Chinese | L0–L3, the canary's three-way verdict, the issue-draft flow |
 | [docs/LONGRUN.md](docs/LONGRUN.md) | Chinese | campaigns: per-instance workdirs, the sbatch template, launch-failure handling |
+| [runner/README.md](runner/README.md) | English | the Python reference/control driver: why it is kept, what it contains, when it can go |
 | [engine/README.md](engine/README.md) | English | the Rust engine: invocation, coverage signal, throughput ceiling, reproducing a finding |
 | [engine/README.zh-CN.md](engine/README.zh-CN.md) | Chinese | the same, in Chinese |
 | [tools/README.md](tools/README.md) | English | the tool index: seeds, distillation, diff routing, canary |
@@ -272,7 +275,7 @@ All three are fixed: `Flags` and `Const` positions no longer participate in the
 re-point operator, `Buf` positions only draw non-string variables, and the empty
 set is now the modal outcome of `pick_flags` rather than the rarest.
 
-`oracle/mkseeds.py` generates the corpus from the image's own tree, which makes
+`runner/mkseeds.py` generates the corpus from the image's own tree, which makes
 that directory a function of the image rather than an artefact that has to be
 kept in sync by hand.
 
@@ -297,11 +300,11 @@ only symptom of it pointing at the wrong image was that the fixtures were built
 from the wrong one and the programs were judged against it too. The startup log
 now prints which file it read and how large a path pool came out of it.
 
-The oracle package runs standalone too, and can drive both dimensions without
-the Rust engine at all:
+The reference runner (`runner/`) runs standalone too, and can drive both
+dimensions without the Rust engine at all:
 
 ```sh
-python -m oracle.main --help
+python -m runner.main --help
 ```
 
 Each execution is a full QEMU boot with no snapshot restore: 22 s on the `14`
@@ -320,7 +323,7 @@ invocation, coverage variables and throughput ceiling are in
 | exFAT | `--fs exfat` | structural pokes (boot-region and FAT fields) with boot-checksum and backup-region repair, havoc above sectors 0..23, block splice | `mkfs.exfat --full-format` plus a loop mount to populate; needs root once, then the image is reused | no (`MODEL = False`): L1 and the model-free checks (`l3.preserved`, `l3.content`, `l3.privilege`, `l3.read-privilege`) |
 
 ```sh
-python -m oracle.main run -n 50 --fs exfat
+python -m runner.main run -n 50 --fs exfat
 ```
 
 `ext2` keeps the historic flat `WORKDIR/...` layout. Every other type gets
@@ -332,7 +335,7 @@ line at ISO build time, and the guest mounts `/dev/vda` with it.
 ### Adding a filesystem
 
 A driver is one package, `oracle/fs/<name>/`, registered with one line in
-`oracle/fs/__init__.py`. `oracle.main run --fs <name>` then uses it:
+`oracle/fs/__init__.py`. `runner.main run --fs <name>` then uses it:
 
 | API | meaning |
 |---|---|
@@ -342,7 +345,7 @@ A driver is one package, `oracle/fs/<name>/`, registered with one line in
 | `make_image_mutator(seed)` | callable `(base, donor, rng) -> bytes` with `.usable(img)`, the mountability gate |
 | `image_kinds(img)` | `{path: FO_*}` vocabulary for the generator |
 | `tree(img)` | the starting `Tree` the model replays against |
-| `detect(img)` | magic-based detection, used by `oracle.mkseeds` |
+| `detect(img)` | magic-based detection, used by `runner.mkseeds` |
 
 What each one has to solve:
 
@@ -401,7 +404,7 @@ no image at all. They are tracked separately from the `--fs` dimension.
 - `engine/src/image.rs` and `engine/src/executor.rs` -- the Rust engine still
   parses ext2 for its path pool and hardcodes `seed_ext2.img`; running the
   engine on another type means feeding it the pool and fixture set from the
-  Python driver (planned), or writing a second Rust parser.
+  runner driver (planned), or writing a second Rust parser.
 
 See `engine/README.md` for the full invocation, the throughput ceiling, and how
 to reproduce a finding.

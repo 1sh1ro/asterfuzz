@@ -25,7 +25,9 @@ ext2 镜像（`--fs` 可换类型），加上一串对它发出的裸系统调�
 ```
 engine/   Rust 模糊测试引擎（LibAFL 0.13）。变异、语料、覆盖率、QEMU。
 oracle/   Python：Linux 语义模型、oracle 注册表（一个缺陷类型一个 oracle）、
-          双维测试驱动，以及 guest 执行器的源码（sysexec.c）。
+          程序/syscall 契约，以及 guest 执行器的源码（sysexec.c）。不含搜索。
+runner/   Python 参考/对照驱动：harness、语料、生成器。不是产品搜索路径；
+          仍是目前非 ext2 类型的驱动。
 tools/    种子镜像构建、语料蒸馏、diff 路由、canary 回放、掉电分类工具。
 canary/   40 个冻结的回归用例，加上已知分歧基线。
 ci/       机器可读的表：系统调用可达性、算子知识、域映射。
@@ -45,6 +47,7 @@ tests/    CI 每个 pull request 都跑的 pytest 套件。
 | [docs/ORACLE.md](docs/ORACLE.md) | 中文 | 判定：一个缺陷类型一个 oracle，各自的证据、门控、去重键，以及怎么加一个 |
 | [docs/CI.md](docs/CI.md) | 中文 | L0–L3 四层 CI、canary 的三方判定、草稿流程 |
 | [docs/LONGRUN.md](docs/LONGRUN.md) | 中文 | 长时间 campaign：实例工作目录、sbatch 模板、启动失败处理 |
+| [runner/README.md](runner/README.md) | 英文 | Python 参考/对照驱动：为什么保留、包含什么、什么时候可以删 |
 | [engine/README.md](engine/README.md) | 英文 | Rust 引擎：调用方式、覆盖率信号、吞吐上限、复现一条发现 |
 | [engine/README.zh-CN.md](engine/README.zh-CN.md) | 中文 | 同上，中文 |
 | [tools/README.md](tools/README.md) | 英文 | 工具索引：种子、蒸馏、diff 路由、canary |
@@ -212,7 +215,7 @@ priv-escalation  属主 uid 1000，内容 c1bb4f81.. -> 3f17a71d..
 
 三个都修了：`Flags` 与 `Const` 位置不再参与改指算子，`Buf` 位置只抽非字符串变量，空集现在是 `pick_flags` 的众数结果而不是最罕见的结果。
 
-`oracle/mkseeds.py` 从镜像自己的树生成语料，于是那个目录是镜像的函数，而不是一件需要手工同步的产物。
+`runner/mkseeds.py` 从镜像自己的树生成语料，于是那个目录是镜像的函数，而不是一件需要手工同步的产物。
 
 ## 运行
 
@@ -231,10 +234,10 @@ cargo build --release
 
 `-seedimg` 值得单独说一句。它曾经是编译期写死的默认值，而指向错误镜像的唯一症状，是 fixture 从错误的镜像构建、程序也按错误的镜像判定。现在启动日志会打印它读的是哪个文件、以及从里面解析出了多大的池。
 
-oracle 包也可以独立运行，完全不依赖 Rust 引擎就能驱动两个维度：
+参考驱动（`runner/`）也可以独立运行，完全不依赖 Rust 引擎就能驱动两个维度：
 
 ```sh
-python -m oracle.main --help
+python -m runner.main --help
 ```
 
 每次执行都是一次完整的 QEMU 启动，没有快照恢复：`14` 上约 22 秒，HPCCUBE 上约 40 秒，`122` 上约 15 秒（实测见 [docs/LONGRUN.md](docs/LONGRUN.md)）。引擎自己的调用方式、覆盖率环境变量与吞吐上限见 [engine/README.md](engine/README.md)。
@@ -249,7 +252,7 @@ python -m oracle.main --help
 | exFAT | `--fs exfat` | 结构 poke（boot region 与 FAT 字段），每次写入都修复主 boot checksum 与备份 boot region；sectors 0..23 之上 havoc；块对齐 splice | `mkfs.exfat --full-format` + loop 挂载填充；需要一次 root，之后复用镜像 | 无（`MODEL = False`）：L1 与不依赖模型的检查（`l3.preserved`、`l3.content`、`l3.privilege`、`l3.read-privilege`） |
 
 ```sh
-python -m oracle.main run -n 50 --fs exfat
+python -m runner.main run -n 50 --fs exfat
 ```
 
 `ext2` 保留原来的扁平 `WORKDIR/...` 布局；其他类型用 `WORKDIR/fs/<name>/`
@@ -260,7 +263,7 @@ python -m oracle.main run -n 50 --fs exfat
 ### 怎么适配
 
 一个驱动就是 `oracle/fs/<name>/` 一个包，再在 `oracle/fs/__init__.py` 里加一行，
-`oracle.main run --fs <name>` 即可使用：
+`runner.main run --fs <name>` 即可使用：
 
 | 接口 | 含义 |
 |---|---|
@@ -270,7 +273,7 @@ python -m oracle.main run -n 50 --fs exfat
 | `make_image_mutator(seed)` | 可调用 `(base, donor, rng) -> bytes`，带 `.usable(img)` 可挂载性闸门 |
 | `image_kinds(img)` | 生成器用的 `{path: FO_*}` 名字词表 |
 | `tree(img)` | 模型回放用的起始 `Tree` |
-| `detect(img)` | 按 magic 识别类型，`oracle.mkseeds` 用 |
+| `detect(img)` | 按 magic 识别类型，`runner.mkseeds` 用 |
 
 每一项实际要解决什么：
 

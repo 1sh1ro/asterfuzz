@@ -110,7 +110,7 @@ ASTERFUZZ_FIXDIR=fixtures ASTERFUZZ_NO_FIXBUILD=1 \
 语料必须由**同一张镜像**生成，否则大部分路径一出生就是死的：
 
 ```sh
-python3 -m oracle.mkseeds ../seed_ext2_v2.img seeds_v2
+python3 -m runner.mkseeds ../seed_ext2_v2.img seeds_v2
 ```
 
 ## 覆盖率过滤（minicov 打开时）
