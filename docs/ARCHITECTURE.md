@@ -46,7 +46,7 @@ flowchart LR
 
 ## 探索与判定的分工
 
-Rust 侧只管搜索：下一轮跑哪个父代、怎么变异、保留谁。Python 侧只管判定：符号模型、errno 对账、发现去重。两边通过 `engine/oracle_bridge.py` 交换 JSON。
+Rust 侧只管搜索：下一轮跑哪个父代、怎么变异、保留谁。Python 侧只管判定：符号模型、errno 对账、发现去重。两边通过 `engine/oracle_bridge.py` 交换 JSON；bridge 输出带 `version`，引擎不认识的 schema 算 oracle 失败，不是空轮。
 
 ext2 的搜索产品路径是 `engine/`；`oracle/main.py run` 保留为参考/对照实现（同一套判定、独立的搜索策略），同时仍是非 ext2 类型的唯一驱动（引擎的路径池尚未支持其他格式）。新特性先进引擎，避免两个搜索栈继续各自演化。
 

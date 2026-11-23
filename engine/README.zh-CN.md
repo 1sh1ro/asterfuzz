@@ -204,7 +204,7 @@ cd engine && PATH=/opt/rust/bin:$PATH cargo build --release --offline -j 32
 
 ## 判定仍然留在 Python
 
-每一个到达新覆盖率的输入都会被写出来交给 `oracle_bridge.py`，它跑 run 用的同一套模型和 oracle，以 JSON 返回发现项。同一份规范的两份实现一定会漂移，而漂移会表现为既不是真 bug 也不是真误报的东西——那是最难和信号区分开的噪声。
+每一个到达新覆盖率的输入都会被写出来交给 `engine/oracle_bridge.py`，它跑 run 用的同一套模型和 oracle，以 `{"version": 1, "findings": [...]}` 返回发现项；引擎检查版本，未知 schema 算 oracle 失败而不是空轮。同一份规范的两份实现一定会漂移，而漂移会表现为既不是真 bug 也不是真误报的东西——那是最难和信号区分开的噪声。
 
 引擎得告诉桥哪些启动没跑完。挂死的 guest 永远走不到 `umount`/`sync`，它的串口日志停在操作列表中间，它重挂载出来的 dump 描述的是一个从未卸载过的文件系统；把这个喂给完整性层，会让镜像里的每个路径都看起来丢了，于是一次挂起就变成一片幻影 `integrity` 发现项。所以 `Oracle::check` 同时接收挂起标志和这次启动的墙钟时长。
 

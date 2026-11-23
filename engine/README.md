@@ -352,10 +352,12 @@ are real projects and neither is started here.
 ## Judgement stays in Python
 
 Every input that reaches new coverage is written out and handed to
-`oracle_bridge.py`, which runs the same model and oracle the run uses and
-returns findings as JSON. Two implementations of the same specification would
-drift, and the drift would show up as findings that are neither real bugs nor
-real false positives — the hardest kind of noise to tell apart from signal.
+`engine/oracle_bridge.py`, which runs the same model and oracle the run uses
+and returns `{"version": 1, "findings": [...]}`. The engine checks the
+version: an unknown schema is an oracle failure, not an empty round. Two
+implementations of the same specification would drift, and the drift would
+show up as findings that are neither real bugs nor real false positives — the
+hardest kind of noise to tell apart from signal.
 
 The engine has to tell the bridge which boots did not finish. A hung guest
 never reaches `umount`/`sync`, so its serial log stops mid-op-list and its

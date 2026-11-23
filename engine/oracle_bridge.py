@@ -1,9 +1,10 @@
 """Oracle bridge for the Rust engine.
 
 Reads one serialized program and one console log, runs them through the same
-model + oracle the Python run uses, and prints the findings as a flat JSON
-array on stdout. Nothing else: the Rust side treats a non-zero exit or an
-unparseable line as "no findings", so this must stay quiet on the happy path.
+model + oracle the Python run uses, and prints
+`{"version": 1, "findings": [...]}` on stdout. Nothing else: the Rust side
+refuses an unknown version and treats a non-zero exit as an oracle failure,
+so this must stay quiet on the happy path.
 
     python3 engine/oracle_bridge.py <prog> <console> [timed_out] [dur] [image] [dirty]
 
@@ -25,6 +26,10 @@ import json
 import pathlib
 import sys
 
+# Bump when the shape changes; `engine/src/oracle.rs` refuses a version it
+# does not know instead of silently reading findings out of a new layout.
+BRIDGE_SCHEMA = 1
+
 # Resolve the package from THIS file's location, not a hardcoded path. The
 # bridge lives at <repo>/engine/oracle_bridge.py and the package is <repo>/.
 # The old "/home/ubuntu" entry pointed at the superseded flat layout, whose
@@ -35,6 +40,13 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from oracle import config, model as M, oracle as OR, program as P
 
+
+def envelope(findings):
+    """The bridge's whole stdout contract: engine/src/oracle.rs checks the
+    version before reading `findings`, so an old/new layout fails loudly
+    instead of being mistaken for zero findings."""
+    return {"version": BRIDGE_SCHEMA,
+            "findings": [dict(f) for f in findings]}
 
 def main(argv):
     if len(argv) not in (3, 4, 5, 6, 7, 8):
@@ -94,7 +106,7 @@ def main(argv):
         base_image=image,
         post_image=post_image,
     )
-    print(json.dumps([dict(f) for f in out.get("findings", [])]))
+    print(json.dumps(envelope(out.get("findings", []))))
     return 0
 
 

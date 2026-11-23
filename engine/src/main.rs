@@ -589,6 +589,7 @@ fn main() {
     // means the feedback starts with a real novelty history instead of zeros.
     let mut pool: Vec<SysInput> = Vec::new();
     let mut launch_failures = 0u32;
+    let mut oracle_failures = 0u32;
     for (si, s) in seeds.into_iter().enumerate() {
         let stage_src = force_fixture
             .map_or_else(|| exec.cfg.seed_image.clone(), |i| fixtures[i].clone());
@@ -652,7 +653,21 @@ fn main() {
         // seed's console overwrite the previous one's, after which no claim
         // about an individual seed can be checked against what it printed.
         let tag = format!("seed{si}");
-        let _ = oracle.check(&s, &r.console, &tag, r.timed_out, r.dur, None, false);
+        match oracle.check(&s, &r.console, &tag, r.timed_out, r.dur, None, false) {
+            Ok(_) => oracle_failures = 0,
+            Err(e) => {
+                oracle_failures += 1;
+                eprintln!(
+                    "[afl] oracle failed on seed{si} ({oracle_failures} in a row): {e}"
+                );
+                if oracle_failures >= 3 {
+                    eprintln!(
+                        "[afl] FATAL: {oracle_failures} consecutive oracle failures, aborting"
+                    );
+                    std::process::exit(2);
+                }
+            }
+        }
         eprintln!(
             "[afl] seed{si} ops={} {} kept={}",
             s.prog.syscalls.len(),
@@ -833,7 +848,7 @@ fn main() {
         // It also runs *before* the keep decision now, not after it: the
         // verdict it returns is half of what "interesting" means below, so
         // the order is load-bearing rather than cosmetic.
-        let fs = oracle.check(
+        let fs = match oracle.check(
             &inp,
             &r.console,
             &tag,
@@ -841,7 +856,23 @@ fn main() {
             r.dur,
             Some(&fixtures[fx]),
             fx != 0,
-        );
+        ) {
+            Ok(fs) => {
+                oracle_failures = 0;
+                fs
+            }
+            Err(e) => {
+                oracle_failures += 1;
+                eprintln!("[afl] oracle failed ({oracle_failures} in a row): {e}");
+                if oracle_failures >= 3 {
+                    eprintln!(
+                        "[afl] FATAL: {oracle_failures} consecutive oracle failures, aborting"
+                    );
+                    std::process::exit(2);
+                }
+                Vec::new()
+            }
+        };
         let mut novel = 0usize;
         for f in &fs {
             if dedup.add(f) {
