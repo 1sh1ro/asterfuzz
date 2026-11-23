@@ -98,13 +98,33 @@ fn main() {
         iters.to_string()
     };
     let seed: u64 = arg("-seed", "0").parse().unwrap_or(0);
-    let table_path = arg("-table", "/home/ubuntu/asterafl/syscalls.txt");
-    let seed_dir = arg("-seeds", "/home/ubuntu/asterafl/seeds");
-    let oracle_script = arg("-oracle", "/home/ubuntu/asterafl/_oracle_bridge.py");
-    let out_dir = arg("-out", "/home/ubuntu/asterafl/out");
+    // Defaults are resolved from the checkout this crate was built in, not a
+    // hardcoded deployment directory: the old `/home/ubuntu/asterafl/*`
+    // defaults named a `_oracle_bridge.py` that no longer exists, so a run
+    // that omitted `-oracle` judged nothing while looking healthy. Paths
+    // passed on the command line still win.
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let table_default = manifest_dir.join("syscalls.txt");
+    let seeds_default = repo_root.join("canary").join("cases");
+    let oracle_default = manifest_dir.join("oracle_bridge.py");
+    let operators_default = manifest_dir.join("operators.txt");
+    let table_path = arg("-table", table_default.to_str().unwrap_or("syscalls.txt"));
+    let seed_dir = arg("-seeds", seeds_default.to_str().unwrap_or("canary/cases"));
+    let oracle_script = arg(
+        "-oracle",
+        oracle_default.to_str().unwrap_or("oracle_bridge.py"),
+    );
+    let out_dir = arg("-out", "out");
     // The knowledge base is a prior, so a missing default file is not an
     // error -- but a path named on the command line that cannot be read is.
-    let ops_path = arg("-operators", "/home/ubuntu/asterafl/operators.txt");
+    let ops_path = arg(
+        "-operators",
+        operators_default.to_str().unwrap_or("operators.txt"),
+    );
     let ops_explicit = a.iter().any(|x| x == "-operators");
 
     let table = match SysTable::load(&table_path) {
@@ -182,10 +202,6 @@ fn main() {
     // crate was built in, not from a hardcoded deployment path. It used to say
     // `asterfuzz.fixtures`, the pre-rename package name, which does not exist
     // here: every run silently continued pristine-only.
-    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
     let built: Option<std::io::Result<std::process::ExitStatus>> = if no_fixbuild {
         None
     } else {
