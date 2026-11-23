@@ -86,7 +86,12 @@ python3 ../tools/dumpsys.py operators ../ci/operators.json > operators.txt
 # 种子：由引擎将要挂载的那张镜像构建出来的程序。
 python3 ../tools/dumpsys.py seeds ../canary/cases seeds
 
+# 镜像 fixture：预生成一次，引擎只读。引擎也能在启动时自己构建；
+# 预生成让镜像策略完全归 Python。
+(cd .. && python3 -m oracle.fixtures seed_ext2_v2.img engine/fixtures 4)
+
 cargo build --release
+ASTERFUZZ_FIXDIR=fixtures ASTERFUZZ_NO_FIXBUILD=1 \
 ./target/release/asterafl -n 400 -seed 777 \
     -table syscalls.txt \
     -operators operators.txt \
@@ -119,8 +124,8 @@ python3 -m oracle.mkseeds ../seed_ext2_v2.img seeds_v2
 | `ASTERFUZZ_COV_MEASURE_ONLY=1` | 照常收集并报告覆盖率，但不按新颖性保留输入 |
 | `ASTERFUZZ_SCHEDULE=random` | 恢复 AFL 之前的父代规则（均匀，半数从池尾四条里取）；默认是 AFL 的队列轮转 |
 | `ASTERFUZZ_FIXTURE=<n>` | 每次启动（含种子阶段）都钉在 fixture `n` 上 —— 镜像维度保持不变，用来测它，或重跑一条依赖它的发现 |
-| `ASTERFUZZ_FIXDIR=<dir>` | 每次运行的 fixture 目录；构建器会清空重填，所以**并行运行不能共用默认值** |
-| `ASTERFUZZ_NO_FIXBUILD=1` | 直接读 `ASTERFUZZ_FIXDIR`，不重建 —— 把预先铸好、按覆盖率标定的镜像池交给运行的方式 |
+| `ASTERFUZZ_FIXDIR=<dir>` | fixture 目录；引擎自己构建时会清空重填，所以**并行运行不能共用默认值**；预生成的池按原样读取 |
+| `ASTERFUZZ_NO_FIXBUILD=1` | 直接读 `ASTERFUZZ_FIXDIR`，不重建 —— 把预生成（或按覆盖率标定）的镜像池交给运行的方式 |
 | `ASTERFUZZ_COV_AUTOBASELINE=0` | 关掉自动基线。默认：minicov 打开且没有 `ASTERFUZZ_COV_BASELINE` 时，引擎在种子阶段前对每个 fixture 各启动一次空程序，把并集预先计入 —— 就是人工标定用的那份 blob，于是引导臂不会悄悄退化到无基线状态（首次启动 "+35,666 个函数"，保留规则追着启动噪声跑）。钉住 `ASTERFUZZ_FIXTURE` 时只对自身做基线，`-n 0` 标定运行仍能收 `mc/1.raw` |
 | `ASTERFUZZ_KEEP_ON_FINDING=0` | 恢复只按覆盖率准入（AFL 之前的规则）。默认：一轮启动产生了本次运行还没见过的发现时也保留输入，于是走到分歧的形状留在队列里继续变异；重新发现不再保留（去重键把关）。只对引导臂生效 —— 盲跑与测量臂是对照组，按定义不保留任何输入 |
 

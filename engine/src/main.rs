@@ -178,18 +178,26 @@ fn main() {
         .ok()
         .filter(|s| !s.is_empty())
         .is_some();
+    // The builder is `oracle.fixtures`, resolved from the repository this
+    // crate was built in, not from a hardcoded deployment path. It used to say
+    // `asterfuzz.fixtures`, the pre-rename package name, which does not exist
+    // here: every run silently continued pristine-only.
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
     let built: Option<std::io::Result<std::process::ExitStatus>> = if no_fixbuild {
         None
     } else {
         Some(
             Command::new("python3")
                 .args([
-                    "-m", "asterfuzz.fixtures",
+                    "-m", "oracle.fixtures",
                     exec.cfg.seed_image.display().to_string().as_str(),
                     fixdir.display().to_string().as_str(),
                     &N_FIXTURES.to_string(),
                 ])
-                .current_dir("/home/ubuntu")
+                .current_dir(&repo_root)
                 .stdin(Stdio::null())
                 .status(),
         )
@@ -219,7 +227,14 @@ fn main() {
     } else if fix_build_ok && !fixtures.is_empty() {
         eprintln!("[afl] image fixtures: {} (fix0 pristine, frozen)", fixtures.len());
     } else {
-        eprintln!("[afl] WARNING: fixture build failed, running pristine-only");
+        let why = match &built {
+            Some(Err(e)) => e.to_string(),
+            Some(Ok(st)) => format!("exit {st}"),
+            None => "builder disabled".to_string(),
+        };
+        eprintln!(
+            "[afl] WARNING: fixture build failed ({why}); running pristine-only"
+        );
         fixtures = vec![exec.cfg.seed_image.clone()];
     }
 

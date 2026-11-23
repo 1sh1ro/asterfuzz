@@ -31,7 +31,7 @@ flowchart LR
 
 一次执行就是一个 `(镜像, 程序)` 对，完整结果由一次 QEMU 启动产生。
 
-1. **选镜像。** 启动时由 `oracle/fixtures.py` 造 5 个 fixture：`fix0` 是原始种子，`fix1..4` 是 Python 的 ext2 变异器产生的扰动镜像。候选先过 `mountable()` 可挂载性门控，再要求至少一个具名字段（inode 的 mode/uid/size/链接数/块指针、目录项或 superblock 字段）相对 `fix0` 真的变了 —— 只过 `mountable()` 的扰动大多落在文件数据和空闲空间里，guest 分辨不出来。之后镜像冻结。每轮以 `P_DIRTY = 0.25` 抽一个扰动镜像，其余用 `fix0`（`engine/src/main.rs`）。
+1. **选镜像。** 默认由引擎在启动时调 `oracle/fixtures.py` 造 5 个 fixture（也可以用 `python3 -m oracle.fixtures <seed> <dir> 4` 离线预生成，再用 `ASTERFUZZ_FIXDIR` + `ASTERFUZZ_NO_FIXBUILD=1` 让引擎只读，这样镜像策略完全归 Python）：`fix0` 是原始种子，`fix1..4` 是 Python 的 ext2 变异器产生的扰动镜像。候选先过 `mountable()` 可挂载性门控，再要求至少一个具名字段（inode 的 mode/uid/size/链接数/块指针、目录项或 superblock 字段）相对 `fix0` 真的变了 —— 只过 `mountable()` 的扰动大多落在文件数据和空闲空间里，guest 分辨不出来。之后镜像冻结。每轮以 `P_DIRTY = 0.25` 抽一个扰动镜像，其余用 `fix0`（`engine/src/main.rs`）。
 2. **变异程序。** `SysMutator` 在上一轮选中的语料条目上做结构类或参数类编辑（见 `PROGRAM_FORMAT.md`）。
 3. **写盘。** 程序序列化成 `AFS1`，补零到 512 字节整数倍，写到 `ops.img`。
 4. **启动。** QEMU 用 q35 + OVMF，三块设备：CD-ROM（`--coverage` 构建的 Asterinas ISO）、`/dev/vda`（被测镜像）、`/dev/vdb`（程序）。
@@ -47,6 +47,8 @@ flowchart LR
 ## 探索与判定的分工
 
 Rust 侧只管搜索：下一轮跑哪个父代、怎么变异、保留谁。Python 侧只管判定：符号模型、errno 对账、发现去重。两边通过 `engine/oracle_bridge.py` 交换 JSON。
+
+ext2 的搜索产品路径是 `engine/`；`oracle/main.py run` 保留为参考/对照实现（同一套判定、独立的搜索策略），同时仍是非 ext2 类型的唯一驱动（引擎的路径池尚未支持其他格式）。新特性先进引擎，避免两个搜索栈继续各自演化。
 
 这个切分有一条硬理由：判定规则在 Python 里只有一份实现。把它在 Rust 里再写一遍，两份规格会各自漂移，而判定偏了以后报出来的每条发现都要人工重新核对。
 
