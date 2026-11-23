@@ -177,17 +177,14 @@ impl Oracle {
     pub fn new(script: &str, workdir: &str) -> Self {
         let wd = PathBuf::from(workdir);
         let _ = std::fs::create_dir_all(&wd);
-        // The bridge is spawned with a fixed cwd (/home/ubuntu), so a relative
-        // -out would hand it paths that resolve somewhere else: the engine
-        // writes wd2out/int5.prog relative to its own cwd, and the bridge then
-        // looks for /home/ubuntu/wd2out/int5.prog, which does not exist. An
-        // absolute workdir makes the engine's own cwd irrelevant to the oracle.
+        // The bridge inherits the engine's cwd, so relative `-out` and
+        // `-oracle` values resolve the same way for both processes. The old
+        // fixed `/home/ubuntu` cwd made a relative fixture image resolve
+        // somewhere else and made the engine unusable on any host without
+        // that directory.
         let wd = std::fs::canonicalize(&wd).unwrap_or(wd);
-        // The script needs the same treatment for the same reason: the bridge
-        // is spawned with cwd /home/ubuntu, so a relative `-oracle` resolves
-        // there instead of here and every round fails to start the oracle.
-        // Canonicalize against the engine's own cwd, which is what the user
-        // meant by a relative path.
+        // Canonicalize the script against the engine's cwd: that is what a
+        // relative `-oracle` on the command line means.
         let script = std::fs::canonicalize(script)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| script.to_string());
@@ -250,7 +247,6 @@ impl Oracle {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default())
-            .current_dir("/home/ubuntu")
             .stdin(Stdio::null())
             .output();
         match out {
