@@ -15,7 +15,7 @@ FAT cluster allocation) is what would turn L2 on; until then this is
 deliberately L1-only, and the run says so.
 """
 from ...program import FO_DIR, FO_FILE
-from .format import walk
+from .format import metadata_ranges, walk
 from .mutate import make_image_mutator
 from .seed import make_seed
 

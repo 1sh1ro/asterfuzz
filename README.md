@@ -260,8 +260,8 @@ python -m oracle.main --help
 
 | type | selected with | image dimension | seed construction | symbolic model |
 |---|---|---|---|---|
-| ext2 | default | havoc/splice above the superblock-derived guard | `mke2fs -d` from a staging tree; no root, no loop device | yes (`MODEL = True`): L2, the model half of L3, L4, L5 |
-| exFAT | `--fs exfat` | structural pokes (boot-region and FAT fields) with boot-checksum and backup-region repair, havoc above sectors 0..23, block splice | `mkfs.exfat --full-format` plus a loop mount to populate; needs root once, then the image is reused | no (`MODEL = False`): L1 and the model-free checks (`l3.preserved`, `l3.content`, `l3.privilege`, `l3.read-privilege`) |
+| ext2 | default | havoc/splice inside the metadata map (bitmaps, inode tables, directory blocks) | `mke2fs -d` from a staging tree; no root, no loop device | yes (`MODEL = True`): L2, the model half of L3, L4, L5 |
+| exFAT | `--fs exfat` | structural pokes (boot-region and FAT fields) with boot-checksum and backup-region repair, havoc inside the metadata map (FAT, directory clusters, allocation bitmap), block splice | `mkfs.exfat --full-format` plus a loop mount to populate; needs root once, then the image is reused | no (`MODEL = False`): L1 and the model-free checks (`l3.preserved`, `l3.content`, `l3.privilege`, `l3.read-privilege`) |
 
 ```sh
 python -m oracle.main run -n 50 --fs exfat
@@ -286,6 +286,7 @@ A driver is one package, `oracle/fs/<name>/`, registered with one line in
 | `make_image_mutator(seed)` | callable `(base, donor, rng) -> bytes` with `.usable(img)`, the mountability gate |
 | `image_kinds(img)` | `{path: FO_*}` vocabulary for the generator |
 | `tree(img)` | the starting `Tree` the model replays against |
+| `metadata_ranges(img)` | byte ranges the kernel parses as metadata; havoc and splice stay inside them (`[]` falls back to the whole tail) |
 | `detect(img)` | magic-based detection, used by `oracle.mkseeds` |
 
 What each one has to solve:
@@ -300,9 +301,11 @@ What each one has to solve:
    structures the kernel checks first (magic, boot checksum, root cluster or
    root inode), and repair checksums after every structural poke -- on exFAT
    the main boot checksum *and* the backup boot region.
-4. **Tree reader.** Names, types and sizes are what the generator draws paths
-   from, and they must come from the same parser the mutator uses, or the
-   model's belief and the generator's diverge.
+4. **Tree reader and metadata map.** Names, types and sizes are what the
+   generator draws paths from, and they must come from the same parser the
+   mutator uses. The same parse also yields the metadata ranges the mutator
+   aims at; a flip in file data or free blocks is served back verbatim, so it
+   never changes what the kernel does.
 5. **Capabilities.** Formats differ in what exists: exFAT has no symlink,
    fifo, hard link, POSIX permission bits or xattrs, and uid/gid come from
    mount options. Filter the seed tree, and expect ENOTSUP on the calls that

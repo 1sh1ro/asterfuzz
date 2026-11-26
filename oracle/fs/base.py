@@ -69,18 +69,51 @@ def stage_tree(stage: Path, node_filter=None) -> list[str]:
     return written
 
 
-def havoc(data, rng, lo):
-    """2-3 separate regions of 2-12 bytes above `lo`.
+def pick_region(regions, rng):
+    """A random (start, end) from `regions`, weighted by length.
 
-    The old version did 1-4 bytes in one region on 55% of rounds -- roughly
-    1.2 bytes per mutated image, shallow enough to exhaust almost
-    immediately. Overlapping regions are the point: filesystem bugs need
-    several fields to disagree.
+    Weighting by bytes, not by region: a filesystem with one huge inode table
+    and fifty one-block directories should send most flips into the table,
+    because that is where most of the metadata bytes are.
+    """
+    total = sum(b - a for a, b in regions if b > a)
+    if total <= 0:
+        return None
+    n = rng.randrange(total)
+    for a, b in regions:
+        if b <= a:
+            continue
+        if n < b - a:
+            return (a, b)
+        n -= b - a
+    return None
+
+
+def havoc(data, rng, lo, regions=None):
+    """2-3 separate runs of 2-12 bytes, inside `regions` when given.
+
+    `regions` is the metadata map from the driver: inode tables, bitmaps,
+    directory blocks, FAT and directory clusters. Uniform havoc above the
+    guard spends almost every flip in free data blocks or file contents on a
+    sparse fixture -- bytes the kernel never parses as structure -- while
+    these ranges are the ones a mount, lookup or readdir actually reads.
+
+    Without `regions` the old behaviour is kept (the whole tail above `lo`),
+    which is also the fallback for an image the driver could not parse.
     """
     for _ in range(rng.randint(2, 3)):
-        start = rng.randrange(lo, max(lo + 1, len(data) - 4096))
+        if regions:
+            span = pick_region(regions, rng)
+            if span is None:
+                break
+            start, end = span
+            start = rng.randrange(start, end)
+            width = min(4096, end - start)
+        else:
+            start = rng.randrange(lo, max(lo + 1, len(data) - 4096))
+            width = 4096
         for _ in range(rng.randint(2, 12)):
-            i = min(len(data) - 1, start + rng.randrange(4096))
+            i = min(len(data) - 1, start + rng.randrange(max(1, width)))
             roll = rng.random()
             if roll < 0.4:
                 data[i] ^= 1 << rng.randrange(8)
@@ -90,20 +123,36 @@ def havoc(data, rng, lo):
                 data[i] = rng.randrange(256)
 
 
-def splice(data, donor, rng, bs, lo):
+def splice(data, donor, rng, bs, lo, regions=None):
     """Block-aligned region swap with another corpus image.
 
     AFL's splice operator, which the op dimension had and the image dimension
     did not. Alignment keeps the result a structurally coherent filesystem
-    with one region replaced by another's.
+    with one region replaced by another's. With `regions`, the run stays
+    inside one metadata range, so a multi-cluster directory or a segment of
+    the inode table is replaced by its counterpart rather than by a random
+    span that straddles data and metadata.
     """
     if not donor or len(donor) != len(data):
         return False
     nblk = len(data) // bs
     if nblk < 4:
         return False
-    start = rng.randrange(lo // bs, nblk - 2)
-    end = min(start + rng.randint(1, 8), nblk)
+    if regions:
+        spans = []
+        for a, b in regions:
+            first = (a + bs - 1) // bs
+            last = b // bs
+            if last - first >= 1:
+                spans.append((first, last))
+        if not spans:
+            return False
+        first, last = spans[rng.randrange(len(spans))]
+        start = rng.randrange(first, last)
+        end = min(start + rng.randint(1, 8), last)
+    else:
+        start = rng.randrange(lo // bs, nblk - 2)
+        end = min(start + rng.randint(1, 8), nblk)
     a, b = start * bs, end * bs
     if bytes(data[a:b]) == bytes(donor[a:b]):
         return False
