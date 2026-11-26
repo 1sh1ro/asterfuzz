@@ -2,8 +2,8 @@
 
 from ..errors import (
     E_ACCES, E_BADF, E_EXIST, E_FAULT, E_INVAL, E_ISDIR, E_LOOP, E_NOENT,
-    E_NOTDIR, E_OK, O_ACCMODE, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW,
-    O_RDWR, O_TRUNC, O_WRONLY,
+    E_NXIO, E_NOTDIR, E_OK, O_ACCMODE, O_CREAT, O_DIRECTORY, O_EXCL,
+    O_NOFOLLOW, O_RDWR, O_TRUNC, O_WRONLY,
 )
 from ..perms import can
 from ..tree import Fd
@@ -15,6 +15,11 @@ class _FdOps:
     def sc_openat(self, sc):
         flags = self._int(self._a(sc, 2))
         mode = self._int(self._a(sc, 3)) & 0o7777
+        # O_PATH is a path descriptor, not an open of the inode's contents:
+        # Linux permits it on sockets and directories regardless of access.
+        o_path = bool(flags & 0o10000000)
+        if o_path:
+            flags &= ~0o10000000
         if flags & 0o2000000:                 # O_CLOEXEC, irrelevant here
             flags &= ~0o2000000
         path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
@@ -57,6 +62,14 @@ class _FdOps:
             return self._open_ret(sc, Fd("dir", p, flags, 0))
         if want_dir:
             return E_NOTDIR
+        if node["type"] == "sock":
+            # Linux refuses to open a socket inode as a file (#4116). The
+            # vulnerable kernel returned a descriptor and let fchmod/fchown
+            # rewrite the socket's metadata; O_PATH is the one exception --
+            # it is a path descriptor, not an open.
+            if o_path:
+                return self._open_ret(sc, Fd("file", p, flags, 0))
+            return E_NXIO
         # Only O_EXCL makes an existing name a failure. O_CREAT on a name that
         # is already there is an ordinary open -- that is its whole point, and
         # the generator puts it on most opens by design. Failing here turns

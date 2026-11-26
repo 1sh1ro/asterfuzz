@@ -37,7 +37,7 @@ LONG, STRING, PUCHAR, PVOID = 0x01, 0x02, 0x03, 0x04
 # descriptor and `getdents64` never gets a file.
 FD_NONE, FD_FILE, FD_DIR, FD_SYMLINK, FD_FIFO = 0, 1, 2, 3, 4
 
-FO_FILE, FO_DIR, FO_SYMLINK, FO_FIFO = 0, 1, 2, 3
+FO_FILE, FO_DIR, FO_SYMLINK, FO_FIFO, FO_SOCK = 0, 1, 2, 3, 4
 
 _TYPE_SIZE = {LONG: 8, STRING: 0, PUCHAR: 0, PVOID: 8}
 
@@ -171,7 +171,7 @@ class FileObject:
                           self.origin, self.path_var)
 
     def __repr__(self):
-        return f"<{['file', 'dir', 'symlink', 'fifo'][self.type]} {self.rel_path}>"
+        return f"<{['file', 'dir', 'symlink', 'fifo', 'sock'][self.type]} {self.rel_path}>"
 
 
 # Wire format. Hydra's, with one addition: a per-syscall argument count, so a
@@ -409,7 +409,7 @@ class Program:
                          f"{n_img} image objects, "
                          f"{len(self.file_objects) - n_img} derived */")
             for fo in self.file_objects:
-                kind = ["file", "dir", "symlink", "fifo"][fo.type]
+                kind = ["file", "dir", "symlink", "fifo", "sock"][fo.type]
                 # Origin matters when reading a reproducer: "image" is what
                 # the disk held going in, "derived" is what an earlier
                 # syscall in this same program is believed to have created.

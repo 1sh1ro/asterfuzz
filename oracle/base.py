@@ -91,7 +91,7 @@ def _registry():
     """Built lazily: the oracle modules import this one for `digests`."""
     from .checks import (l1_crash, l2_errno, l3_preserved, l3_content,
                          l3_privilege, l3_readback, l3_integrity, l4_leak,
-                         l3_inode_accounting,
+                         l3_inode_accounting, l3_metadata,
                          l5_crashcase)
     return [
         l1_crash.CrashOracle(),
@@ -106,6 +106,7 @@ def _registry():
         l5_crashcase.CrashConsistencyOracle(),
         l3_integrity.IntegrityOracle(),
         l3_inode_accounting.InodeAccountingOracle(),
+        l3_metadata.MetadataOracle(),
     ]
 
 

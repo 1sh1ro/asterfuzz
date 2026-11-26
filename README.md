@@ -126,7 +126,7 @@ lines of registration; `oracle.py` does not change. See
 |---|---|---|
 | L1 | Did it crash or hang? | panic signature in the console; timeout flag with a wall-clock fallback |
 | L2 | Did each call return the errno Linux would? | per-op comparison against a symbolic model of the whole filesystem state |
-| L3 | Did the filesystem survive the round? | after remount: the tree, file *contents*, inode backing, and horizontal/vertical privilege escalation |
+| L3 | Did the filesystem survive the round? | after remount: the tree, file *contents*, inode backing, mode/uid/gid on untouched paths, and horizontal/vertical privilege escalation |
 | L4 | Does the filesystem's own accounting balance? | superblock free counts against a bit-by-bit walk of the bitmap |
 | L5 | Is the state after a power cut legal? | power-cut injection, classified against Hydra/SymC3's four cases |
 
@@ -460,6 +460,21 @@ image, same uid) or a panic the guest printed itself:
 
 Five of them were found by **blind runs** — no canary input, the shape assembled
 by mutation and judged by the model-versus-guest errno comparison.
+
+## Reachability added for the 1sh1ro defect set
+
+The input grammar now reaches cases that used to be described only in the
+capability audit: `uid_t`/`gid_t` values at and above 2^31 (via
+`setresuid`/`setresgid`/`setreuid`/`setregid`), `RENAME_EXCHANGE` on
+`renameat2`, socket inode paths from a dense seed, and `O_PATH` opens. The
+model judges `RENAME_EXCHANGE` against Linux's atomic swap (not ext2's EINVAL)
+and refuses a non-`O_PATH` open of a socket inode with `ENXIO`, so the errno
+matrix can report those defects. `l3.metadata` compares mode/uid/gid on
+pre-existing paths the program did not explicitly chmod/chown, catching
+metadata rewrites and missing setgid inheritance without consulting the model.
+
+These additions are reachability + judgement; they do not claim a finding
+until a run against a vulnerable kernel produces one.
 
 ## Reading further
 

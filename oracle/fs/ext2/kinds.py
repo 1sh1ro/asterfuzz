@@ -7,10 +7,10 @@ image where `/d1` already exists and every such op becomes a phantom L2
 finding.
 """
 from ...model import tree_from_image
-from ...program import FO_DIR, FO_FILE, FO_FIFO, FO_SYMLINK
+from ...program import FO_DIR, FO_FILE, FO_FIFO, FO_SOCK, FO_SYMLINK
 
 _TMAP = {"dir": FO_DIR, "symlink": FO_SYMLINK, "file": FO_FILE,
-         "fifo": FO_FIFO}
+         "fifo": FO_FIFO, "sock": FO_SOCK, "chr": FO_FILE, "blk": FO_FILE}
 
 
 def image_kinds(img_data: bytes) -> dict:
