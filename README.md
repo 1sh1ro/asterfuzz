@@ -461,20 +461,27 @@ image, same uid) or a panic the guest printed itself:
 Five of them were found by **blind runs** — no canary input, the shape assembled
 by mutation and judged by the model-versus-guest errno comparison.
 
-## Reachability added for the 1sh1ro defect set
+## Added fuzzer and oracle capabilities
 
-The input grammar now reaches cases that used to be described only in the
-capability audit: `uid_t`/`gid_t` values at and above 2^31 (via
+The input grammar now reaches cases the audit had marked unreachable:
+`uid_t`/`gid_t` values at and above 2^31 (via
 `setresuid`/`setresgid`/`setreuid`/`setregid`), `RENAME_EXCHANGE` on
 `renameat2`, socket inode paths from a dense seed, and `O_PATH` opens. The
-model judges `RENAME_EXCHANGE` against Linux's atomic swap (not ext2's EINVAL)
-and refuses a non-`O_PATH` open of a socket inode with `ENXIO`, so the errno
-matrix can report those defects. `l3.metadata` compares mode/uid/gid on
-pre-existing paths the program did not explicitly chmod/chown, catching
-metadata rewrites and missing setgid inheritance without consulting the model.
+model judges `RENAME_EXCHANGE` against Linux's atomic swap and refuses a
+non-`O_PATH` open of a socket inode with `ENXIO`, so the errno matrix can
+report those defects. `l3.metadata` compares mode/uid/gid on pre-existing
+paths the program did not explicitly chmod/chown, catching metadata rewrites
+and missing setgid inheritance without consulting the model.
 
-These additions are reachability + judgement; they do not claim a finding
-until a run against a vulnerable kernel produces one.
+`O_PATH` is judged from measured Linux behaviour: it never creates a missing
+name (ENOENT even with `O_CREAT`), and it opens an existing name regardless of
+`O_EXCL`/`O_TRUNC`. Modelling it as an ordinary open manufactured a false
+divergence on every such generated open.
+
+A run on 122 (TCG, ext2, prebuilt ISO) confirms the high-gid path is a real
+divergence: `fchownat(..., gid=0xffffffff)` is accepted by Linux and rejected
+with `EINVAL` by the kernel, which is the same signed-`i32` class as the
+`setresuid` defect.
 
 ## Reading further
 

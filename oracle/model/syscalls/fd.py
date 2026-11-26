@@ -43,9 +43,20 @@ class _FdOps:
             return e
         node, e = self.t.resolve(p, follow)
         if e == E_NOENT or node is None:
-            if not (flags & O_CREAT):
+            # O_PATH only resolves a name; it never creates one, even when
+            # O_CREAT is set. Measured on Linux: O_PATH|O_CREAT on a missing
+            # path is ENOENT, while the same flags on an existing path open
+            # a path descriptor. Treating O_PATH as an ordinary create here
+            # manufactured a finding on every such generated open.
+            if o_path or not (flags & O_CREAT):
                 return E_NOENT
             return self._create_for_open(sc, p, flags, mode)
+        if o_path:
+            # An O_PATH descriptor only references the name. Linux opens it
+            # for an existing path regardless of O_EXCL/O_TRUNC or the access
+            # mode (measured: O_PATH|O_EXCL and O_PATH|O_TRUNC both succeed),
+            # and it never reads or writes the inode.
+            return self._open_ret(sc, Fd("file", p, flags & ~0o10000000, 0))
         acc = flags & O_ACCMODE
         if node["type"] == "dir":
             # O_CREAT naming an existing directory is EISDIR whatever the
@@ -65,10 +76,7 @@ class _FdOps:
         if node["type"] == "sock":
             # Linux refuses to open a socket inode as a file (#4116). The
             # vulnerable kernel returned a descriptor and let fchmod/fchown
-            # rewrite the socket's metadata; O_PATH is the one exception --
-            # it is a path descriptor, not an open.
-            if o_path:
-                return self._open_ret(sc, Fd("file", p, flags, 0))
+            # rewrite the socket's metadata.
             return E_NXIO
         # Only O_EXCL makes an existing name a failure. O_CREAT on a name that
         # is already there is an ordinary open -- that is its whole point, and

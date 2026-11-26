@@ -1,4 +1,4 @@
-"""Regressions for the 1sh1ro capability additions.
+"""Regressions for the added fuzzer and oracle capabilities.
 
 Each test pins an observable behaviour, not an implementation detail:
 a high uid can be generated, RENAME_EXCHANGE is judged against Linux,
@@ -9,7 +9,8 @@ import random
 
 from oracle import syscalls as S
 from oracle.generator import Generator
-from oracle.model import E_NXIO, RENAME_EXCHANGE, Tree, replay
+from oracle.model import (E_NOENT, E_NXIO, E_OK, RENAME_EXCHANGE, Tree,
+                          replay)
 from oracle.program import Arg, Program, Syscall
 from oracle.checks.l3_metadata import metadata_drift
 
@@ -40,6 +41,40 @@ def test_open_of_socket_inode_predicts_enxio():
                               [Arg.lit(S.AT_FDCWD), Arg.var(sp),
                                Arg.lit(0o2), Arg.lit(0)], -1))
     assert replay(p, t).expects == [E_NXIO]
+
+
+def test_o_path_with_creat_does_not_create_a_missing_name():
+    """Measured on Linux: O_PATH|O_CREAT on a missing path is ENOENT.
+
+    Treating O_PATH as an ordinary create predicted success where the kernel
+    answered ENOENT, which manufactured a finding on every such generated
+    open.
+    """
+    t = Tree()
+    t.nodes["d"] = t._node("dir", mode=0o755)
+    p = Program(buffers=False)
+    sp = p.new_path_str("d/missing")
+    p.syscalls.append(Syscall(S.NR["openat"], "openat",
+                              [Arg.lit(S.AT_FDCWD), Arg.var(sp),
+                               Arg.lit(0o10000000 | 0o100 | 0o1),
+                               Arg.lit(0o644)], -1))
+    assert replay(p, t).expects == [E_NOENT]
+
+
+def test_o_path_on_existing_path_succeeds_regardless_of_trunc_or_excl():
+    """Measured on Linux: O_PATH opens an existing name even with O_EXCL or
+    O_TRUNC, because it only references the name."""
+    for extra in (0o200, 0o1000, 0o100):
+        t = Tree()
+        t.nodes["d"] = t._node("dir", mode=0o755)
+        t.nodes["d/f"] = t._node("file", mode=0o644)
+        p = Program(buffers=False)
+        sp = p.new_path_str("d/f")
+        p.syscalls.append(Syscall(S.NR["openat"], "openat",
+                                  [Arg.lit(S.AT_FDCWD), Arg.var(sp),
+                                   Arg.lit(0o10000000 | extra),
+                                   Arg.lit(0o644)], -1))
+        assert replay(p, t).expects == [E_OK], oct(extra)
 
 
 def test_metadata_drift_on_untouched_path_is_reported():
