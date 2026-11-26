@@ -42,6 +42,7 @@ English and a Chinese version.
 | [docs/ORACLE.md](docs/ORACLE.md) | Chinese | judgement: one oracle per defect class, its evidence, gate and dedup key, and how to add one |
 | [docs/CI.md](docs/CI.md) | Chinese | L0–L3, the canary's three-way verdict, the issue-draft flow |
 | [docs/LONGRUN.md](docs/LONGRUN.md) | Chinese | campaigns: per-instance workdirs, the sbatch template, launch-failure handling |
+| [docs/SNAPSHOT.md](docs/SNAPSHOT.md) | Chinese | snapshot mode: many programs per boot, what a restore rolls back, and the isolation check |
 | [runner/README.md](runner/README.md) | English | the Python reference/control driver: why it is kept, what it contains, when it can go |
 | [engine/README.md](engine/README.md) | English | the Rust engine: invocation, coverage signal, throughput ceiling, reproducing a finding |
 | [engine/README.zh-CN.md](engine/README.zh-CN.md) | Chinese | the same, in Chinese |
@@ -312,6 +313,16 @@ host, 40 s on HPCCUBE, 15 s on `122` (see
 [docs/LONGRUN.md](docs/LONGRUN.md) for the measurements). The engine's own
 invocation, coverage variables and throughput ceiling are in
 [engine/README.md](engine/README.md).
+
+The engine can also restore a snapshot instead of rebooting, which cuts a
+round to about a ninth of a boot:
+
+```sh
+cd engine && ./target/release/asterafl ... -snapshot
+```
+
+The mechanism, what a restore rolls back, and the isolation check are in
+[docs/SNAPSHOT.md](docs/SNAPSHOT.md).
 
 ## Filesystems under test
 

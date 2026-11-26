@@ -78,3 +78,5 @@ python3 tools/checkdata.py
 | `privread_acceptance.py` | Read-side privilege invariant: same, for bytes that leave the kernel |
 | `crashcheck.sh` | Cut power mid-program, classify the resulting image against SymC3's case matrix |
 | `checkboot.sh` | The guest-recovery half: mount a cut image and see what the kernel serves |
+| `snapshot_isolation.py` | The snapshot isolation check: one boot, N restores, and every round must see a pristine filesystem and a pristine RAM. This is the property the oracle's contract rests on — a restored round that inherited the previous round's directory would be judged against debris |
+| `mkisolation.py` | The workload for the isolation check: one program that probes the RAM for the previous round's marker, probes the filesystem for the previous round's directory, and leaves both traces behind |

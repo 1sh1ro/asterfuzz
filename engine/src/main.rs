@@ -25,7 +25,10 @@ mod input;
 mod mutator;
 mod operators;
 mod oracle;
+mod pool;
 mod prog;
+mod snapshot;
+
 mod syscalls;
 
 use std::collections::HashSet;
@@ -41,6 +44,7 @@ use input::SysInput;
 use mutator::SysMutator;
 use operators::OpKb;
 use oracle::{Dedup, Finding, Oracle};
+use pool::SnapshotPool;
 use syscalls::SysTable;
 
 /// Load the seed corpus: programs the Python side already found interesting,
@@ -126,6 +130,21 @@ fn main() {
         operators_default.to_str().unwrap_or("operators.txt"),
     );
     let ops_explicit = a.iter().any(|x| x == "-operators");
+    // Snapshot mode: one boot, many rounds.
+    //
+    // A cold boot costs ~7.3s under TCG and the guest itself takes well
+    // under a second, so the boot is where a fuzzing run spends nearly all
+    // of its wall clock. `-snapshot` takes the boot out of the per-round
+    // cost by snapshotting the guest once and restoring it before every
+    // round; see `engine/src/snapshot.rs` for the mechanism and the
+    // measurements.
+    //
+    // It is off by default because it changes what a round *is*: the
+    // filesystem is rewound by the restore rather than copied per round,
+    // and the guest's RAM comes back with it -- including the kernel's
+    // coverage counters, so each round measures its own program rather
+    // than accumulating over the run.
+    let snapshot_mode = a.iter().any(|x| x == "-snapshot");
 
     let table = match SysTable::load(&table_path) {
         Ok(t) => {
@@ -252,6 +271,34 @@ fn main() {
             "[afl] WARNING: fixture build failed ({why}); running pristine-only"
         );
         fixtures = vec![exec.cfg.seed_image.clone()];
+    }
+
+    // The snapshot pool: one booted guest per fixture image.
+    //
+    // A snapshot pins one filesystem, so a run that draws a different
+    // image per round needs a guest per image -- the boot is then paid
+    // once per fixture instead of once per round. The guests cost about
+    // 300 MB of RSS each, so a machine that cannot hold them all falls
+    // back to cold boots for the fixtures it could not start.
+    let mut snap_pool: Option<SnapshotPool> = None;
+    if snapshot_mode {
+        let snapdir = std::path::PathBuf::from(&out_dir).join("snapshots");
+        match SnapshotPool::start(&fixtures, &snapdir, |qmp, mon, console, workload, fs| {
+            exec.snapshot_qemu_args(fs, qmp, mon, console, workload)
+        }) {
+            Ok(p) => {
+                let live = p.live_count();
+                eprintln!(
+                    "[afl] snapshot mode: {live}/{} guests up",
+                    fixtures.len()
+                );
+                snap_pool = Some(p);
+            }
+            Err(e) => {
+                eprintln!("[afl] FATAL: snapshot pool: {e}");
+                std::process::exit(2);
+            }
+        }
     }
 
     // Optional: pin every boot -- the seed pass included -- to one fixture
@@ -487,9 +534,9 @@ fn main() {
             // `-n 0` calibration runs still leave their pinned image's
             // empty-program blob at mc/1.raw where the scripts harvest it.
             None if !no_auto_baseline => {
-                let targets: Vec<&std::path::PathBuf> = match force_fixture {
-                    Some(i) => vec![&fixtures[i]],
-                    None => fixtures.iter().collect(),
+                let targets: Vec<usize> = match force_fixture {
+                    Some(i) => vec![i],
+                    None => (0..fixtures.len()).collect(),
                 };
                 eprintln!(
                     "[afl] coverage auto-baseline: one empty-program boot per \
@@ -501,13 +548,9 @@ fn main() {
                 let mut feat_union: HashSet<u64> = HashSet::new();
                 let mut n_blobs = 0usize;
                 let mut fails = 0u32;
-                for src in &targets {
-                    if exec.stage_image(src).is_err() {
-                        eprintln!("[afl] FATAL: cannot stage {}", src.display());
-                        std::process::exit(2);
-                    }
+                for fx in &targets {
                     let empty = SysInput::new(prog::Prog::default());
-                    let r = match exec.run(&empty) {
+                    let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &empty, *fx) {
                         Ok(r) => r,
                         Err(e) => {
                             fails += 1;
@@ -584,6 +627,44 @@ fn main() {
         String::new()
     };
 
+
+/// Run one round, in whichever mode is active.
+///
+/// In snapshot mode the round goes to the guest that holds the snapshot of
+/// the image the round was drawn against; the filesystem is rewound by the
+/// restore, so the round sees the image as it was at the snapshot. A
+/// fixture whose guest could not be started falls back to a cold boot, so
+/// the run degrades rather than stops.
+///
+/// `fixture` is the index of the image the round runs against.
+fn run_round(
+    exec: &mut QemuExec,
+    pool: &mut Option<SnapshotPool>,
+    oracle: &mut Oracle,
+    input: &SysInput,
+    fixture: usize,
+) -> Result<executor::RunResult, String> {
+    if let Some(p) = pool.as_mut() {
+        if let Some(snap) = p.get(fixture) {
+            let r = exec.run_snapshot(snap, input)?;
+            // The oracle judges the round against the filesystem as it was
+            // *after* the program ran, so the export has to be the one this
+            // round produced.
+            oracle.set_post_image(snap.post_image().to_path_buf());
+            return Ok(r);
+        }
+    }
+    // No snapshot for this image: stage it and boot it.
+    let stage_src = pool
+        .as_ref()
+        .and_then(|p| p.image(fixture))
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| exec.cfg.seed_image.clone());
+    exec.stage_image(&stage_src)
+        .map_err(|e| format!("cannot stage {}: {e}", stage_src.display()))?;
+    exec.run(input)
+}
+
     // Evaluate the seeds first: they are the inputs most likely to produce
     // coverage the fuzzer has never seen, and running them through the loop
     // means the feedback starts with a real novelty history instead of zeros.
@@ -591,13 +672,10 @@ fn main() {
     let mut launch_failures = 0u32;
     let mut oracle_failures = 0u32;
     for (si, s) in seeds.into_iter().enumerate() {
-        let stage_src = force_fixture
-            .map_or_else(|| exec.cfg.seed_image.clone(), |i| fixtures[i].clone());
-        if exec.stage_image(&stage_src).is_err() {
-            eprintln!("[afl] FATAL: cannot stage {}", stage_src.display());
-            std::process::exit(2);
-        }
-        let r = match exec.run(&s) {
+        // The seed pass runs against the pristine image unless the run
+        // pins a fixture, so the fixture index is 0 or the pinned one.
+        let seed_fixture = force_fixture.unwrap_or(0);
+        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &s, seed_fixture) {
             Ok(r) => r,
             Err(e) => {
                 // Consecutive launch failures mean the environment is broken
@@ -772,11 +850,7 @@ fn main() {
         if !keys.insert(inp.key()) {
             continue;
         }
-        if exec.stage_image(&fixtures[fx]).is_err() {
-            eprintln!("[afl] FATAL: cannot stage image");
-            break;
-        }
-        let r = match exec.run(&inp) {
+        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &inp, fx) {
             Ok(r) => r,
             Err(e) => {
                 launch_failures += 1;
@@ -998,6 +1072,12 @@ fn main() {
             corpus,
             dedup.distinct()
         );
+    }
+
+    // The snapshot guests are still running; stop them before the process
+    // goes away, so the next run does not find their disks locked.
+    if let Some(p) = snap_pool.as_mut() {
+        p.shutdown();
     }
     for (k, v) in dedup.counts() {
         eprintln!("      {k}  x{v}");
