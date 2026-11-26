@@ -291,11 +291,32 @@ def check(console: str, ops, model_replay, strict_image: bool,
     findings = list(base.run_registry(r, trace=oracle_status))
     matrix = [f for f in findings if f["layer"] == "L2"]
 
-    seen = set()
+    # One finding per dedup key is the invariant, but a duplicate is a
+    # legitimate outcome, not a programming error, so collapse instead of
+    # asserting.  Two identical calls in one program reach the same code
+    # with the same arguments, so they produce the same `name:want:got` key:
+    # the L2 rule that stops after a state-moving divergence does not fire
+    # for a pure reader, so a program that calls `readv` twice on the same
+    # descriptor reports the same divergence twice.  That is one bug seen
+    # twice -- and the assertion turned it into a crash that took the whole
+    # campaign with it:
+    #
+    #   AssertionError: duplicate finding: readv:0:9   (round 5 of 11)
+    #
+    # The merge keeps the FIRST occurrence -- its detail names the earliest
+    # op that hit it, which is the one to reproduce -- and counts the rest
+    # in "occurrences", so nothing that read findings as "how many
+    # violations" silently changes meaning.
+    by_dedup = {}
+    merged = []
     for f in findings:
-        if f["dedup"] in seen:
-            raise AssertionError(f"duplicate finding: {f['dedup']}")
-        seen.add(f["dedup"])
+        prev = by_dedup.get(f["dedup"])
+        if prev is None:
+            by_dedup[f["dedup"]] = f
+            merged.append(f)
+        else:
+            prev["occurrences"] = prev.get("occurrences", 1) + 1
+    findings = merged
 
     from .checks.l3_integrity import tree_mismatches
     mism, _want, _shadowed = (tree_mismatches(r) if model_replay is not None
