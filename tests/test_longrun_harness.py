@@ -15,7 +15,7 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from oracle.fuzzer import Executor, qemu_stderr_path  # noqa: E402
+from runner.fuzzer import Executor, qemu_stderr_path  # noqa: E402
 
 
 def test_qemu_stderr_is_per_workdir():

@@ -70,14 +70,15 @@ touched. Upgrading LibAFL instead was not an option: only 0.16.1 is vendored
 offline, and in that version `tuples` has moved to a crate whose source is not
 present.
 
-**QEMU's image lock is silent.** When another QEMU holds a write lock on
-`disk.img`, the new one exits in 33ms with a message on stderr — which the
-engine sends to `/dev/null` — and every "execution" looks like a clean run with
-zero coverage. That is not a harmless race: an unattended run will grind
-its entire iteration budget through boots that never happened and report the
-result as a coverage plateau. `executor::run` now treats an empty serial log
-from a non-killed boot as a launch failure, and the loop aborts after three
-consecutive ones.
+**QEMU's image lock used to be silent.** When another QEMU holds a write lock
+on `disk.img`, the new one exits in 33ms with a message on stderr. The engine
+used to send that stderr to `/dev/null`, so every "execution" looked like a
+clean run with zero coverage: an unattended run would grind its entire
+iteration budget through boots that never happened and report the result as a
+coverage plateau. The executor now keeps stderr in `qemu_stderr.log` next to
+the console and puts its first line in the launch-failure message. An empty
+serial log from a non-killed boot is still a launch failure, and the loop still
+aborts after three consecutive ones.
 
 ## Layout
 
@@ -194,8 +195,13 @@ python3 ../tools/dumpsys.py operators ../ci/operators.json > operators.txt
 # Seeds: programs built against the same image the engine will mount.
 python3 ../tools/dumpsys.py seeds ../canary/cases seeds
 
-cargo build --offline
-./target/debug/asterafl -n 400 -seed 777 \
+# Image fixtures: build once, then let the engine read them. The engine can
+# also build them at startup; prebuilding keeps the image policy in Python.
+(cd .. && python3 -m oracle.fixtures seed_ext2_v2.img engine/fixtures 4)
+
+cargo build --release
+ASTERFUZZ_FIXDIR=fixtures ASTERFUZZ_NO_FIXBUILD=1 \
+./target/release/asterafl -n 400 -seed 777 \
     -table syscalls.txt \
     -operators operators.txt \
     -seedimg ../seed_ext2_v2.img \
@@ -217,7 +223,7 @@ The corpus must be generated from *that same* image, or most of its paths are
 dead on arrival:
 
 ```sh
-python3 -m oracle.mkseeds ../seed_ext2_v2.img seeds_v2
+python3 -m runner.mkseeds ../seed_ext2_v2.img seeds_v2
 ```
 
 ### Coverage filtering (when minicov is on)
@@ -229,12 +235,12 @@ These variables decide what coverage is measured and what the signal is.
 | `ASTERFUZZ_COV_FILTER=10aster_core2fs` | keep only functions whose mangled name contains the string — `aster_core`'s `fs` module, not the whole kernel |
 | `ASTERFUZZ_COV_BASELINE=<blob.raw>[:<blob>…]` | seed the seen set from same-ISO blobs (an empty program's boot per pool image), so the harness and the image pool are not counted as new coverage; an unreadable baseline exits |
 | `ASTERFUZZ_COV_MEASURE_ONLY=1` | collect and report coverage, but never keep an input on novelty |
-| `ASTERFUZZ_SCHEDULE=random` | restore the pre-AFL parent rule (uniform, half the time from the last four pool entries); default is AFL's queue walk (§1e) |
-| `ASTERFUZZ_FIXTURE=<n>` | pin every boot (seed pass included) to fixture `n` — the image dimension held constant, for measuring it or re-running a finding that depended on it (§1c) |
-| `ASTERFUZZ_FIXDIR=<dir>` | per-run fixture directory; the builder deletes and repopulates it, so **parallel runs must not share the default** |
-| `ASTERFUZZ_NO_FIXBUILD=1` | read `ASTERFUZZ_FIXDIR` as-is instead of rebuilding it — how a pre-minted, coverage-calibrated image pool is handed to a run (§1b/§1c) |
-| `ASTERFUZZ_COV_AUTOBASELINE=0` | disable auto-minted baselines. Default: with minicov on and no `ASTERFUZZ_COV_BASELINE`, the engine boots the empty program once per fixture before the seed pass and pre-spends that union as the baseline — the same blob the manual calibration names, so a guided run can no longer silently degrade to the un-baselined regime of §1a/§1b (first boot "+35,666 functions", keep rule chasing boot noise). A pinned `ASTERFUZZ_FIXTURE` baselines only itself, which keeps the `-n 0` calibration runs' `mc/1.raw` harvest working |
-| `ASTERFUZZ_KEEP_ON_FINDING=0` | restore coverage-only admission (the §1e keep rule). Default: an input is also kept when its boot produced a finding the run has not seen, so the shape that reached a divergence stays in the queue to be mutated further; rediscovery does not re-keep (the dedup key gates it). Applies to the guided arm only — blind and measure-only are controls and keep nothing by definition |
+| `ASTERFUZZ_SCHEDULE=random` | restore the pre-AFL parent rule (uniform, half the time from the last four pool entries); default is AFL's queue walk |
+| `ASTERFUZZ_FIXTURE=<n>` | pin every boot (seed pass included) to fixture `n` — the image dimension held constant, for measuring it or re-running a finding that depended on it |
+| `ASTERFUZZ_FIXDIR=<dir>` | fixture directory; when the engine builds the pool it deletes and repopulates this directory, so **parallel runs must not share the default**. A prebuilt pool is read as-is |
+| `ASTERFUZZ_NO_FIXBUILD=1` | read `ASTERFUZZ_FIXDIR` as-is instead of rebuilding it — how a prebuilt (or coverage-calibrated) pool is handed to a run |
+| `ASTERFUZZ_COV_AUTOBASELINE=0` | disable auto-minted baselines. Default: with minicov on and no `ASTERFUZZ_COV_BASELINE`, the engine boots the empty program once per fixture before the seed pass and pre-spends that union as the baseline — the same blob the manual calibration names, so a guided run can no longer silently degrade to the un-baselined regime (first boot "+35,666 functions", keep rule chasing boot noise). A pinned `ASTERFUZZ_FIXTURE` baselines only itself, which keeps the `-n 0` calibration runs' `mc/1.raw` harvest working |
+| `ASTERFUZZ_KEEP_ON_FINDING=0` | restore coverage-only admission (the pre-AFL keep rule). Default: an input is also kept when its boot produced a finding the run has not seen, so the shape that reached a divergence stays in the queue to be mutated further; rediscovery does not re-keep (the dedup key gates it). Applies to the guided arm only — blind and measure-only are controls and keep nothing by definition |
 
 Coverage is counted in **features**: every function's entry count and every
 block/region counter, each quantized into AFL's `count_class_lookup8` bucket
@@ -323,7 +329,8 @@ alone, about 1–2 s on 64 cores.
 ## The throughput ceiling, stated plainly
 
 Each execution is a full QEMU boot of Asterinas with no snapshot restore:
-**~25 seconds** (22.4 s/exec measured on the v5 run). That is the same cost
+**22.4 s/exec measured on the v5 run on the `14` host**; the same boot is
+40 s on HPCCUBE and 15 s on `122` (see `../docs/LONGRUN.md`). That is the same cost
 the Python run pays per round, so this engine finds at the run's rate, not at
 LibAFL's usual thousands of execs per second. The architecture is right —
 coverage-driven selection, structured mutation, novelty-gated corpus — but
@@ -345,10 +352,12 @@ are real projects and neither is started here.
 ## Judgement stays in Python
 
 Every input that reaches new coverage is written out and handed to
-`oracle_bridge.py`, which runs the same model and oracle the run uses and
-returns findings as JSON. Two implementations of the same specification would
-drift, and the drift would show up as findings that are neither real bugs nor
-real false positives — the hardest kind of noise to tell apart from signal.
+`engine/oracle_bridge.py`, which runs the same model and oracle the run uses
+and returns `{"version": 1, "findings": [...]}`. The engine checks the
+version: an unknown schema is an oracle failure, not an empty round. Two
+implementations of the same specification would drift, and the drift would
+show up as findings that are neither real bugs nor real false positives — the
+hardest kind of noise to tell apart from signal.
 
 The engine has to tell the bridge which boots did not finish. A hung guest
 never reaches `umount`/`sync`, so its serial log stops mid-op-list and its

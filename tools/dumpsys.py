@@ -28,7 +28,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from oracle import syscalls as S                      # noqa: E402
-from oracle.generator import EXCLUSIVE_TABLES         # noqa: E402
+from oracle.syscalls import EXCLUSIVE_TABLES         # noqa: E402
 
 # Tables whose low three bits form a one-of-N group. `O_FLAGS` is the only one
 # today: the rest of that table is independent switches, which is right for

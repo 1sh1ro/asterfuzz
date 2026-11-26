@@ -298,6 +298,12 @@ _TABLES = {
 # silently drop every composite value (SEEK_DATA=3, F_SETLK=6).
 VALUE_TABLES = {"WHENCE", "FCNTL_CMDS", "FCNTL_LOCK_CMDS", "FADVISE"}
 
+# Tables whose entries are alternatives, not independent switches. The
+# generator and the table dumper both need this, and a second copy would
+# drift: `WHENCE` is one-of-N, `ACCESS_MODE` is the low two O_* bits, and
+# `XATTR_FLAGS` cannot combine CREATE and REPLACE.
+EXCLUSIVE_TABLES = {"WHENCE", "ACCESS_MODE", "XATTR_FLAGS"}
+
 
 class SyscallSpec:
     __slots__ = ("name", "nr", "args", "ret", "role", "namespace", "note")

@@ -5,7 +5,7 @@
 //! errno comparison and the finding dedup are all there, and duplicating them
 //! in Rust would mean two implementations of the same specification drifting
 //! apart. So every input that reaches new coverage is written out and handed to
-//! `_oracle_bridge.py`, which returns the findings as JSON on stdout.
+//! `engine/oracle_bridge.py`, which returns the findings as JSON on stdout.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -54,14 +54,39 @@ pub struct Oracle {
     post_image: Option<PathBuf>,
 }
 
-/// Minimal JSON string-array reader. The bridge's output is a flat array of
-/// objects with four known string fields, so pulling it apart by hand avoids
-/// adding serde_json for the sake of forty lines.
-/// Parse the bridge's flat JSON array of findings.
+/// Must match `BRIDGE_SCHEMA` in `engine/oracle_bridge.py`.
+const BRIDGE_SCHEMA: u32 = 1;
+
+/// Read `"version": N` from the bridge envelope without pulling in a JSON
+/// crate. Missing or non-numeric means an old/foreign bridge.
+fn bridge_version(out: &str) -> Option<u32> {
+    let i = out.find("\"version\"")?;
+    let rest = &out[i + "\"version\"".len()..];
+    let colon = rest.find(':')?;
+    let mut n: u32 = 0;
+    let mut seen = false;
+    for c in rest[colon + 1..].chars() {
+        if c.is_ascii_digit() {
+            n = n.checked_mul(10)?.checked_add(c.to_digit(10)?)?;
+            seen = true;
+        } else if seen {
+            break;
+        } else if !c.is_whitespace() {
+            return None;
+        }
+    }
+    if seen { Some(n) } else { None }
+}
+
+/// Minimal JSON string-array reader. The bridge's output is an envelope
+/// `{"version": 1, "findings": [...]}`; each finding has four known string
+/// fields, so pulling it apart by hand avoids adding serde_json for the sake
+/// of forty lines.
+/// Parse the `findings` array inside the bridge's versioned envelope.
 ///
 /// Hand-rolled rather than pulled from `serde_json`: this crate deliberately
-/// carries no JSON dependency, and the shape is fixed by `_oracle_bridge.py` --
-/// an array of flat objects with string values only.
+/// carries no JSON dependency, and the shape is fixed by `engine/oracle_bridge.py` --
+/// `{"version": 1, "findings": [...]}`, flat objects with string values only.
 ///
 /// Two things this has to get right, both of which a first cut got wrong:
 /// the object ends at `}`, and every field must be *assigned* when its closing
@@ -122,9 +147,13 @@ fn parse_findings(out: &str) -> Vec<Finding> {
                 buf.clear();
             }
             '}' => {
-                // Structural end of the current object.
+                // Structural end of the current object. The envelope itself
+                // opens one too; an object with no kind and no dedup is not a
+                // finding.
                 if let Some(f) = cur.take() {
-                    fs.push(f);
+                    if !f.kind.is_empty() || !f.dedup.is_empty() {
+                        fs.push(f);
+                    }
                 }
                 buf.clear();
             }
@@ -148,17 +177,14 @@ impl Oracle {
     pub fn new(script: &str, workdir: &str) -> Self {
         let wd = PathBuf::from(workdir);
         let _ = std::fs::create_dir_all(&wd);
-        // The bridge is spawned with a fixed cwd (/home/ubuntu), so a relative
-        // -out would hand it paths that resolve somewhere else: the engine
-        // writes wd2out/int5.prog relative to its own cwd, and the bridge then
-        // looks for /home/ubuntu/wd2out/int5.prog, which does not exist. An
-        // absolute workdir makes the engine's own cwd irrelevant to the oracle.
+        // The bridge inherits the engine's cwd, so relative `-out` and
+        // `-oracle` values resolve the same way for both processes. The old
+        // fixed `/home/ubuntu` cwd made a relative fixture image resolve
+        // somewhere else and made the engine unusable on any host without
+        // that directory.
         let wd = std::fs::canonicalize(&wd).unwrap_or(wd);
-        // The script needs the same treatment for the same reason: the bridge
-        // is spawned with cwd /home/ubuntu, so a relative `-oracle` resolves
-        // there instead of here and every round fails to start the oracle.
-        // Canonicalize against the engine's own cwd, which is what the user
-        // meant by a relative path.
+        // Canonicalize the script against the engine's cwd: that is what a
+        // relative `-oracle` on the command line means.
         let script = std::fs::canonicalize(script)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| script.to_string());
@@ -191,17 +217,15 @@ impl Oracle {
         dur: f64,
         image: Option<&std::path::Path>,
         dirty: bool,
-    ) -> Vec<Finding> {
+    ) -> Result<Vec<Finding>, String> {
         let stem = format!("{tag}");
         let prog_path = self.workdir.join(format!("{stem}.prog"));
         let con_path = self.workdir.join(format!("{stem}.console"));
-        if std::fs::write(&prog_path, input.prog.serialize()).is_err() {
-            return Vec::new();
+        if let Err(e) = std::fs::write(&prog_path, input.prog.serialize()) {
+            return Err(format!("write {}: {e}", prog_path.display()));
         }
-        let mut cf = match std::fs::File::create(&con_path) {
-            Ok(f) => f,
-            Err(_) => return Vec::new(),
-        };
+        let mut cf = std::fs::File::create(&con_path)
+            .map_err(|e| format!("create {}: {e}", con_path.display()))?;
         let _ = cf.write_all(console.as_bytes());
         drop(cf);
 
@@ -223,38 +247,41 @@ impl Oracle {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default())
-            .current_dir("/home/ubuntu")
             .stdin(Stdio::null())
             .output();
         match out {
             Ok(o) if o.status.success() => {
-                let mut found = parse_findings(&String::from_utf8_lossy(&o.stdout));
-                // Stamp the identity on every finding. The bridge does not
-                // know which image it was handed -- it was told, but only to
-                // decide whether the image was parseable -- so this is the one
-                // place that actually has it.
-                let fixture = image.map(|p| p.display().to_string()).unwrap_or_default();
-                let id = image.map(image_id).unwrap_or_default();
-                for f in found.iter_mut() {
-                    f.fixture = fixture.clone();
-                    f.image_id = id.clone();
-                    f.input = format!("{stem}.prog");
-                    f.dirty = dirty;
+                let text = String::from_utf8_lossy(&o.stdout);
+                match bridge_version(&text) {
+                    Some(BRIDGE_SCHEMA) => {
+                        let mut found = parse_findings(&text);
+                        // Stamp the identity on every finding. The bridge does
+                        // not know which image it was handed -- it was told, but
+                        // only to decide whether the image was parseable -- so
+                        // this is the one place that actually has it.
+                        let fixture =
+                            image.map(|p| p.display().to_string()).unwrap_or_default();
+                        let id = image.map(image_id).unwrap_or_default();
+                        for f in found.iter_mut() {
+                            f.fixture = fixture.clone();
+                            f.image_id = id.clone();
+                            f.input = format!("{stem}.prog");
+                            f.dirty = dirty;
+                        }
+                        Ok(found)
+                    }
+                    Some(v) => Err(format!(
+                        "oracle bridge schema {v}, engine expects {BRIDGE_SCHEMA}"
+                    )),
+                    None => Err("oracle bridge output has no schema version".to_string()),
                 }
-                found
             }
-            Ok(o) => {
-                eprintln!(
-                    "[afl] oracle failed rc={}: {}",
-                    o.status,
-                    String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
-                );
-                Vec::new()
-            }
-            Err(e) => {
-                eprintln!("[afl] oracle spawn failed: {e}");
-                Vec::new()
-            }
+            Ok(o) => Err(format!(
+                "oracle failed rc={}: {}",
+                o.status,
+                String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
+            )),
+            Err(e) => Err(format!("oracle spawn failed: {e}")),
         }
     }
 }
@@ -312,7 +339,7 @@ mod tests {
     /// four, so anything keying object termination off it loses `detail`.
     #[test]
     fn parses_all_four_fields() {
-        let out = r#"[{"kind": "errno", "layer": "L2", "dedup": "openat:2:21", "detail": "want 21 got 13"}]"#;
+        let out = r#"{"version": 1, "findings": [{"kind": "errno", "layer": "L2", "dedup": "openat:2:21", "detail": "want 21 got 13"}]}"#;
         let fs = parse_findings(out);
         assert_eq!(fs.len(), 1);
         assert_eq!(fs[0].kind, "errno");
@@ -323,20 +350,33 @@ mod tests {
 
     #[test]
     fn parses_multiple_and_empty() {
-        let out = r#"[{"kind":"a","layer":"L1","dedup":"d1","detail":"x"},{"kind":"b","layer":"L2","dedup":"d2","detail":"y"}]"#;
+        let out = r#"{"version": 1, "findings": [{"kind":"a","layer":"L1","dedup":"d1","detail":"x"},{"kind":"b","layer":"L2","dedup":"d2","detail":"y"}]}"#;
         let fs = parse_findings(out);
         assert_eq!(fs.len(), 2);
         assert_eq!(fs[1].dedup, "d2");
         assert_eq!(fs[1].detail, "y");
-        assert!(parse_findings("[]").is_empty());
+        assert!(parse_findings(r#"{"version": 1, "findings": []}"#).is_empty());
     }
 
     /// A detail containing an escaped quote and braces must not end the object.
     #[test]
     fn handles_escapes_and_braces() {
-        let out = r#"[{"kind":"integrity","layer":"L3","dedup":"integrity:x","detail":"say \"hi\" {ok}"}]"#;
+        let out = r#"{"version": 1, "findings": [{"kind":"integrity","layer":"L3","dedup":"integrity:x","detail":"say \"hi\" {ok}"}]}"#;
         let fs = parse_findings(out);
         assert_eq!(fs.len(), 1);
         assert_eq!(fs[0].detail, "say \"hi\" {ok}");
+    }
+
+    #[test]
+    fn reads_the_bridge_schema_version() {
+        assert_eq!(bridge_version(r#"{"version": 1, "findings": []}"#), Some(1));
+        assert_eq!(bridge_version(r#"{"findings": []}"#), None);
+        assert_eq!(bridge_version(r#"{"version": "1"}"#), None);
+    }
+
+    /// The envelope opens an object too; it must not become a finding.
+    #[test]
+    fn empty_envelope_has_no_phantom_finding() {
+        assert!(parse_findings(r#"{"version": 1, "findings": []}"#).is_empty());
     }
 }

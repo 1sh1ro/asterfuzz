@@ -7,17 +7,22 @@ chain are alive, not that anything interesting happened.
 Usage: python3 tools/mksmoke.py /tmp/smoke_ops.img [--pkg-root PATH]
 """
 import argparse
+import os
 import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 parser = argparse.ArgumentParser()
 parser.add_argument("out")
-parser.add_argument("--pkg-root", default="/home/ubuntu",
-                    help="directory that contains the asterfuzz package")
+parser.add_argument("--pkg-root", default=None,
+                    help="optional extra path that holds the oracle package")
 args = parser.parse_args()
 
-sys.path.insert(0, args.pkg_root)
+sys.path.insert(0, ROOT)
+if args.pkg_root:
+    sys.path.append(args.pkg_root)
 
-from asterfuzz.program import Program, Syscall, Arg, serialize  # noqa: E402
+from oracle.program import Program, Syscall, Arg, serialize  # noqa: E402
 
 AT_FDCWD = (1 << 64) - 100
 NR_OPENAT, NR_CLOSE = 257, 57

@@ -49,7 +49,7 @@ for i in 1 2 3 4 5 6 7 8; do
     export ASTERFUZZ_WORKDIR=$W
     export ASTERFUZZ_MINICOV=$W/mc
     export ASTERFUZZ_MON_SOCK=$W/mon.sock
-    python3 -m oracle.main run -n "$ROUNDS" --seed "$i" > "$BASE/log$i.txt" 2>&1
+    python3 -m runner.main run -n "$ROUNDS" --seed "$i" > "$BASE/log$i.txt" 2>&1
   ) &
 done
 wait
@@ -86,8 +86,8 @@ QEMU 没起来时串口是空的。这种轮次不进判定：没有 console 就
 
 崩溃现场在 `WORKDIR/crashes/`。先用 `tools/repro.sh <prog> <workdir>` 单独重放，确认签名仍在，再用 `tools/minimize.py` 缩减。
 
-`WORKDIR/queue/` 里是本次运行保留的程序：`.prog`、`.txt`（可读形式）、`_meta.json`，扰动轮还带 `.img`。Python 驱动没有“继承上次语料”的参数，这些条目作为现场记录保留；要续跑就从同一条命令重新开始（`--seed` 固定时轨迹可复现）。
+`WORKDIR/queue/` 里是本次运行保留的程序：`.prog`、`.txt`（可读形式）、`_meta.json`，扰动轮还带 `.img`。runner 没有“继承上次语料”的参数，这些条目作为现场记录保留；要续跑就从同一条命令重新开始（`--seed` 固定时轨迹可复现）。
 
-Rust 引擎可以从已有语料续跑：`-seeds <dir>`。语料蒸馏用 `tools/cmin.py --features <dir-of-.feats> --apply <dest> --queue <src>`，其中 `.feats` 是引擎每轮 dump 的特征文件，Python 驱动的队列不产出这些文件。
+Rust 引擎可以从已有语料续跑：`-seeds <dir>`。语料蒸馏用 `tools/cmin.py --features <dir-of-.feats> --apply <dest> --queue <src>`，其中 `.feats` 是引擎每轮 dump 的特征文件，runner 的队列不产出这些文件。
 
 对照基线跑 `tools/canary.py --scratch <dir> --out report.json`，ISO、OVMF、种子镜像从 `SMOKE_ISO`、`SMOKE_OVMF`、`SMOKE_SEED` 读，或在命令行直接给。

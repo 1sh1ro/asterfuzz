@@ -9,17 +9,63 @@ and judges the result on a real QEMU boot.
 
 > 中文版见 [README.zh-CN.md](README.zh-CN.md)
 
+[![L0](https://github.com/1sh1ro/asterfuzz/actions/workflows/l0.yml/badge.svg)](https://github.com/1sh1ro/asterfuzz/actions/workflows/l0.yml)
+[![oracle](https://img.shields.io/badge/oracle-5%20layers-blue)](#judgement)
+[![license](https://img.shields.io/badge/license-MIT-black)](#license)
+
 ```
 engine/   Rust fuzzing engine (LibAFL 0.13). Mutations, corpus, coverage.
-oracle/   Python model + a per-defect-class oracle registry (five layers).
-          Also a standalone
-          two-dimension test driver of its own.
+oracle/   Python: the Linux semantic model, the per-defect-class oracle
+          registry (five layers), the program/syscall contract, and the guest
+          executor's source (sysexec.c). No search.
+runner/   Python reference/control driver: harness, corpus, generator. Not
+          the product search path; still the driver for non-ext2 types.
 tools/    Seed image construction and verification, corpus minimisation, diff
           routing, canary replay, crash-consistency tooling.
 canary/   40 frozen regression cases and the known-divergence baseline.
 ci/       Machine-readable tables: syscall reachability, operator knowledge,
           domain map.
+docs/     Design: architecture, input program, the five layers, CI, long runs.
+tests/    The pytest suite CI runs on every pull request.
 ```
+
+## Documentation
+
+[`docs/README.md`](docs/README.md) is the index. The design documents under
+`docs/` are written in Chinese; this README and `engine/README.md` have an
+English and a Chinese version.
+
+| Document | Language | What it answers |
+|---|---|---|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Chinese | components, one round's lifecycle, the coverage pipeline, corpus and scheduling, the image dimension |
+| [docs/PROGRAM_FORMAT.md](docs/PROGRAM_FORMAT.md) | Chinese | the program's data model, the `AFS1` wire format, guest execution, mutation operators and type gates |
+| [docs/ORACLE.md](docs/ORACLE.md) | Chinese | judgement: one oracle per defect class, its evidence, gate and dedup key, and how to add one |
+| [docs/CI.md](docs/CI.md) | Chinese | L0–L3, the canary's three-way verdict, the issue-draft flow |
+| [docs/LONGRUN.md](docs/LONGRUN.md) | Chinese | campaigns: per-instance workdirs, the sbatch template, launch-failure handling |
+| [runner/README.md](runner/README.md) | English | the Python reference/control driver: why it is kept, what it contains, when it can go |
+| [engine/README.md](engine/README.md) | English | the Rust engine: invocation, coverage signal, throughput ceiling, reproducing a finding |
+| [engine/README.zh-CN.md](engine/README.zh-CN.md) | Chinese | the same, in Chinese |
+| [tools/README.md](tools/README.md) | English | the tool index: seeds, distillation, diff routing, canary |
+
+## What it found
+
+Not a demonstration. Every row is a measured comparison against Linux (same
+image, same uid) or a panic the guest printed itself:
+
+| Finding | Nature | Status |
+|---|---|---|
+| `chown` succeeds for an unprivileged user | privilege bypass | fixed upstream (PR #4003) |
+| sticky-directory `unlink`/`rmdir` protection not enforced | any local user can delete another's file | fixed upstream (PR #4031) |
+| `setxattr` judges the name before the path | errno order | issue filed |
+| `removexattr` removes a POSIX ACL that was never set | wrong errno | issue filed |
+| `fallocate`, both directions | success reported for an unsupported operation | issue filed |
+| GPT entry size 0 / 1024, table out of range | panic (divide by zero, unwrap) | issue filed |
+| root inode deleted when mounting | panic | issue filed (#3866) |
+| uid 1000 `fchmodat` on another user's file | privilege bypass | confirmed 2026-10-25, not yet upstream |
+| torn write that `e2fsck` accepts | crash-consistency | caught by L5, mechanism verified |
+
+Five of them were found by **blind runs** — no canary input, the shape assembled
+by mutation and judged by the model-versus-guest errno comparison.
 
 ## The two dimensions
 
@@ -87,7 +133,7 @@ came from the two disagreeing.
 **File objects carry an origin tag.** `origin` separates objects the image
 already had from objects the sequence is believed to have created. `show()`
 prints them differently: printing both the same way makes a program look like it
-starts from a tree it does not.
+starts from a directory tree it does not own.
 
 **Argument positions are gated by type.** A path position is filled only from
 paths that actually exist in the image; a variable position accepts only the
@@ -107,6 +153,9 @@ same text.
 that cannot be printed is not inspectable, and an un-inspectable fuzzer is how a
 week gets spent guessing.
 
+The data model, the wire format byte by byte, the guest executor and every
+mutation operator are in [docs/PROGRAM_FORMAT.md](docs/PROGRAM_FORMAT.md).
+
 ## Judgement
 
 Coverage comes from guest-internal source-based instrumentation (`minicov`):
@@ -119,8 +168,7 @@ branches it took. One defect class, one oracle: the checks live in
 `oracle/checks/`, each declaring its own layer, finding kind and gate,
 and `oracle.py` only parses the console once, dispatches the registry and
 enforces one finding per dedup key. Adding a check is a module plus two
-lines of registration; `oracle.py` does not change. See
-[docs/ORACLE.md](docs/ORACLE.md).
+lines of registration; `oracle.py` does not change.
 
 | Layer | Question | Evidence |
 |---|---|---|
@@ -143,6 +191,9 @@ plain arithmetic over the `setresuid` calls.
 
 Findings are deduplicated on a key derived from the finding itself, so the same
 bug is reported once no matter which mutation reached it.
+
+Every layer's gate, evidence and dedup key, and the two-line recipe for a new
+one, are in [docs/ORACLE.md](docs/ORACLE.md).
 
 ## The path pool: following Hydra
 
@@ -224,13 +275,14 @@ All three are fixed: `Flags` and `Const` positions no longer participate in the
 re-point operator, `Buf` positions only draw non-string variables, and the empty
 set is now the modal outcome of `pick_flags` rather than the rarest.
 
-`oracle/mkseeds.py` generates the corpus from the image's own tree, which makes
+`runner/mkseeds.py` generates the corpus from the image's own tree, which makes
 that directory a function of the image rather than an artefact that has to be
 kept in sync by hand.
 
 ## Running it
 
-The engine needs a coverage-instrumented Asterinas image (`--coverage`), an initramfs carrying `sysexec`, and host `llvm-profdata`:
+The engine needs a coverage-instrumented Asterinas image (`--coverage`), an
+initramfs carrying `sysexec`, and host `llvm-profdata`:
 
 ```sh
 python3 tools/dumpsys.py table > engine/syscalls.txt   # a copy is committed
@@ -239,7 +291,8 @@ python3 tools/dumpsys.py seeds canary/cases seeds
 cd engine
 cargo build --release
 ./target/release/asterafl -seedimg /path/to/seed.img -seeds ../seeds \
-    -table syscalls.txt -operators operators.txt -oracle oracle_bridge.py
+    -table syscalls.txt -operators operators.txt \
+    -oracle oracle_bridge.py -out ../out -n 400
 ```
 
 `-seedimg` is worth its own note. It used to be a compile-time default, and the
@@ -247,12 +300,18 @@ only symptom of it pointing at the wrong image was that the fixtures were built
 from the wrong one and the programs were judged against it too. The startup log
 now prints which file it read and how large a path pool came out of it.
 
-The oracle package runs standalone too, and can drive both dimensions without
-the Rust engine at all:
+The reference runner (`runner/`) runs standalone too, and can drive both
+dimensions without the Rust engine at all:
 
 ```sh
-python -m oracle.main --help
+python -m runner.main --help
 ```
+
+Each execution is a full QEMU boot with no snapshot restore: 22 s on the `14`
+host, 40 s on HPCCUBE, 15 s on `122` (see
+[docs/LONGRUN.md](docs/LONGRUN.md) for the measurements). The engine's own
+invocation, coverage variables and throughput ceiling are in
+[engine/README.md](engine/README.md).
 
 ## Filesystems under test
 
@@ -264,7 +323,7 @@ python -m oracle.main --help
 | exFAT | `--fs exfat` | structural pokes (boot-region and FAT fields) with boot-checksum and backup-region repair, havoc inside the metadata map (FAT, directory clusters, allocation bitmap), block splice | `mkfs.exfat --full-format` plus a loop mount to populate; needs root once, then the image is reused | no (`MODEL = False`): L1 and the model-free checks (`l3.preserved`, `l3.content`, `l3.privilege`, `l3.read-privilege`) |
 
 ```sh
-python -m oracle.main run -n 50 --fs exfat
+python -m runner.main run -n 50 --fs exfat
 ```
 
 `ext2` keeps the historic flat `WORKDIR/...` layout. Every other type gets
@@ -276,7 +335,7 @@ line at ISO build time, and the guest mounts `/dev/vda` with it.
 ### Adding a filesystem
 
 A driver is one package, `oracle/fs/<name>/`, registered with one line in
-`oracle/fs/__init__.py`. `oracle.main run --fs <name>` then uses it:
+`oracle/fs/__init__.py`. `runner.main run --fs <name>` then uses it:
 
 | API | meaning |
 |---|---|
@@ -287,16 +346,16 @@ A driver is one package, `oracle/fs/<name>/`, registered with one line in
 | `image_kinds(img)` | `{path: FO_*}` vocabulary for the generator |
 | `tree(img)` | the starting `Tree` the model replays against |
 | `metadata_ranges(img)` | byte ranges the kernel parses as metadata; havoc and splice stay inside them (`[]` falls back to the whole tail) |
-| `detect(img)` | magic-based detection, used by `oracle.mkseeds` |
+| `detect(img)` | magic-based detection, used by `runner.mkseeds` |
 
 What each one has to solve:
 
 1. **Seed.** Prefer a builder that needs no root (ext2's `mke2fs -d`). If the
-   format has no populate-from-directory option, mount it once (loop), write
-   the tree, unmount, and keep the finished image; say that root is required
-   instead of handing an empty image downstream.
-2. **Guard.** Parse enough geometry to know which bytes are metadata the
-   kernel reads. Havoc below that only fails the mount and burns a boot.
+   format has no populate-from-directory option, loop-mount once, write the
+   tree, unmount, keep the finished image; say so when root is required, never
+   hand an empty image downstream.
+2. **Guard.** Parse the metadata boundary the kernel actually reads; havoc
+   below it only makes the mount fail and wastes a boot.
 3. **`usable()`.** A candidate that cannot mount teaches nothing: check the
    structures the kernel checks first (magic, boot checksum, root cluster or
    root inode), and repair checksums after every structural poke -- on exFAT
@@ -348,7 +407,7 @@ no image at all. They are tracked separately from the `--fs` dimension.
 - `engine/src/image.rs` and `engine/src/executor.rs` -- the Rust engine still
   parses ext2 for its path pool and hardcodes `seed_ext2.img`; running the
   engine on another type means feeding it the pool and fixture set from the
-  Python driver (planned), or writing a second Rust parser.
+  runner driver (planned), or writing a second Rust parser.
 
 See `engine/README.md` for the full invocation, the throughput ceiling, and how
 to reproduce a finding.
@@ -444,25 +503,38 @@ python3 tools/verify_seed.py /path/to/seed.img   # exits 1 on any mismatch
 It is called at the end of every build by `mkseed2.sh`, so the failure lands on
 the build that caused it rather than on some later run.
 
-## What it found
+## Tooling that keeps claims honest
 
-Not a demonstration. Every row is a measured comparison against Linux (same
-image, same uid) or a panic the guest printed itself:
+The tools that stop a statement from outliving the thing it describes. The
+full index is [tools/README.md](tools/README.md).
 
-| Finding | Nature | Status |
-|---|---|---|
-| `chown` succeeds for an unprivileged user | privilege bypass | fixed upstream (PR #4003) |
-| sticky-directory `unlink`/`rmdir` protection not enforced | any local user can delete another's file | fixed upstream (PR #4031) |
-| `setxattr` judges the name before the path | errno order | issue filed |
-| `removexattr` removes a POSIX ACL that was never set | wrong errno | issue filed |
-| `fallocate`, both directions | success reported for an unsupported operation | issue filed |
-| GPT entry size 0 / 1024, table out of range | panic (divide by zero, unwrap) | issue filed |
-| root inode deleted when mounting | panic | issue filed (#3866) |
-| uid 1000 `fchmodat` on another user's file | privilege bypass | confirmed 2026-10-25, not yet upstream |
-| torn write that `e2fsck` accepts | crash-consistency | caught by L5, mechanism verified |
+**`tools/minimize.py`** — syz-repro's two phases. The syntactic phase deletes
+variables nothing refers to and executes nothing; the semantic phase deletes
+half the calls at a time, then each call in both directions, one boot per
+candidate, keeping only candidates whose signature survives. Measured on a real
+`fchmodat` case: 40 calls to 3, 49 variables to 3, in 49 boots, then re-read
+from disk and booted again to verify.
 
-Five of them were found by **blind runs** — no canary input, the shape assembled
-by mutation and judged by the model-versus-guest errno comparison.
+**`tools/cmin.py`** — set-cover distillation of a grown corpus. On real data,
+12 seeds became 9 kept with `features_lost == 0` (7388 features, none dropped).
+`--apply` copies each kept seed with its sidecar files, because a queue entry
+without its image is not reproducible.
+
+**`tools/diff_router.py`** — turns a kernel diff into a mutation budget: line
+ranges per file → domain rules (`ci/domain-map.json`) → reachable syscalls
+(`ci/reach.json`) → image/program weights. Files that reach no syscall push the
+weight to the image dimension.
+
+**`tools/canary.py`** — replays the 40 frozen cases against the committed
+baseline. The nightly and weekly workflows (`l2-nightly.yml`, `l3-weekly.yml`)
+chain it with the engine, cmin and `tools/draft_issues.py`, which writes one
+Markdown draft per new signature — drafts only; opening an issue is a human
+decision.
+
+**`tools/priv_acceptance.py`**, **`tools/privread_acceptance.py`** and
+**`tools/crashcheck.sh`** (with `tools/checkboot.sh` for the guest-recovery
+half) — the acceptance scripts for the privilege and crash-consistency layers.
+Each drives a real boot and prints its own verdict.
 
 ## Added fuzzer and oracle capabilities
 
@@ -486,14 +558,17 @@ divergence: `fchownat(..., gid=0xffffffff)` is accepted by Linux and rejected
 with `EINVAL` by the kernel, which is the same signed-`i32` class as the
 `setresuid` defect.
 
-## Reading further
+## Where the code is
 
-Every execution is a full QEMU boot of about 22 seconds with no snapshot
-restore; the throughput ceiling and the ways past it are in `engine/README.md`.
-
-`tools/README.md` indexes the tooling; `docs/` carries the design:
-[architecture](docs/ARCHITECTURE.md), [input program](docs/PROGRAM_FORMAT.md),
-[the five layers](docs/ORACLE.md), [CI](docs/CI.md).
+| Path | What it is |
+|---|---|
+| `oracle/model/` | the Linux semantic model, split by concern: `errors`, `xattr_rules`, `paths`, `perms`, `tree`, `state`, `image`, `shadow`, and the per-family handlers under `syscalls/` (84 syscalls in the table, 82 handlers), plus the sync-boundary persistence layer |
+| `oracle/oracle.py` | `check()` and the per-layer helpers |
+| `oracle/checks/` | one module per defect family (a module may register more than one oracle): `l1_crash`, `l2_errno`, `l3_preserved`, `l3_content`, `l3_privilege`, `l3_readback`, `l3_integrity`, `l3_inode_accounting`, `l4_leak`, `l5_crashcase` |
+| `oracle/crashcase.py` | SymC3's four-case classifier (pure functions, no I/O) |
+| `oracle/sysexec.c` | the guest executor: raw syscalls, batch TOC, per-call md5 digests |
+| `engine/src/` | the Rust engine: mutator, corpus, executor, oracle bridge |
+| `tests/` | 442 passing tests, 17 skipped when this machine has no fixture, kernel tree, cut image or acceptance programs: model semantics, operator distribution, each checker's gate, the power-cut matrix, the two privilege invariants |
 
 ## Note on configuration
 
@@ -501,5 +576,19 @@ restore; the throughput ceiling and the ways past it are in `engine/README.md`.
 (`/home/ubuntu/...`), and every one of them is overridable: `ASTERFUZZ_WORKDIR`,
 `_QEMU`, `_CPU`, `_ACCEL`, `_ISO`, `_SEED_IMAGE`, `_OVMF`, `_ASTERINAS`, `_MINICOV`,
 `_MON_SOCK`, `_LLVM_PROFDATA`, `_KERNEL_ELF`, `_LD_LIBRARY_PATH`, `_HYDRA_CORPUS`,
-`_HYDRA_MUTATOR`. `ASTERFUZZ_SKIP_BUILD=1` makes the oracle use a prebuilt ISO,
-so a box without a kernel source tree can still run campaigns.
+`_HYDRA_MUTATOR`, `_FS`, `_OPERATORS`. `ASTERFUZZ_SKIP_BUILD=1` makes the oracle
+use a prebuilt ISO, so a box without a kernel source tree can still run
+campaigns. The engine's own variables (`ASTERFUZZ_COV_*`, `_FIXTURE`, `_FIXDIR`,
+`_NO_FIXBUILD`, `_SCHEDULE`, `_KEEP_ON_FINDING`) are in
+[engine/README.md](engine/README.md#coverage-filtering-when-minicov-is-on).
+
+## Contributing
+
+The contribution path is the canary: a claim becomes a case, the case enters the
+frozen set, and `tools/canary.py` replays it on every run. Bring evidence
+(console output, a Linux diff, or a reproducer program), not only the claim —
+that is the rule every existing entry had to satisfy.
+
+## License
+
+[MIT](LICENSE)

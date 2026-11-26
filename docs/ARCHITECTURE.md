@@ -5,9 +5,10 @@
 | 位置 | 语言 | 职责 |
 |---|---|---|
 | `engine/` | Rust（LibAFL 0.13） | 决定下一轮跑什么：语料、调度、变异、覆盖率 |
-| `oracle/` | Python | 判定：符号模型、oracle 注册表、发现去重 |
+| `oracle/` | Python | 判定：符号模型、oracle 注册表、发现去重、程序契约 |
 | `oracle/checks/` | Python | 一个缺陷类型一个 oracle（见 `docs/ORACLE.md`） |
 | `oracle/sysexec.c` | C（guest 内） | 执行：按 `AFS1` 逐条发原始系统调用 |
+| `runner/` | Python | 参考/对照驱动：QEMU harness、语料、生成器；非 ext2 类型目前的唯一驱动 |
 | `tools/` | Python / shell | 种子镜像、语料蒸馏、diff 路由、canary 回放 |
 | `canary/` | JSON | 40 个冻结回归用例（33 个程序 + 7 个镜像探针）与已知分歧基线 |
 | `ci/` | JSON | 系统调用可达性、算子知识、域映射 |
@@ -16,7 +17,7 @@
 flowchart LR
     subgraph host[宿主机]
         E[engine<br/>探索] -->|写 ops.img| Q
-        E -->|_oracle_bridge.py| O[oracle<br/>判定]
+        E -->|engine/oracle_bridge.py| O[oracle<br/>判定]
         Q[QEMU] -->|console + memsave| E
         O -->|findings JSON| E
     end
@@ -31,22 +32,24 @@ flowchart LR
 
 一次执行就是一个 `(镜像, 程序)` 对，完整结果由一次 QEMU 启动产生。
 
-1. **选镜像。** 启动时由 `oracle/fixtures.py` 造 5 个 fixture：`fix0` 是原始种子，`fix1..4` 是 Python 的 ext2 变异器在 `mountable()` 门控下产生的扰动镜像。之后镜像冻结。每轮以 `P_DIRTY = 0.25` 抽一个扰动镜像，其余用 `fix0`（`engine/src/main.rs`）。
+1. **选镜像。** 默认由引擎在启动时调 `oracle/fixtures.py` 造 5 个 fixture（也可以用 `python3 -m oracle.fixtures <seed> <dir> 4` 离线预生成，再用 `ASTERFUZZ_FIXDIR` + `ASTERFUZZ_NO_FIXBUILD=1` 让引擎只读，这样镜像策略完全归 Python）：`fix0` 是原始种子，`fix1..4` 是 Python 的 ext2 变异器产生的扰动镜像。候选先过 `mountable()` 可挂载性门控，再要求至少一个具名字段（inode 的 mode/uid/size/链接数/块指针、目录项或 superblock 字段）相对 `fix0` 真的变了 —— 只过 `mountable()` 的扰动大多落在文件数据和空闲空间里，guest 分辨不出来。之后镜像冻结。每轮以 `P_DIRTY = 0.25` 抽一个扰动镜像，其余用 `fix0`（`engine/src/main.rs`）。
 2. **变异程序。** `SysMutator` 在上一轮选中的语料条目上做结构类或参数类编辑（见 `PROGRAM_FORMAT.md`）。
 3. **写盘。** 程序序列化成 `AFS1`，补零到 512 字节整数倍，写到 `ops.img`。
 4. **启动。** QEMU 用 q35 + OVMF，三块设备：CD-ROM（`--coverage` 构建的 Asterinas ISO）、`/dev/vda`（被测镜像）、`/dev/vdb`（程序）。
-5. **guest 执行。** init 脚本按固定顺序做：`mount vda /mnt` → `[LS0]` 树列表 → `[CT0]` 每个文件的 md5 → `cd /mnt` → `sysexec 0` → `sync` → `umount` → 重新 `mount` → `[LS]` / `[CT]` → `[FDONE]` → `poweroff`。
+5. **guest 执行。** init 脚本按固定顺序做：`mount vda /mnt` → `[LS0_START]`/`[LS0_END]` 树列表 → `[CT0_START]`/`[CT0_END]` 每个文件的 md5 → `cd /mnt` → `sysexec 0` → `sync` → `umount` → 重新 `mount` → `[LS_START]`/`[LS_END]` 与 `[CT_START]`/`[CT_END]` → `[FDONE]` → `poweroff`。
 6. **取覆盖率。** 内核在退出前打印 `#### Coverage: <vaddr> <len>`；引擎通过 QEMU HMP monitor 的 `memsave` 把这段内存导出成 profraw。
-7. **判定。** 引擎调用 `_oracle_bridge.py`，把 console、程序、轮后镜像交给五层 oracle，拿回 findings。判定在每一轮都跑，与覆盖率无关 —— 覆盖率已经见过的 bug 仍然是 bug。
+7. **判定。** 引擎调用 `engine/oracle_bridge.py`，把 console、程序、轮后镜像交给五层 oracle，拿回 findings。判定在每一轮都跑，与覆盖率无关 —— 覆盖率已经见过的 bug 仍然是 bug。
 8. **入队。** 见下一节。
 
-引擎的两个输入文件都由仓库里的工具生成：`-table` 来自 `tools/dumpsys.py table`（从 `oracle/syscalls.py` 导出，仓库里存了一份 `engine/syscalls.txt`），`-operators` 来自 `tools/dumpsys.py operators ci/operators.json`（仓库里存了 `engine/operators.txt`，和 Python 驱动读的是同一份 `ci/operators.json`）。种子语料用同一张镜像构建（`tools/dumpsys.py seeds` 或 `oracle/mkseeds.py`）。
+引擎的两个表都由仓库里的工具生成：`-table` 来自 `tools/dumpsys.py table`（从 `oracle/syscalls.py` 导出，仓库里存了一份 `engine/syscalls.txt`），`-operators` 来自 `tools/dumpsys.py operators ci/operators.json`（仓库里存了 `engine/operators.txt`，和 runner 读的是同一份 `ci/operators.json`）。种子语料用同一张镜像构建（`tools/dumpsys.py seeds` 或 `runner/mkseeds.py`）。
 
-`[LS0]` 是内核自己打印的执行前视图，L3 拿它当参照；`[CT0]` 是执行前的内容 md5，用来区分“文件还在”和“内容没被改”。
+`[LS0_START]`/`[LS0_END]` 之间是 guest 在挂载后、程序运行前自己打印的 `ls -laR` 视图，L3 拿它当参照；`[CT0_START]`/`[CT0_END]` 之间是同一时刻每个文件的 md5，用来区分“文件还在”和“内容没被改”。
 
 ## 探索与判定的分工
 
-Rust 侧只管搜索：下一轮跑哪个父代、怎么变异、保留谁。Python 侧只管判定：符号模型、errno 对账、发现去重。两边通过 `_oracle_bridge.py` 交换 JSON。
+Rust 侧只管搜索：下一轮跑哪个父代、怎么变异、保留谁。Python 侧只管判定：符号模型、errno 对账、发现去重。两边通过 `engine/oracle_bridge.py` 交换 JSON；bridge 输出带 `version`，引擎不认识的 schema 算 oracle 失败，不是空轮。
+
+ext2 的搜索产品路径是 `engine/`；`runner/main.py run` 保留为参考/对照实现（同一套判定、独立的搜索策略），同时仍是非 ext2 类型的唯一驱动（引擎的路径池尚未支持其他格式）。新特性先进引擎，避免两个搜索栈继续各自演化。
 
 这个切分有一条硬理由：判定规则在 Python 里只有一份实现。把它在 Rust 里再写一遍，两份规格会各自漂移，而判定偏了以后报出来的每条发现都要人工重新核对。
 
@@ -90,7 +93,7 @@ minicov 打开且没有显式给基线时，引擎自己对每个 fixture 各启
 
 ### 文件系统类型
 
-Python 驱动的镜像维度是可选的：`--fs ext2|exfat`（默认 ext2，环境变量
+runner 的镜像维度是可选的：`--fs ext2|exfat`（默认 ext2，环境变量
 `ASTERFUZZ_FS` 同义）。每种类型是 `oracle/fs/<name>/` 下的一个包，提供四件事：
 
 - `make_seed(path)`：造原始种子镜像；
@@ -105,8 +108,8 @@ Python 驱动的镜像维度是可选的：`--fs ext2|exfat`（默认 ext2，环
 （`WORKDIR/fs/<name>/`），ext2 保留原来的扁平布局。
 
 Rust 引擎的路径池（`engine/src/image.rs`）仍然只解析 ext2，`--fs` 目前只作用于
-Python 驱动。
+runner。
 
 ## 配置
 
-所有路径与执行器参数都能用环境变量覆盖（`oracle/config.py`、`engine/src/executor.rs`）：`ASTERFUZZ_QEMU`、`_CPU`、`_ACCEL`、`_ISO`、`_SEED_IMAGE`、`_OVMF`、`_ASTERINAS`、`_MINICOV`、`_MON_SOCK`、`_LLVM_PROFDATA`、`_KERNEL_ELF`、`_LD_LIBRARY_PATH`、`_WORKDIR`。`ASTERFUZZ_SKIP_BUILD=1` 让 oracle 直接使用预构建 ISO，不需要本机有内核源码树。
+所有路径与执行器参数都能用环境变量覆盖（`oracle/config.py`、`engine/src/executor.rs`）：`ASTERFUZZ_QEMU`、`_CPU`、`_ACCEL`、`_ISO`、`_SEED_IMAGE`、`_OVMF`、`_ASTERINAS`、`_MINICOV`、`_MON_SOCK`、`_LLVM_PROFDATA`、`_KERNEL_ELF`、`_LD_LIBRARY_PATH`、`_WORKDIR`、`_FS`、`_OPERATORS`。`ASTERFUZZ_SKIP_BUILD=1` 让 oracle 直接使用预构建 ISO，不需要本机有内核源码树。引擎侧的覆盖率与 fixture 变量（`ASTERFUZZ_COV_*`、`_FIXTURE`、`_FIXDIR`、`_NO_FIXBUILD`、`_SCHEDULE`、`_KEEP_ON_FINDING`）见 `engine/README.md`。

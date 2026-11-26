@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the batch workload image (ops.img / vdb) from serialized programs.
 
-Tier 0 replays the distilled corpus in ONE QEMU boot: sysexec's AFBATCH1
+The batch replay runs the distilled corpus in ONE QEMU boot: sysexec's AFBATCH1
 format is a self-describing TOC at the head of vdb,
 
     0..8       magic "AFBATCH1"

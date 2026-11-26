@@ -98,13 +98,33 @@ fn main() {
         iters.to_string()
     };
     let seed: u64 = arg("-seed", "0").parse().unwrap_or(0);
-    let table_path = arg("-table", "/home/ubuntu/asterafl/syscalls.txt");
-    let seed_dir = arg("-seeds", "/home/ubuntu/asterafl/seeds");
-    let oracle_script = arg("-oracle", "/home/ubuntu/asterafl/_oracle_bridge.py");
-    let out_dir = arg("-out", "/home/ubuntu/asterafl/out");
+    // Defaults are resolved from the checkout this crate was built in, not a
+    // hardcoded deployment directory: the old `/home/ubuntu/asterafl/*`
+    // defaults named a `_oracle_bridge.py` that no longer exists, so a run
+    // that omitted `-oracle` judged nothing while looking healthy. Paths
+    // passed on the command line still win.
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let table_default = manifest_dir.join("syscalls.txt");
+    let seeds_default = repo_root.join("canary").join("cases");
+    let oracle_default = manifest_dir.join("oracle_bridge.py");
+    let operators_default = manifest_dir.join("operators.txt");
+    let table_path = arg("-table", table_default.to_str().unwrap_or("syscalls.txt"));
+    let seed_dir = arg("-seeds", seeds_default.to_str().unwrap_or("canary/cases"));
+    let oracle_script = arg(
+        "-oracle",
+        oracle_default.to_str().unwrap_or("oracle_bridge.py"),
+    );
+    let out_dir = arg("-out", "out");
     // The knowledge base is a prior, so a missing default file is not an
     // error -- but a path named on the command line that cannot be read is.
-    let ops_path = arg("-operators", "/home/ubuntu/asterafl/operators.txt");
+    let ops_path = arg(
+        "-operators",
+        operators_default.to_str().unwrap_or("operators.txt"),
+    );
     let ops_explicit = a.iter().any(|x| x == "-operators");
 
     let table = match SysTable::load(&table_path) {
@@ -178,18 +198,22 @@ fn main() {
         .ok()
         .filter(|s| !s.is_empty())
         .is_some();
+    // The builder is `oracle.fixtures`, resolved from the repository this
+    // crate was built in, not from a hardcoded deployment path. It used to say
+    // `asterfuzz.fixtures`, the pre-rename package name, which does not exist
+    // here: every run silently continued pristine-only.
     let built: Option<std::io::Result<std::process::ExitStatus>> = if no_fixbuild {
         None
     } else {
         Some(
             Command::new("python3")
                 .args([
-                    "-m", "asterfuzz.fixtures",
+                    "-m", "oracle.fixtures",
                     exec.cfg.seed_image.display().to_string().as_str(),
                     fixdir.display().to_string().as_str(),
                     &N_FIXTURES.to_string(),
                 ])
-                .current_dir("/home/ubuntu")
+                .current_dir(&repo_root)
                 .stdin(Stdio::null())
                 .status(),
         )
@@ -219,7 +243,14 @@ fn main() {
     } else if fix_build_ok && !fixtures.is_empty() {
         eprintln!("[afl] image fixtures: {} (fix0 pristine, frozen)", fixtures.len());
     } else {
-        eprintln!("[afl] WARNING: fixture build failed, running pristine-only");
+        let why = match &built {
+            Some(Err(e)) => e.to_string(),
+            Some(Ok(st)) => format!("exit {st}"),
+            None => "builder disabled".to_string(),
+        };
+        eprintln!(
+            "[afl] WARNING: fixture build failed ({why}); running pristine-only"
+        );
         fixtures = vec![exec.cfg.seed_image.clone()];
     }
 
@@ -558,6 +589,7 @@ fn main() {
     // means the feedback starts with a real novelty history instead of zeros.
     let mut pool: Vec<SysInput> = Vec::new();
     let mut launch_failures = 0u32;
+    let mut oracle_failures = 0u32;
     for (si, s) in seeds.into_iter().enumerate() {
         let stage_src = force_fixture
             .map_or_else(|| exec.cfg.seed_image.clone(), |i| fixtures[i].clone());
@@ -621,7 +653,21 @@ fn main() {
         // seed's console overwrite the previous one's, after which no claim
         // about an individual seed can be checked against what it printed.
         let tag = format!("seed{si}");
-        let _ = oracle.check(&s, &r.console, &tag, r.timed_out, r.dur, None, false);
+        match oracle.check(&s, &r.console, &tag, r.timed_out, r.dur, None, false) {
+            Ok(_) => oracle_failures = 0,
+            Err(e) => {
+                oracle_failures += 1;
+                eprintln!(
+                    "[afl] oracle failed on seed{si} ({oracle_failures} in a row): {e}"
+                );
+                if oracle_failures >= 3 {
+                    eprintln!(
+                        "[afl] FATAL: {oracle_failures} consecutive oracle failures, aborting"
+                    );
+                    std::process::exit(2);
+                }
+            }
+        }
         eprintln!(
             "[afl] seed{si} ops={} {} kept={}",
             s.prog.syscalls.len(),
@@ -802,7 +848,7 @@ fn main() {
         // It also runs *before* the keep decision now, not after it: the
         // verdict it returns is half of what "interesting" means below, so
         // the order is load-bearing rather than cosmetic.
-        let fs = oracle.check(
+        let fs = match oracle.check(
             &inp,
             &r.console,
             &tag,
@@ -810,7 +856,23 @@ fn main() {
             r.dur,
             Some(&fixtures[fx]),
             fx != 0,
-        );
+        ) {
+            Ok(fs) => {
+                oracle_failures = 0;
+                fs
+            }
+            Err(e) => {
+                oracle_failures += 1;
+                eprintln!("[afl] oracle failed ({oracle_failures} in a row): {e}");
+                if oracle_failures >= 3 {
+                    eprintln!(
+                        "[afl] FATAL: {oracle_failures} consecutive oracle failures, aborting"
+                    );
+                    std::process::exit(2);
+                }
+                Vec::new()
+            }
+        };
         let mut novel = 0usize;
         for f in &fs {
             if dedup.add(f) {

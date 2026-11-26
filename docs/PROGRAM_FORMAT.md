@@ -42,6 +42,8 @@ u32 文件对象数
 
 宿主侧把 blob 补零到 512 字节整数倍，作为第二块 virtio 设备 `/dev/vdb`（`serial=vw2`）交给 guest；被测文件系统是 `/dev/vda`（`serial=vfz`）。
 
+`AFS1` 有三份实现：Python（`oracle/program.py`）、Rust（`engine/src/prog.rs`）、C（`oracle/sysexec.c`）。canary 的 `.prog` 由 Python 生成、引擎读取；`tests/test_program_wire.py` 和 `engine/src/prog.rs` 的 `python_serialized_canary_programs_round_trip` 用同一批文件钉住 Python 与 Rust 的字节表示，避免两边各自演化。
+
 文件对象段在执行时被跳过（`deserialize(for_execution=True)`、C 侧的 `parse()`）：镜像本身携带这些信息，只有宿主侧的模型需要它来重放期望状态。
 
 ## guest 执行
@@ -67,7 +69,7 @@ u32 文件对象数
 
 拆分是一个独立算子：一个长度 N 的写变成两个 N/2，偏移算术引起的局部状态正是这样出现的。
 
-Python 驱动（`oracle/generator.py`）另有自己的权重，多一个角色类（`setresuid` / `setresgid`），因为已确认的 bug 集中在权限上：
+runner（`runner/generator.py`）另有自己的权重，多一个角色类（`setresuid` / `setresgid`），因为已确认的 bug 集中在权限上：
 
 | 算子 | 权重 |
 |---|---|

@@ -210,3 +210,45 @@ impl<'a> Cursor<'a> {
         Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// The canary cases are produced by `oracle/program.py` and read here by
+    /// the Rust engine. That makes them the only end-to-end check of the
+    /// `AFS1` contract between the two implementations: if either serializer
+    /// grows or shifts a field, the bytes stop matching.
+    #[test]
+    fn python_serialized_canary_programs_round_trip() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../canary/cases");
+        let mut checked = 0;
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("prog"))
+            .collect();
+        entries.sort();
+        for path in entries {
+            let bytes = std::fs::read(&path).unwrap();
+            let prog = Prog::deserialize(&bytes)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let out = prog.serialize();
+            assert_eq!(
+                out,
+                bytes[..out.len()],
+                "{} does not reserialize to the bytes Python wrote",
+                path.display()
+            );
+            assert!(
+                bytes[out.len()..].iter().all(|b| *b == 0),
+                "{} carries non-zero padding after the program",
+                path.display()
+            );
+            checked += 1;
+        }
+        assert!(checked >= 30, "only {checked} canary programs checked");
+    }
+}

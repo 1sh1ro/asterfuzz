@@ -19,7 +19,7 @@ import sys
 sys.path.insert(0, ".")
 
 from oracle.oracle import panic_signature  # noqa: E402
-from oracle.fuzzer import Corpus  # noqa: E402
+from runner.fuzzer import Corpus  # noqa: E402
 from oracle.program import Program  # noqa: E402
 
 REAL_PANIC = """ERROR: Uncaught panic:
