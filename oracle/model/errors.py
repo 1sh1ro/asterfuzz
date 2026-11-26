@@ -35,6 +35,18 @@ AT_NO_AUTOMOUNT = 0x800
 # AT_SYMLINK_NOFOLLOW alone, AT_NO_AUTOMOUNT alone and AT_EMPTY_PATH alone are
 # all EINVAL.
 UNLINKAT_FLAG_VALUES = frozenset({0, AT_REMOVEDIR})
+# fchownat's flag word is a from_bits over exactly two bits. Measured against
+# Linux 5.15 on an ext2 tree, as root:
+#   0x0000 OK   0x0100 OK   0x0400 EINVAL
+#   0x1000 OK   0x1100 OK   0x1400 EINVAL   0x1500 EINVAL
+# AT_SYMLINK_FOLLOW (0x400) is a linkat word and fchownat rejects it; so does
+# AT_NO_AUTOMOUNT (0x800). AT_EMPTY_PATH (0x1000) is accepted even with a real
+# pathname, unlike the fchownat(2) text, which suggests an fd is required.
+# The handler ignored the flag word entirely, so the 0x1400 shape that havoc
+# produces (NOFOLLOW|EMPTY_PATH) was predicted successful and accounted for
+# 121 of 137 divergences in one collected run.
+FCHOWNAT_FLAG_VALUES = frozenset({0, AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH,
+                                  AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH})
 
 
 def _s64(v):
