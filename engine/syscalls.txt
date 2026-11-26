@@ -1,6 +1,6 @@
 0	read	fbi			
 1	write	fbi			
-2	open	iti		O_FLAGS:1fdec3	L
+2	open	iti		O_FLAGS:3fdec3	L
 3	close	a			
 4	stat	pb			
 5	fstat	ab			
@@ -34,6 +34,8 @@
 92	chown	pii			
 93	fchown	aii			
 94	lchown	pii			
+113	setreuid	ii			
+114	setregid	ii			
 117	setresuid	iii			
 119	setresgid	iii			
 133	mknod	ptc	0	MKNOD_MODE:b000	E
@@ -58,7 +60,7 @@
 253	inotify_init				
 254	inotify_add_watch	apt		INOTIFY_MASK:cc000fff	0
 255	inotify_rm_watch	ai			
-257	openat	Diti		O_FLAGS:1fdec3	L
+257	openat	Diti		O_FLAGS:3fdec3	L
 258	mkdirat	Dpi			
 259	mknodat	cptc	-100,0	MKNOD_MODE:b000	E
 260	fchownat	Dpiit		AT_FLAGS_NO_RM:1d00	0

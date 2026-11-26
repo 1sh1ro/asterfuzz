@@ -126,7 +126,7 @@ lines of registration; `oracle.py` does not change. See
 |---|---|---|
 | L1 | Did it crash or hang? | panic signature in the console; timeout flag with a wall-clock fallback |
 | L2 | Did each call return the errno Linux would? | per-op comparison against a symbolic model of the whole filesystem state |
-| L3 | Did the filesystem survive the round? | after remount: the tree, file *contents*, inode backing, and horizontal/vertical privilege escalation |
+| L3 | Did the filesystem survive the round? | after remount: the tree, file *contents*, inode backing, mode/uid/gid on untouched paths, and horizontal/vertical privilege escalation |
 | L4 | Does the filesystem's own accounting balance? | superblock free counts against a bit-by-bit walk of the bitmap |
 | L5 | Is the state after a power cut legal? | power-cut injection, classified against Hydra/SymC3's four cases |
 
@@ -463,6 +463,28 @@ image, same uid) or a panic the guest printed itself:
 
 Five of them were found by **blind runs** — no canary input, the shape assembled
 by mutation and judged by the model-versus-guest errno comparison.
+
+## Added fuzzer and oracle capabilities
+
+The input grammar now reaches cases the audit had marked unreachable:
+`uid_t`/`gid_t` values at and above 2^31 (via
+`setresuid`/`setresgid`/`setreuid`/`setregid`), `RENAME_EXCHANGE` on
+`renameat2`, socket inode paths from a dense seed, and `O_PATH` opens. The
+model judges `RENAME_EXCHANGE` against Linux's atomic swap and refuses a
+non-`O_PATH` open of a socket inode with `ENXIO`, so the errno matrix can
+report those defects. `l3.metadata` compares mode/uid/gid on pre-existing
+paths the program did not explicitly chmod/chown, catching metadata rewrites
+and missing setgid inheritance without consulting the model.
+
+`O_PATH` is judged from measured Linux behaviour: it never creates a missing
+name (ENOENT even with `O_CREAT`), and it opens an existing name regardless of
+`O_EXCL`/`O_TRUNC`. Modelling it as an ordinary open manufactured a false
+divergence on every such generated open.
+
+A run on 122 (TCG, ext2, prebuilt ISO) confirms the high-gid path is a real
+divergence: `fchownat(..., gid=0xffffffff)` is accepted by Linux and rejected
+with `EINVAL` by the kernel, which is the same signed-`i32` class as the
+`setresuid` defect.
 
 ## Reading further
 

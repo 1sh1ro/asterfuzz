@@ -228,6 +228,17 @@ class Generator:
         var_index, path, k = self.rng.choice(cands)
         return Arg.var(var_index), (var_index, path, k)
 
+    def _draw_uid(self, rng):
+        """Most ids are ordinary roles; sometimes probe the unsigned boundary.
+
+        `ROLES` alone cannot reach #4106: every value fits in a positive i32, so
+        a signed cast in the kernel has nothing to get wrong. The high values are
+        rare enough that most programs still exercise root/uid-1000 permissions.
+        """
+        if rng.random() < 0.15:
+            return rng.choice(S.HIGH_UIDS)
+        return rng.choice(S.ROLES)
+
     def _operand(self, p: Program, spec):
         """Build one argument from its ArgSpec, or return None if a
         precondition is unmet (no live fd of that class, no usable path).
@@ -320,8 +331,8 @@ class Generator:
             return Arg.lit(self._flag_word(spec.table))
         if kind == "TABLE":
             return Arg.lit(self._flag_word(spec.table))
-        if kind == "UID":
-            return Arg.lit(rng.choice(S.ROLES))
+        if kind in ("UID", "GID"):
+            return Arg.lit(self._draw_uid(rng))
         if kind == "TIMES":
             sec, nsec = rng.choice(S.TIMES)
             # 32 bytes, not 16. utimensat reads a *pair* of timespecs, and
@@ -760,9 +771,9 @@ class Generator:
 
     def _append_role_switch(self, p: Program):
         rng = self.rng
-        name = rng.choice(["setresuid", "setresgid"])
+        name = rng.choice(["setresuid", "setresgid", "setreuid", "setregid"])
         spec = S.SYSCALLS[name]
-        args = [Arg.lit(rng.choice(S.ROLES)) for _ in spec.args]
+        args = [Arg.lit(self._draw_uid(rng)) for _ in spec.args]
         p.syscalls.append(Syscall(spec.nr, name, args, -1))
 
     # --- mutation: SEQUENCE --------------------------------------------------
@@ -943,10 +954,10 @@ class Generator:
         tests the unprivileged paths.
         """
         rng = self.rng
-        name = rng.choice(["setresuid", "setresgid"])
+        name = rng.choice(["setresuid", "setresgid", "setreuid", "setregid"])
         spec = S.SYSCALLS[name]
         sc = Syscall(spec.nr, name,
-                     [Arg.lit(rng.choice(S.ROLES)) for _ in spec.args], -1)
+                     [Arg.lit(self._draw_uid(rng)) for _ in spec.args], -1)
         i = rng.randrange(len(p.syscalls) + 1)
         self._insert(p, i, sc)
         return name

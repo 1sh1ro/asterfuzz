@@ -125,6 +125,7 @@ O_FLAGS = [
     ("O_DSYNC", 0o10000), ("O_DIRECT", 0o40000), ("O_LARGEFILE", 0o100000),
     ("O_DIRECTORY", 0o200000), ("O_NOFOLLOW", 0o400000),
     ("O_NOATIME", 0o1000000), ("O_CLOEXEC", 0o2000000), ("O_SYNC", 0o4010000),
+    ("O_PATH", 0o10000000),
 ]
 AT_FLAGS = [
     ("AT_SYMLINK_NOFOLLOW", 0x100), ("AT_REMOVEDIR", 0x200),
@@ -144,13 +145,12 @@ AT_FLAGS_NO_RM = [t for t in AT_FLAGS if t[0] != "AT_REMOVEDIR"]
 # AT_REMOVEDIR (0x200), which the kernel rejects outright -- so the program
 # tests the flag check instead of the rename.
 #
-# RENAME_EXCHANGE is deliberately absent. Asterinas answers EINVAL for it on
-# ext2 (the filesystem this run mounts), so every program carrying it
-# would do nothing but re-test a known error. The flags a mutation can still
-# reach are checked by the model, which knows the ext2 answer.
+# RENAME_EXCHANGE is included: ext2 rejecting it is a kernel defect (#4126),
+# not a fact the model should treat as correct. The model predicts Linux's
+# swap, so the errno matrix can report the guest's EINVAL as a divergence.
 RENAME_FLAGS = [
-    ("RENAME_NOREPLACE", 1), ("RENAME_WHITEOUT", 4),
-    ("RENAME_WHITEOUT|RENAME_EXCHANGE", 6),
+    ("RENAME_NOREPLACE", 1), ("RENAME_EXCHANGE", 2),
+    ("RENAME_WHITEOUT", 4), ("RENAME_WHITEOUT|RENAME_EXCHANGE", 6),
 ]
 MKNOD_MODE = [("S_IFREG", 0o100000), ("S_IFIFO", 0o010000), ("S_IFCHR", 0o020000)]
 WHENCE = [("SEEK_SET", 0), ("SEEK_CUR", 1), ("SEEK_END", 2),
@@ -236,6 +236,12 @@ XATTR_REAL = ["user.comment", "user.foo", "security.selinux", "security.ima",
               "trusted.overlay.opaque", "trusted.overlay.redirect"]
 
 ROLES = (0, 1000)
+# uid_t is unsigned; 2**31 is where a signed i32 cast turns a legitimate id
+# into "leave unchanged". #4106 is only reachable if a program can name such
+# an id, so keep the boundary and a concrete value in the UID pool. They are
+# not ordinary roles: keep them out of ROLES so the generator still starts
+# most programs as root or uid 1000.
+HIGH_UIDS = (2 ** 31, 2508031800, 2 ** 32 - 1, 2 ** 63 - 1)
 
 # Interesting timestamps. The 2**31 boundary is where signed/unsigned
 # confusion in a timespec conversion shows up, and UTIME_OMIT/UTIME_NOW are
@@ -617,6 +623,12 @@ _add(_sc("setresuid", [ArgSpec("ruid", "UID"), ArgSpec("euid", "UID"),
                        ArgSpec("suid", "UID")], role=True))
 _add(_sc("setresgid", [ArgSpec("rgid", "UID"), ArgSpec("egid", "UID"),
                        ArgSpec("sgid", "UID")], role=True))
+# setreuid/setregid share #4106's signed-cast failure mode; without a
+# template they cannot be reached by the generator at all.
+_add(_sc("setreuid", [ArgSpec("ruid", "UID"), ArgSpec("euid", "UID")],
+         role=True))
+_add(_sc("setregid", [ArgSpec("rgid", "UID"), ArgSpec("egid", "UID")],
+         role=True))
 _add(_sc("sync", []))
 
 # The sampling pool. Hydra keeps a `KnownSyscalls` list separate from the full

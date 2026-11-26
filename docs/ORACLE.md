@@ -13,7 +13,7 @@ oracle/checks/       一个缺陷类型一个模块
 |---|---|---|
 | L1 | 崩溃或挂死了吗？ | `l1.crash` / `l1.hang` |
 | L2 | 每个调用的 errno 是 Linux 会给的吗？ | `l2.errno` |
-| L3 | 这一轮之后文件系统还活着吗？ | `l3.preserved` / `l3.content` / `l3.readback` / `l3.integrity` / `l3.inode-accounting` |
+| L3 | 这一轮之后文件系统还活着吗？ | `l3.preserved` / `l3.content` / `l3.readback` / `l3.integrity` / `l3.inode-accounting` / `l3.metadata` |
 | L3 | 有没有越权？ | `l3.privilege`（写向，水平/垂直） / `l3.read-privilege`（读向） |
 | L4 | 文件系统自己的账平了吗？ | `l4.leak` |
 | L5 | 掉电后的状态合法吗？ | `l5.crash-consistency` |

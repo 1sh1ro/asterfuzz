@@ -119,22 +119,22 @@ def parse_ls(console: str, begin: str = "[LS_START]",
         if " -> " in line:
             line = line.split(" -> ", 1)[0]
         m = re.match(
-            r"([-bcdlps])[rwxstST-]{9}\s+\d+\s+\S+\s+\S+\s+(\d+)\s+.*?\s(\S+)$",
+            r"([-bcdlps])([rwxstST-]{9})\s+\d+\s+(\S+)\s+(\S+)\s+(\d+)\s+.*?\s(\S+)$",
             line)
         if not m:
             continue
-        typ, size, name = m.group(1), int(m.group(2)), m.group(3)
+        typ, modes, uid, gid, size, name = m.groups()
+        size = int(size)
         if name in (".", ".."):
             continue
         # The full set, not just the three shapes the seed image is built from:
         # a fifo shows up as "p" and a device as "c"/"b", and a parser that
         # does not know those letters returns the raw character as the type.
-        # The tree comparison would then read the node as a mismatch, or fail
-        # to match it and report the guest's own file as "extra".
         tmap = {"-": "file", "d": "dir", "l": "symlink", "p": "fifo",
                 "c": "chr", "b": "blk", "s": "sock"}
         out[(cwd.rstrip("/") + "/" + name).replace("//", "/")] = {
-            "type": tmap.get(typ, typ), "size": size}
+            "type": tmap.get(typ, typ), "size": size,
+            "mode": modes, "uid": uid, "gid": gid}
     return out
 
 

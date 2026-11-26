@@ -93,14 +93,50 @@ class _NamespaceOps:
             # The kernel rejects this combination outright.
             return E_INVAL
         if flags & RENAME_EXCHANGE:
-            # Asterinas answers EINVAL for RENAME_EXCHANGE on ext2 (and exfat,
-            # and virtiofs) -- the flag reaches the filesystem, which has no
-            # exchange primitive, and comes back as an error. Modeling the
-            # Linux swap instead would predict a rename the guest never
-            # performed, and the whole program after it would be judged
-            # against a filesystem state that does not exist. The run
-            # mounts ext2, so that is the answer here.
-            return E_INVAL
+            # Linux swaps the two names atomically. Asterinas/ext2 answers
+            # EINVAL (#4126); predicting that answer here would hide the bug,
+            # so model the correct swap and let L2 report the divergence.
+            # Both names must exist, and neither may be an ancestor of the
+            # other (swapping a directory into its own child is invalid).
+            src0 = self.t.final_path(old)
+            dst0 = self.t.final_path(new)
+            e, snode, src = self._lookup(src0)
+            if e:
+                return e
+            e, dnode, dst = self._lookup(dst0)
+            if e:
+                return e
+            if src == dst:
+                return E_OK
+            if (snode["type"] == "dir" and dst.startswith(src.rstrip("/") + "/")) or \
+               (dnode["type"] == "dir" and src.startswith(dst.rstrip("/") + "/")):
+                return E_INVAL
+            e, sparent = self._parent(src)
+            if e:
+                return e
+            e, dparent = self._parent(dst)
+            if e:
+                return e
+            if sticky_blocks(self.uid, sparent, snode) or \
+               sticky_blocks(self.uid, dparent, dnode):
+                return E_PERM
+            self.t.nodes[src], self.t.nodes[dst] = dnode, snode
+            # Move descendant keys for directories under both names. Do the
+            # two swaps through a temporary namespace so source and target
+            # subtrees cannot overwrite each other mid-swap.
+            spfx, dpfx = src.rstrip("/") + "/", dst.rstrip("/") + "/"
+            ssub = {k: self.t.nodes.pop(k) for k in
+                    [k for k in list(self.t.nodes) if k.startswith(spfx)]}
+            dsub = {k: self.t.nodes.pop(k) for k in
+                    [k for k in list(self.t.nodes) if k.startswith(dpfx)]}
+            for k, v in ssub.items():
+                self.t.nodes[dpfx + k[len(spfx):]] = v
+            for k, v in dsub.items():
+                self.t.nodes[spfx + k[len(dpfx):]] = v
+            self.crash.note_rename(src, dst)
+            self.crash.touch(self.t.parent_of(src))
+            self.crash.touch(self.t.parent_of(dst))
+            return E_OK
         src = self.t.final_path(old)
         e, snode, src = self._lookup(src)
         if e:

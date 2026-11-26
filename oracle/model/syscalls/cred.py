@@ -14,6 +14,15 @@ class _CredOps:
         want = (self._int(self._a(sc, 0)), self._int(self._a(sc, 1)),
                 self._int(self._a(sc, 2)))
         return self._setres_perm(want, 1)
+    def sc_setreuid(self, sc):
+        # -1 means "leave this id alone". The values are uid_t/gid_t (u32),
+        # not i32: a high id such as 2508031800 is a legitimate value.
+        r, e = (self._int(self._a(sc, 0)), self._int(self._a(sc, 1)))
+        return self._setres_perm((r, e, -1), 0)
+
+    def sc_setregid(self, sc):
+        r, e = (self._int(self._a(sc, 0)), self._int(self._a(sc, 1)))
+        return self._setres_perm((r, e, -1), 1)
     def _setres_perm(self, want, which):
         cur = list(self.ids if which == 0 else self.gids)
         # CAP_SETUID/CAP_SETGID is retained while *any* of the real, effective
