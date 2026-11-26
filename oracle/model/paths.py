@@ -37,3 +37,25 @@ def canon(p: str) -> str:
     return "/".join(out)
 
 
+def join(base: str, path: str) -> str:
+    """A base directory and a path, joined without collapsing a '..'.
+
+    `canon` collapses '..' lexically, which is right for a path whose
+    components are all ordinary names -- but a '..' that follows a
+    symlink applies to the directory the symlink named, not to the
+    component before it. Collapsing it here would answer the question
+    before the symlink has been followed.
+
+    So the '..' is kept and the resolution is left to the walk that
+    follows symlinks. Measured on Linux 5.15, with `d1/link -> d2/sub`:
+
+        mkdirat(rfd, "d1/link/../b") -> 0, creates d2/b
+
+    The lexical collapse made it d1/b.
+    """
+    parts = [c for c in norm(path).split("/") if c and c != "."]
+    out = [c for c in base.split("/") if c and c != "."]
+    out.extend(parts)
+    return "/".join(out)
+
+
