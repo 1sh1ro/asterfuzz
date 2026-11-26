@@ -195,7 +195,16 @@ class ShadowReplay:
             length = self._n(self._a(sc, 1))
             if path is None or length is None:
                 return False
-            node = self.t.nodes.get(canon(path))
+            # truncate(2) follows a final symlink, so the size belongs to the
+            # target. Recording it against the link left the target stale and
+            # L3 reported a mismatch the kernel never made: with the seed's
+            # d1/link -> ../f1, truncate("d1/link", 3437) grew /f1 on the
+            # guest (debugfs confirms 16 -> 3437) while the shadow kept /f1
+            # at 16 and the two trees no longer agreed.
+            path = self._follow(path)
+            if path is None:
+                return False
+            node = self.t.nodes.get(path)
             if node is None:
                 return False
             node["size"] = length
