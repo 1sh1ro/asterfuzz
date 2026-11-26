@@ -313,12 +313,12 @@ fn main() {
              (no coverage collected, nothing kept on novelty)"
         );
     }
-    let profdata_bin = std::env::var("ASTERFUZZ_LLVM_PROFDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("/home/ubuntu/af14/llvm-profdata"));
-    let profdata_ld = std::env::var("ASTERFUZZ_LD_LIBRARY_PATH")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("/home/ubuntu/af14"));
+    // Same default as the executor's preflight (engine/src/executor.rs): the
+    // rustup toolchain that builds the kernel. A system llvm-profdata is
+    // usually older than the kernel's instrumentation and silently parses
+    // every blob to zero features.
+    let profdata_bin = std::path::PathBuf::from(crate::executor::profdata_path());
+    let profdata_ld = std::path::PathBuf::from(crate::executor::profdata_libdir());
     let mut seen_functions: HashSet<u64> = HashSet::new();
     // The feature set is what the keep rule reads (functions + bucketed
     // counters, see parse_profraw_features); the function set is kept beside it
