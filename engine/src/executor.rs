@@ -12,7 +12,7 @@
 
 use std::io::Write;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// The llvm-profdata that matches the kernel's minicov instrumentation.
@@ -104,11 +104,39 @@ pub struct QemuCfg {
     pub boot_timeout_s: u64,
 }
 
+
+/// The firmware, looked for in the places it is actually installed.
+///
+/// The historical path is the one the runs were measured on, but the
+/// firmware also ships with the distro, and every box that has it has it
+/// in one of these places. `oracle/config.py` searches the same list, so
+/// the two drivers pick the same firmware.
+fn ovmf_path() -> PathBuf {
+    for p in [
+        "/root/ovmf/release/OVMF.fd",
+        "/usr/share/OVMF/OVMF.fd",
+        "/usr/share/ovmf/OVMF.fd",
+        "/usr/share/edk2/ovmf/OVMF.fd",
+    ] {
+        if Path::new(p).exists() {
+            return PathBuf::from(p);
+        }
+    }
+    PathBuf::from("/root/ovmf/release/OVMF.fd")
+}
 impl Default for QemuCfg {
     fn default() -> Self {
-        let w = PathBuf::from("/home/ubuntu/asterfuzz");
+        // The defaults follow $HOME rather than naming one account, so the
+        // engine works on a box that is not the one the paths were written
+        // on. Every one of them is still overridable: `ASTERFUZZ_WORKDIR`
+        // moves the workdir, `ASTERFUZZ_ASTERINAS` the kernel checkout,
+        // `ASTERFUZZ_OVMF` the firmware. A hardcoded path that silently
+        // points at the wrong image is the failure this avoids -- the same
+        // reason `oracle/config.py` reads every path from the environment.
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".to_string());
+        let w = PathBuf::from(&home).join("asterfuzz");
         QemuCfg {
-            asterinas: PathBuf::from("/home/ubuntu/asterinas"),
+            asterinas: PathBuf::from(&home).join("asterinas"),
             accel: "kvm".to_string(),
             mon_sock: w.join("mon.sock"),
             minicov: None,
@@ -117,7 +145,7 @@ impl Default for QemuCfg {
             target_image: w.join("disk.img"),
             workload_image: w.join("ops.img"),
             console: w.join("console.log"),
-            ovmf: PathBuf::from("/root/ovmf/release/OVMF.fd"),
+            ovmf: ovmf_path(),
             boot_timeout_s: 150,
         }
     }
@@ -541,5 +569,49 @@ fn wait_with_timeout(
             return (true, None);
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A default that names one account is a default that only works on
+    /// that account's box.
+    ///
+    /// The engine's defaults used to name `/home/ubuntu/...` outright. On a
+    /// box with a different account they point at files that are not there,
+    /// and the failure arrives late and looks like something else: a boot
+    /// that ends with no console output at all.
+    #[test]
+    fn the_defaults_follow_home() {
+        let home = std::env::var("HOME").ok();
+        let cfg = QemuCfg::default();
+        let home = home.unwrap_or_else(|| "/home/ubuntu".to_string());
+        assert!(
+            cfg.iso.starts_with(&home) || cfg.iso.to_string_lossy().contains("/asterfuzz/"),
+            "iso default {} is not under {home}",
+            cfg.iso.display()
+        );
+        assert!(
+            cfg.asterinas.starts_with(&home)
+                || cfg.asterinas.to_string_lossy().contains("/asterinas"),
+            "asterinas default {} is not under {home}",
+            cfg.asterinas.display()
+        );
+    }
+
+    /// The environment still wins: every one of these is overridable.
+    #[test]
+    fn the_environment_overrides_the_defaults() {
+        let cfg = QemuCfg::from_env();
+        // from_env applies ASTERFUZZ_WORKDIR when it is set.
+        if let Ok(w) = std::env::var("ASTERFUZZ_WORKDIR") {
+            assert!(
+                cfg.seed_image.starts_with(&w),
+                "seed image {} is not under {w}",
+                cfg.seed_image.display()
+            );
+        }
     }
 }

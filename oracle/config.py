@@ -14,14 +14,33 @@ def _p(env: str, default) -> Path:
     return Path(os.environ.get(env, str(default)))
 
 
-ASTERINAS = _p("ASTERFUZZ_ASTERINAS", "/home/ubuntu/asterinas")
+def _first_existing(paths: list[str]) -> str:
+    """The first path that is there, or the first one if none is.
+
+    A default that names one account's home directory is a default that
+    only works on that account's box. The firmware, the kernel checkout
+    and the workdir all live in different places on different boxes, and
+    a path that is not there fails late and confusingly -- a boot that
+    ends with no console output at all.
+    """
+    for p in paths:
+        if os.path.exists(p):
+            return p
+    return paths[0]
+
+
+ASTERINAS = _p("ASTERFUZZ_ASTERINAS",
+               _first_existing(["/home/ubuntu/asterinas",
+                                str(Path.home() / "asterinas")]))
 BUILD = ASTERINAS / "test/initramfs/build"
 # The pristine ext2 fixture every round starts from, and the one the symbolic
 # model is allowed to be judged against. It used to point at
 # /home/ubuntu/hydra-asterinas/seed_ext2.img, which does not exist on this
 # box; a missing seed is not an error anyone would notice until a round came
 # back with an empty mount, which looks exactly like a filesystem bug.
-WORKDIR = _p("ASTERFUZZ_WORKDIR", "/home/ubuntu/asterfuzz")
+WORKDIR = _p("ASTERFUZZ_WORKDIR",
+             _first_existing(["/home/ubuntu/asterfuzz",
+                              str(Path.home() / "asterfuzz")]))
 _BASE_WORKDIR = WORKDIR
 FS = os.environ.get("ASTERFUZZ_FS", "ext2")
 SEED_IMAGE = _p("ASTERFUZZ_SEED_IMAGE", WORKDIR / "seed_ext2.img")
@@ -30,7 +49,15 @@ TARGET_IMAGE = WORKDIR / "disk.img"
 ISO = _p("ASTERFUZZ_ISO", WORKDIR / "asterfuzz.iso")
 KERNEL_ELF_ISO = _p("ASTERFUZZ_KERNEL_ELF",
                    ASTERINAS / "target/osdk/iso_root/boot/asterinas-osdk-bin")
-OVMF = _p("ASTERFUZZ_OVMF", "/root/ovmf/release/OVMF.fd")
+# The firmware. The historical path is the one the runs were measured on,
+# but the firmware also ships with the distro, and every box that has it
+# has it in one of these places.
+OVMF = _p("ASTERFUZZ_OVMF", _first_existing([
+    "/root/ovmf/release/OVMF.fd",
+    "/usr/share/OVMF/OVMF.fd",
+    "/usr/share/ovmf/OVMF.fd",
+    "/usr/share/edk2/ovmf/OVMF.fd",
+]))
 CONSOLE_LOG = WORKDIR / "console.log"
 # QEMU binary. A box whose distro ships an ancient qemu (RHEL 7 has 1.5.3,
 # which knows neither q35 nor kernel-irqchip and cannot boot this guest) needs
