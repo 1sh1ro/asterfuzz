@@ -234,13 +234,23 @@ class _NamespaceOps:
             return E_EXIST
         if not self._parent_writable(parent):
             return E_ACCES
+        # The S_IFMT field decides the node's type, and each type the kernel
+        # accepts has to land in the model as that type. Collapsing the
+        # remaining kinds into "file" is invisible to L2 -- the errno is E_OK
+        # either way -- but L3 compares the model's tree against the guest's
+        # listing, so a socket booked as a regular file is reported as a type
+        # mismatch on every round that creates one. `mode=0xbacccbd4` has
+        # S_IFMT 0o140000, and the guest's listing prints it as `s` (sock)
+        # while the model said file: l3-integrity-b7a8eeb1574eef12.
         if typ == 0o010000:
             self.t.nodes[p] = self.t._node("fifo", uid=self.uid, mode=mode)
-        elif typ == 0o100000:
-            self.t.nodes[p] = self.t._node("file", uid=self.uid, mode=mode)
+        elif typ == 0o140000:
+            self.t.nodes[p] = self.t._node("sock", uid=self.uid, mode=mode)
+        elif typ == 0o020000:
+            self.t.nodes[p] = self.t._node("chr", uid=self.uid, mode=mode)
+        elif typ == 0o060000:
+            self.t.nodes[p] = self.t._node("blk", uid=self.uid, mode=mode)
         else:
-            # Device nodes need CAP_MKNOD; the guest runs as root so it has
-            # them, and creating one is harmless on a scratch image.
             self.t.nodes[p] = self.t._node("file", uid=self.uid, mode=mode)
         self.crash.touch(p)
         self.crash.touch(self.t.parent_of(p))

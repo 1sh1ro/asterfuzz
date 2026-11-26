@@ -76,6 +76,22 @@ class Expected:
             return None
         return hashlib.md5(bytes(b)).hexdigest()
 
+    def digest_window(self, path: str, n: int):
+        """md5 of the first `n` bytes the file should hold, or None.
+
+        The guest digests a read's first min(ret, 256) bytes (sysexec.c
+        READ_DIGEST_MAX) and the file can be longer than that, so a full-file
+        digest is not the same claim. Comparing one against the other reports
+        every read of a file longer than 256 bytes as a mismatch even when the
+        bytes served were exactly right -- measured on the 122 campaign,
+        /d1/sub/deep: the guest's 35091066.. is md5 of the file's first 256
+        bytes and md5 of the whole 800-byte file is 8bd9030e...
+        """
+        b = self._bytes(path)
+        if b is None:
+            return None
+        return hashlib.md5(bytes(b[:n])).hexdigest()
+
 
 def buffer_of(prog, arg) -> bytes:
     """The bytes a program-side buffer argument carries, or b''.

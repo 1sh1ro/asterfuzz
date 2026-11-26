@@ -100,3 +100,37 @@ def test_without_a_post_image_there_is_no_evidence():
     r.post_image = None
     assert not o.applies(r)
     assert o.check(r) == []
+
+
+def test_a_failed_umount_is_not_judged():
+    """When the guest's own umount fails, post.img is a snapshot of a
+    filesystem that was never flushed, and every name the kernel created but
+    had not written back reads as an orphan.
+
+    Measured on the 122 campaign: 5 of 59 saved L3 cases carry
+    `umount: can't unmount /mnt: No space left on device`, and replaying
+    l3-integrity-29cfb90132f06593 shows the guest listing /d1/sub/dir while
+    both the recorded post.img and a fresh replay's post.img lack it -- and
+    host Linux running the same program does write it.
+    """
+    o = InodeAccountingOracle()
+    r = _Round({"/a": {"type": "file", "size": 9},
+                "/ghost": {"type": "file", "size": 3}}, _img())
+    assert o.applies(r)                  # the same round is judged when clean
+    r.umount_failed = True
+    assert not o.applies(r)
+
+
+def test_a_parser_tail_of_a_space_name_is_not_an_orphan():
+    """`ls -laR` prints "a b" on one line; parse_ls splits it and the tail
+    "b" arrives here as a path of its own. The image holds the real name, so
+    there is no lost inode.
+
+    Measured on the 122 campaign: l3-integrity-c4ad6a6e613dcf35 listed
+    /d1/sub/b while the image holds /d1/sub/a b.
+    """
+    o = InodeAccountingOracle()
+    post = _tpv.make_image({"a b": (1000, b""), "deep": (1000, b"x" * 800)})
+    r = _Round({"/a b": {"type": "file", "size": 0},
+                "/b": {"type": "file", "size": 0}}, post, post_image=post)
+    assert o.check(r) == []
