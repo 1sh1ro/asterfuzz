@@ -1,12 +1,12 @@
 # 判定
 
-一个缺陷类型一个 oracle。入口是 `oracle/oracle.py::check()`，它只做四件事：把 console 解析一次、构造 `Round`、按 `base.REGISTRY` 依次调用、强制「一个 dedup 键只出现一次」。
+一个缺陷类型一个 oracle。入口是 `oracle/oracle.py::check()`：它把 console 解析一次、构造 `Round`、先算出崩溃/挂死/`stop_at` 这三个跨 oracle 的事实、按 `base.REGISTRY` 依次调用、强制「一个 dedup 键只出现一次」。
 
 ```
-oracle/oracle.py     调度器（只解析 + 派发 + 去重）
+oracle/oracle.py     调度器（解析 + 预计算门控事实 + 派发 + 去重）
 oracle/base.py       Oracle 接口 + 注册表
 oracle/roundctx.py   Round：一轮的证据，只解析一次
-oracle/checks/       一个缺陷类型一个模块
+oracle/checks/       一个缺陷族一个模块（一个模块可以注册多个 oracle）
 ```
 
 | 层 | 问题 | oracle |
@@ -75,14 +75,14 @@ L2 的判据全在 `oracle/model/`，按职责分文件，`__init__.py` 只做�
 | `state.py` | `Replay`、`CrashState`、dirfd 故障 |
 | `image.py` | ext2 镜像 → `Tree`，以及参数适配 |
 | `shadow.py` | 分歧后用内核自己的回答重建树 |
-| `syscalls/` | 按系统调用族拆分的处理器（namespace / fd / io / meta / xattr / watch / mount / cred / sync），`SysReplay` 由这些 mixin 组装 |
+| `syscalls/` | 按系统调用族拆分的处理器（namespace / fd / io / meta / xattr / watch / mount / cred / sync / legacy），`SysReplay` 由这些 mixin 组装 |
 | `syscalls/base.py` | 描述符表、参数强制、路径解析、回放驱动 |
 
 拆分是纯搬移：测试在拆分前后一致通过；处理器仍由 `getattr(self, "sc_"+name)` 派发，因此能力检测改为 `hasattr`（处理器分布在 mixin 里）。
 
 ## 运行时的 oracle 状态
 
-注册表里是 12 个 oracle。`python -m oracle.main oracles` 不需要镜像或启动，直接列出每个
+注册表里是 12 个 oracle。`python -m runner.main oracles` 不需要镜像或启动，直接列出每个
 oracle 的 name / layer / gate。
 
 每轮 `check()` 返回的 `oracles` 里，每个**已注册** oracle 都有一行
@@ -99,15 +99,17 @@ oracle 的 name / layer / gate。
 
 签名由 `panic_signature()` 生成：**文件 + 错误类别**（`divide-by-zero`、`unwrap-none`、`index-oob` 等），丢弃行号。上游把 `parse_gpt` 往下挪几行而不修任何 bug，按行号的基线就会把每个用例同时报成新增和消失。行号仍作为 `panic_at` 记录在结果里，供人查看。
 
-签名表分四类：
+签名按产生者分组；Linux 专属的写法没有对应生产者，已删除：
 
-| 类别 | 例子 |
+| 产生者 | 签名 |
 |---|---|
-| Asterinas panic 打印器 | `Uncaught panic`、`Kernel panic`、`not yet implemented`、`attempt to divide by zero`、`Triple fault` |
-| 分配器失败 | `Failed to allocate`、`Heap allocation error`、`out of memory`、`NoMemory` |
-| Rust 裸 panic | `panicked at`、`thread panicked` |
-| CPU 异常 / 内核 BUG | 双/页/通用保护故障、`invalid opcode`、`kernel BUG at` |
-| sanitizer | `AddressSanitizer`、`KASAN:` |
+| Asterinas panic 打印器 | `Uncaught panic`、`not yet implemented`、`attempt to divide by zero` |
+| rustc 生成的 panic 消息 | `panicked at`、`thread panicked` |
+| 分配器失败 | `Failed to allocate`、`Heap allocation error`、`out of memory`、`OutOfMemory`、`NoMemory` |
+| 启动级失败 | `Triple fault`、`unhandled signal`、`RUST_BACKTRACE` |
+| CPU 异常（`FAULT_PATTERNS`） | 双/页/通用保护故障、`invalid opcode` |
+
+`Kernel panic`、`AddressSanitizer`、`KASAN:`、`kernel BUG at` 这类 Linux 措辞不再匹配：Asterinas 是 no_std Rust，没有对应的 panic 宏，`osdk` 也没有 sanitizer 选项；留着它们只会让六个永远匹配不到的签名看起来像覆盖。
 
 CPU 异常用正则锚定（`EXCEPTION:\s*Page Fault`）而不是裸子串：`page fault` 是 fuzzer 自己造的文件名的一部分，裸匹配会把一行 `ls` 输出判成 crash。
 
@@ -129,7 +131,7 @@ L2 只在 `strict_image` 为真时运行：镜像由模型完整解析，模型�
 
 ## L3 持久与完整性
 
-六个互不依赖的检查，按证据来源分两类。
+五个互不依赖的检查，按证据来源分两类。
 
 **不查模型，任何镜像上都成立：**
 

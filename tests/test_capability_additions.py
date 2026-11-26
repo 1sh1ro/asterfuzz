@@ -8,7 +8,7 @@ path is reported.
 import random
 
 from oracle import syscalls as S
-from oracle.generator import Generator
+from runner.generator import Generator
 from oracle.model import (E_NOENT, E_NXIO, E_OK, RENAME_EXCHANGE, Tree,
                           replay)
 from oracle.program import Arg, Program, Syscall

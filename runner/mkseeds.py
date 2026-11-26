@@ -1,9 +1,6 @@
 """Build a seed corpus of syscall programs against a *specific* image.
 
-    python3 -m oracle.mkseeds <image> <outdir> [count] [ops] [rng_seed]
-
-(On the development server the package is still called `asterfuzz`, so the same
-command there is `python3 -m asterfuzz.mkseeds`.)
+    python3 -m runner.mkseeds <image> <outdir> [count] [ops] [rng_seed]
 
 The engine's `-seeds` directory has to agree with the image the run
 mounts, and nothing used to enforce that. The corpus that shipped with the
@@ -22,9 +19,9 @@ import random
 import sys
 from pathlib import Path
 
-from . import fs as fs_mod
+from oracle import fs as fs_mod
 from . import generator as gen_mod
-from .program import FO_DIR, FO_FILE, FO_FIFO, FO_SYMLINK, serialize
+from oracle.program import FO_DIR, FO_FILE, FO_FIFO, FO_SYMLINK, serialize
 
 
 def main(argv):
