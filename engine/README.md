@@ -422,6 +422,39 @@ own batch mode reaches a similar rate (8 programs: 8.29 s batched against
 [../docs/SNAPSHOT.md](../docs/SNAPSHOT.md) for why the two are not
 interchangeable.
 
+On `172.28.102.14` (QEMU 8.2.2, KVM, 64 cores), a round's phases:
+
+```
+[afl] round: stop=0.001 loadvm=0.264 write=0.015 guest=0.565 export=0.009
+```
+
+| | time |
+|---|---|
+| cold boot to `[FDONE]` | ~4.74 s |
+| a snapshot round | **0.83 s** |
+| with minicov on | ~2.0 s (the extra ~1.2 s is reading a 14 MB blob back) |
+
+`ASTERFUZZ_TRACE_ROUND=1` prints those phases per round.
+
+### Throughput comes from parallelism, not from a fast round
+
+A 0.8 s round is not fast on its own. syzkaller's throughput comes from many
+parallel workers, not from a fast single round. Measured on the 64-core KVM
+box, running independent engines side by side:
+
+| workers | executions | wall | throughput |
+|---|---|---|---|
+| 8 | 504 | 81 s | 6.2 exec/s |
+| 24 | 1512 | 156 s | 9.7 exec/s |
+| 48 | 3024 | 261 s | **11.6 exec/s** |
+
+At 48 workers the load average is 72 on 64 cores, so ~12 exec/s is about
+where this machine saturates. Those numbers are blind (minicov off), so they
+are throughput and not coverage growth.
+
+The engine itself has no worker scheduler yet — the parallel numbers above
+come from running several engine processes, not from the engine.
+
 ### When the guest dies
 
 A kernel panic ends the guest, and an in-place `loadvm` cannot bring it
