@@ -388,6 +388,9 @@ impl QemuExec {
         snap: &mut SnapshotExec,
         input: &SysInput,
     ) -> Result<RunResult, String> {
+        // A coverage run has to wait for the kernel's coverage marker,
+        // which the kernel prints after the guest's `[FDONE]`.
+        snap.expect_coverage = self.cfg.minicov.is_some();
         let r = snap.run_round(&input.prog.serialize())?;
         self.boots += 1;
         let minicov_blob = self.dump_minicov_live(snap);
@@ -608,7 +611,27 @@ fn monitor_memsave_live(
     let cmd = format!("memsave {vaddr} {len} \"{}\"\n", out.display());
     stream.write_all(cmd.as_bytes())?;
     stream.flush()?;
-    std::thread::sleep(std::time::Duration::from_millis(800));
+
+    // The dump is synchronous, so the file is complete once QEMU has
+    // written it -- but "once QEMU has written it" is not "after a fixed
+    // delay". The blob is ~14 MB, and on a loaded machine the write takes
+    // well over a second; a fixed sleep followed by a size check threw the
+    // blob away because it was still short. The caller verifies the size
+    // anyway, so the wait is on the file itself.
+    let deadline = Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let size = std::fs::metadata(out).map(|m| m.len() as usize).unwrap_or(0);
+        if size >= len {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("memsave wrote {size} of {len} bytes"),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 
     Ok(())
 }
@@ -642,6 +665,7 @@ fn monitor_memsave(
     let cmd = format!("memsave {vaddr} {len} \"{}\"\n", out.display());
     stream.write_all(cmd.as_bytes())?;
     stream.flush()?;
+
     std::thread::sleep(std::time::Duration::from_millis(800));
 
     stream.write_all(b"quit\n")?;

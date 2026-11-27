@@ -256,6 +256,13 @@ pub struct SnapshotExec {
     ready: bool,
     /// How far into the console file the current round starts.
     round_offset: u64,
+    /// Whether the round has to wait for the kernel's coverage marker.
+    ///
+    /// The kernel prints `#### Coverage: <ptr> <len>` *after* the guest's
+    /// `[FDONE]`, on its way out. A round that stopped at `[FDONE]` and
+    /// read the console there would never see the marker, so the blob
+    /// could never be read back and every round would be a miss.
+    pub expect_coverage: bool,
 }
 
 impl SnapshotExec {
@@ -282,6 +289,7 @@ impl SnapshotExec {
             post_image: console.with_file_name("snapshot_post.img").to_path_buf(),
             child: None,
             ready: false,
+            expect_coverage: false,
             round_offset: 0,
         }
     }
@@ -485,10 +493,14 @@ impl SnapshotExec {
         // Restore. The guest may have powered off (the init script ends
         // with `poweroff -f`), and `loadvm` brings it back from that state
         // just as well as from a running one.
+        let t_stop = Instant::now();
         mon.hmp("stop")
             .map_err(|e| format!("monitor stop: {e}"))?;
+        let t_stop = t_stop.elapsed().as_secs_f64();
+        let t_load = Instant::now();
         mon.hmp(&format!("loadvm {}", self.snap_tag))
             .map_err(|e| format!("monitor loadvm: {e}"))?;
+        let t_load = t_load.elapsed().as_secs_f64();
 
         // The workload disk is read-only to the guest, so the host owns its
         // contents.
@@ -504,7 +516,9 @@ impl SnapshotExec {
         // QEMU reading the *previous* contents. The symptom is a guest
         // that reports "parse var-value" errors on a program that is
         // perfectly well formed -- it is reading the placeholder.
+        let t_write = Instant::now();
         write_workload(&self.workload_disk, workload)?;
+        let t_write = t_write.elapsed().as_secs_f64();
 
         // The round's console starts where the last one ended.
         self.round_offset = self.console_size();
@@ -518,7 +532,12 @@ impl SnapshotExec {
         loop {
             let text = String::from_utf8_lossy(&self.round_bytes()).to_string();
             if text.contains("[FDONE]") {
-                break;
+                // The kernel prints the coverage marker *after* `[FDONE]`,
+                // on its way out. A coverage run has to wait for it, or
+                // the blob is never announced and never read back.
+                if !self.expect_coverage || text.contains("#### Coverage:") {
+                    break;
+                }
             }
             if Instant::now() >= deadline {
                 timed_out = true;
@@ -532,8 +551,17 @@ impl SnapshotExec {
         // The post-program filesystem, before the next round rewinds it.
         // A round that crashed the guest has no post state worth reading,
         // and the export of a broken disk is no better.
+        let t_export = Instant::now();
         if !timed_out && !text.trim().is_empty() {
             let _ = self.export_post_image();
+        }
+        let t_export = t_export.elapsed().as_secs_f64();
+
+        if std::env::var("ASTERFUZZ_TRACE_ROUND").is_ok() {
+            eprintln!(
+                "[afl] round: stop={t_stop:.3} loadvm={t_load:.3} write={t_write:.3} \
+                 guest={dur:.3} export={t_export:.3}",
+            );
         }
 
         Ok(SnapRun {
