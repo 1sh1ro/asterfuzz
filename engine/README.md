@@ -571,3 +571,7 @@ recovery point that finds the guest gone knows the guest died since the
 last round. A flag recording whether the last round already reported a
 death keeps the same death from being counted twice.
 
+`seed_deaths` and `baseline_deaths` count the deaths a round observed.
+`deaths` is the total, so the difference between it and the two phase
+counters is the number of deaths that happened between rounds.
+

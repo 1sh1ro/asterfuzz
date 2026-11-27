@@ -418,19 +418,20 @@ KVM 上实测：在 baseline 阶段把 guest 的 QEMU 从外面杀掉，引擎�
 [afl] recovering the guest: relaunching with -loadvm
 ...
 [afl] it22 ... it23 ... it24
-[afl] done: boots=63 corpus=50 distinct_findings=5 functions_covered=37740
-           fuzzer_added=1191 features_covered=53428 fuzzer_added_features=4493
-           filtered_total=36394 baseline=36549 baseline_features=48935
+[afl] done: boots=63 corpus=51 distinct_findings=5 functions_covered=37737
+           fuzzer_added=1186 features_covered=53497 fuzzer_added_features=4488
+           filtered_total=36395 baseline=36551 baseline_features=49009
            coverage_dumps=62/63 hangs=0 deaths=1 seed_deaths=0
-           baseline_deaths=1 recoveries=1
+           baseline_deaths=0 recoveries=1
 ```
 
-`recoveries=1` 是一次真的恢复；轮次从被打断的地方一路跑到 it24，campaign
-没有因为 guest 死掉而中断。`coverage_dumps=62/63` 里少的那个是死掉的那一轮
-——它没有 blob 可读，这也是对的。
+`recoveries=1` 是一次真的恢复，`deaths=1` 是对应的那次死亡，两个数对得上。
+轮次从被打断的地方一路跑到 it24，campaign 没有因为 guest 死掉而中断。
+`coverage_dumps=62/63` 里少的那个是死掉的那一轮——它没有 blob 可读，这也是对的。
 
-`seed_deaths` 和 `baseline_deaths` 是分段计数，`deaths` 是它们的和加上
-mutation 阶段和轮次之间的死亡。
+`seed_deaths` 和 `baseline_deaths` 是**被某一轮观察到**的分段计数；`deaths` 是
+总数，多出来的那部分（这里是 1）是在两轮之间观察到的死亡——没有任何一轮看到
+它，只有恢复点看到。
 
 ### 内存
 
