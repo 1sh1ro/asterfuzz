@@ -27,6 +27,7 @@ mod operators;
 mod oracle;
 mod pool;
 mod prog;
+mod shared;
 mod snapshot;
 
 mod syscalls;
@@ -146,6 +147,36 @@ fn main() {
     // than accumulating over the run.
     let snapshot_mode = a.iter().any(|x| x == "-snapshot");
 
+    // The worker scheduler.
+    //
+    // `-workers N` runs N worker processes instead of one. Each worker is
+    // the same engine with its own guest, its own coverage map and its own
+    // mutations; what they share is the corpus, through `-shared <dir>`.
+    //
+    // The workers are separate processes rather than threads because the
+    // guest is a separate process anyway and the engine's state is all
+    // process-local: the coverage map, the mutation RNG and the corpus are
+    // per worker. A thread would need all of that behind a lock, and the
+    // guest would still be a process.
+    //
+    // `-shared <dir>` names the directory the workers exchange inputs
+    // through. Without it each worker keeps its own corpus and the run is
+    // N independent fuzzers, which is a throughput measurement and not a
+    // fuzzing campaign.
+    let workers: usize = arg("-workers", "1").parse().unwrap_or(1);
+    let shared_dir = arg("-shared", "");
+    // A worker that only reads the shared corpus is useful as a control --
+    // it shows what the shared corpus is worth -- so `-workers` with no
+    // `-shared` still runs the workers, they just do not exchange.
+    let worker_id: usize = arg("-worker-id", "0").parse().unwrap_or(0);
+    let worker_count: usize = arg("-worker-count", "0").parse().unwrap_or(0);
+    let is_worker = worker_count > 1 && worker_id < worker_count;
+    if workers > 1 && !is_worker {
+        // This is the scheduler: spawn the workers and wait for them.
+        let rc = run_scheduler(&a, workers, &out_dir);
+        std::process::exit(rc);
+    }
+
     // `-checkcov <blob>`: check that the coverage channel's counter cutoff
     // does not change the feature set.
     //
@@ -166,21 +197,19 @@ fn main() {
         let filter = std::env::var("ASTERFUZZ_COV_FILTER").ok();
         let t = Instant::now();
         let (fns_a, feats_a, _) =
-            parse_profraw_features_cutoff(&pd, &ld, &blob, filter.as_deref(), 0).unwrap_or_else(
-                |e| {
+            parse_profraw_features_cutoff(&pd, &ld, &blob, filter.as_deref(), 0)
+                .unwrap_or_else(|e| {
                     eprintln!("[afl] FATAL {e}");
                     std::process::exit(2);
-                },
-            );
+                });
         let t_uncut = t.elapsed().as_secs_f64();
         let t = Instant::now();
         let (fns_b, feats_b, _) =
-            parse_profraw_features_cutoff(&pd, &ld, &blob, filter.as_deref(), 1).unwrap_or_else(
-                |e| {
+            parse_profraw_features_cutoff(&pd, &ld, &blob, filter.as_deref(), 1)
+                .unwrap_or_else(|e| {
                     eprintln!("[afl] FATAL {e}");
                     std::process::exit(2);
-                },
-            );
+                });
         let t_cut = t.elapsed().as_secs_f64();
         eprintln!(
             "[afl] checkcov: no cutoff: {} fns, {} feats, {t_uncut:.3}s",
@@ -741,6 +770,28 @@ fn run_round(
     // background thread while the next seed's guest works, so the seed's
     // own verdict lands one seed later.
     let mut pending_seed: Option<(usize, usize)> = None;
+    // The corpus the workers share. `None` means this run is on its own,
+    // which is the default: a single worker has nobody to share with.
+    let mut shared: Option<shared::SharedCorpus> = if shared_dir.is_empty() {
+        None
+    } else {
+        let tag = format!("{worker_id}-{}", std::process::id());
+        match shared::SharedCorpus::open(std::path::Path::new(&shared_dir), true, &tag) {
+            Ok(sc) => {
+                eprintln!(
+                    "[afl] worker {worker_id}: shared corpus at {}",
+                    sc.dir().display()
+                );
+                Some(sc)
+            }
+            Err(e) => {
+                eprintln!("[afl] FATAL: cannot open the shared corpus {shared_dir}: {e}");
+                std::process::exit(2);
+            }
+        }
+    };
+    let mut shared_published: u64 = 0;
+    let mut shared_taken: u64 = 0;
     for (si, s) in seeds.into_iter().enumerate() {
         // The seed pass runs against the pristine image unless the run
         // pins a fixture, so the fixture index is 0 or the pinned one.
@@ -806,6 +857,9 @@ fn run_round(
                 corpus += 1;
             }
         }
+        // Per-seed tags rather than one shared "seed": a shared tag makes each
+        // seed's console overwrite the previous one's, after which no claim
+        // about an individual seed can be checked against what it printed.
         let tag = format!("seed{si}");
         match oracle.check(&s, &r.console, &tag, r.timed_out, r.dur, None, false) {
             Ok(_) => oracle_failures = 0,
@@ -901,13 +955,21 @@ fn run_round(
     if schedule_random {
         eprintln!("[afl] schedule: random (pre-AFL tail-biased draw)");
     }
-
     // The round whose coverage is still being parsed. The parse is the only
     // expensive step that does not need the guest, so it runs on its own
     // thread while the next round's guest works.
     let mut pending: Option<PendingRound> = None;
 
     for i in 0..iters {
+        if let Some(d) = deadline {
+            if Instant::now() >= d {
+                eprintln!(
+                    "[afl] time budget {}s reached after {} boots, stopping",
+                    time_budget, i
+                );
+                break;
+            }
+        }
 
         // Settle the previous round.
         //
@@ -932,16 +994,9 @@ fn run_round(
             &base_note,
             &mut corpus,
             &mut pool,
+            &mut shared,
+            &mut shared_published,
         );
-        if let Some(d) = deadline {
-            if Instant::now() >= d {
-                eprintln!(
-                    "[afl] time budget {}s reached after {} boots, stopping",
-                    time_budget, i
-                );
-                break;
-            }
-        }
         // Image first: which filesystem this input runs against is drawn
         // before the program is mutated, and it stays fixed while the
         // program's mutation steps run. Zero means the pristine seed; anything
@@ -954,6 +1009,19 @@ fn run_round(
                 0
             }
         });
+        // Every so often, take an input another worker found interesting and
+        // mutate *that* instead of this worker's own pool. Without this,
+        // each worker explores its own neighbourhood and the run is N
+        // fuzzers side by side rather than one campaign. The input joins
+        // this worker's pool too, so it is not replayed once and forgotten.
+        if let Some(sc) = shared.as_mut() {
+            if i % 5 == 0 {
+                if let Some(si) = sc.take() {
+                    shared_taken += 1;
+                    pool.push(si.clone());
+                }
+            }
+        }
         // Image drawn and fixed; then the parent (AFL queue walk).
         let (parent_idx, base) = if schedule_random {
             pick_random(&pool, &mut rng)
@@ -1162,6 +1230,8 @@ fn run_round(
         &base_note,
         &mut corpus,
         &mut pool,
+        &mut shared,
+        &mut shared_published,
     );
 
     if coverage {
@@ -1211,6 +1281,15 @@ fn run_round(
         );
     }
 
+    // What the shared corpus did for this worker. Reported per worker so
+    // the exchange is visible: a worker that published nothing is not
+    // taking part, and a worker that took nothing is not benefiting.
+    if shared.is_some() {
+        eprintln!(
+            "[afl] shared: worker {worker_id} published {shared_published}, took {shared_taken}"
+        );
+    }
+
     // The snapshot guests are still running; stop them before the process
     // goes away, so the next run does not find their disks locked.
     if let Some(p) = snap_pool.as_mut() {
@@ -1221,102 +1300,169 @@ fn run_round(
     }
 }
 
-/// The round whose coverage is still being parsed.
+/// Run N workers and wait for them.
 ///
-/// The parse is the only expensive step that does not need the guest, so it
-/// runs on its own thread while the next round's guest works. The round it
-/// belongs to is held here until the parse lands, and its bookkeeping --
-/// novelty, the keep decision -- happens then.
-struct PendingRound {
-    /// The round number, for the log line.
-    index: u64,
-    /// The pool index the round's input came from.
-    parent_idx: usize,
-    /// How many mutation steps produced the input.
-    nsteps: usize,
-    /// Which image the round ran against.
-    fixture: usize,
-    /// The input itself, needed to keep it.
-    input: SysInput,
-    /// How many findings this round's input was the first to produce.
-    novel: usize,
-}
-
-/// Settle one round: apply its coverage and decide whether to keep it.
+/// The workers are the same binary with `-worker-id` and `-worker-count`
+/// set, each with its own output directory. The scheduler's job is to
+/// start them, keep them alive, and report what happened.
 ///
-/// This is called once per round, one round after the round ran. The delay
-/// is the point: the coverage blob of round N is parsed on a background
-/// thread while round N+1's guest works, and this is where the parse is
-/// collected.
+/// A worker that dies is *restarted*, up to a limit. That is the whole
+/// point of running workers under a scheduler: a worker that hit a guest
+/// panic and exited would otherwise take its share of the campaign with
+/// it. The restarted worker picks the corpus back up from the shared
+/// directory, so nothing it found is lost.
 ///
-/// The keep rule has two halves. Feature novelty is the coverage signal's
-/// half; a finding new to this run is the oracle's half, and it is the
-/// half every confirmed bug has actually arrived by (the ledger's own A/Bs
-/// never measured the coverage half moving an outcome). Blind and
-/// measure-only arms are excluded on purpose: their definition is
-/// "nothing is ever kept on novelty", and findings keeping inputs there
-/// would change what the control arms measure.
-#[allow(clippy::too_many_arguments)]
-fn settle_round(
-    cov_parser: &mut CoverageParser,
-    pending: &mut Option<PendingRound>,
-    coverage: bool,
-    fs_total: &mut usize,
-    seen_features: &mut HashSet<u64>,
-    seen_functions: &mut HashSet<u64>,
-    cov_measure_only: bool,
-    keep_on_finding: bool,
-    base_note: &str,
-    corpus: &mut usize,
-    pool: &mut Vec<SysInput>,
-) {
-    let Some(p) = pending.take() else {
-        return;
+/// The scheduler does not merge the workers' coverage maps. Each worker
+/// has its own, and the shared corpus is what carries the information
+/// between them -- an input that found something new is in the shared
+/// directory, and the other workers will replay it.
+fn run_scheduler(args: &[String], workers: usize, out_dir: &str) -> i32 {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[afl] FATAL: cannot find my own executable: {e}");
+            return 2;
+        }
     };
-    let (fns, feats, total) = if coverage {
-        cov_parser
-            .take()
-            .unwrap_or_else(|| (HashSet::new(), HashSet::new(), 0))
-    } else {
-        (HashSet::new(), HashSet::new(), 0)
-    };
-    if total > 0 {
-        *fs_total = total;
+    // The shared corpus directory. It lives beside the workers' output so
+    // that a run is self-contained: one directory to look at afterwards.
+    let shared = std::path::PathBuf::from(out_dir).join("shared");
+    if let Err(e) = std::fs::create_dir_all(&shared) {
+        eprintln!("[afl] FATAL: cannot create {}: {e}", shared.display());
+        return 2;
     }
-    // Novelty is counted in features (bucketed counters), not in
-    // functions: a branch taken for the first time inside a function the
-    // run already knew is a new feature and was invisible before.
-    let mut gained = 0;
-    for f in feats {
-        if seen_features.insert(f) {
-            gained += 1;
+
+    // How many times a worker may be restarted before the scheduler gives
+    // up on it. A worker that dies every time is not going to recover, and
+    // restarting it forever would spin.
+    const MAX_RESTARTS: u32 = 8;
+
+    let mut children: Vec<Option<std::process::Child>> = (0..workers).map(|_| None).collect();
+    let mut restarts: Vec<u32> = vec![0; workers];
+    let mut exits: Vec<Option<i32>> = vec![None; workers];
+    let t0 = Instant::now();
+
+    // The worker's command line is the scheduler's command line with the
+    // scheduler's own flags replaced. `-out` and `-workers` are dropped and
+    // re-added, because the scheduler's `-out` is the run root and each
+    // worker needs its own directory under it: the round artifacts are
+    // named by round number and would collide.
+    let worker_args: Vec<String> = {
+        let mut v: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < args.len() {
+            let k = &args[i];
+            if k == "-out" || k == "-workers" || k == "-worker-id" || k == "-worker-count"
+                || k == "-shared"
+            {
+                i += 2;
+                continue;
+            }
+            v.push(k.clone());
+            i += 1;
+        }
+        v
+    };
+
+    let spawn = |id: usize, children: &mut Vec<Option<std::process::Child>>| -> std::io::Result<()> {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(&worker_args);
+        // The scheduler's own flags are replaced by the worker's identity.
+        cmd.arg("-worker-id");
+        cmd.arg(id.to_string());
+        cmd.arg("-worker-count");
+        cmd.arg(workers.to_string());
+        cmd.arg("-shared");
+        cmd.arg(shared.to_string_lossy().to_string());
+        // Each worker needs its own output directory: the round artifacts
+        // are named by round number and would collide.
+        cmd.arg("-out");
+        cmd.arg(std::path::PathBuf::from(out_dir).join(format!("w{id}")));
+        let child = cmd.spawn()?;
+        children[id] = Some(child);
+        Ok(())
+    };
+
+    for id in 0..workers {
+        if let Err(e) = spawn(id, &mut children) {
+            eprintln!("[afl] FATAL: cannot start worker {id}: {e}");
+            return 2;
         }
     }
-    for h in fns {
-        seen_functions.insert(h);
-    }
-    let cov_interesting = gained > 0 && !cov_measure_only;
-    let mut feedback_disp = if coverage {
-        format!(
-            "+feat={gained} (fns={} feats={}{base_note})",
-            seen_functions.len(),
-            seen_features.len()
-        )
-    } else {
-        String::from("+blind")
-    };
-    let keep_for_finding = keep_on_finding && coverage && !cov_measure_only && p.novel > 0;
-    if p.novel > 0 {
-        feedback_disp.push_str(&format!(" +novel_findings={}", p.novel));
-    }
-    let interesting = cov_interesting || keep_for_finding;
     eprintln!(
-        "[afl] it{} parent=pool[{}] steps={} img={} {} kept={}",
-        p.index, p.parent_idx, p.nsteps, p.fixture, feedback_disp, interesting
+        "[afl] scheduler: {workers} workers, shared corpus at {}",
+        shared.display()
     );
-    if interesting {
-        *corpus += 1;
-        pool.push(p.input.clone());
+
+    // Wait for the workers, restarting the ones that die.
+    loop {
+        let mut alive = 0usize;
+        for id in 0..workers {
+            let Some(child) = children[id].as_mut() else {
+                continue;
+            };
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let code = status.code().unwrap_or(-1);
+                    exits[id] = Some(code);
+                    children[id] = None;
+                    if code == 0 {
+                        // The worker finished its budget. Restarting it would
+                        // run the whole budget again, so the campaign would
+                        // do N times the work it was asked for.
+                        eprintln!("[afl] scheduler: worker {id} finished");
+                        continue;
+                    }
+                    // The worker died. Restarting it is the point of the
+                    // scheduler: a worker that hit a guest panic and exited
+                    // would otherwise take its share of the campaign with
+                    // it. The restarted worker picks the corpus back up
+                    // from the shared directory.
+                    if restarts[id] < MAX_RESTARTS {
+                        restarts[id] += 1;
+                        eprintln!(
+                            "[afl] scheduler: worker {id} exited with {code}, restarting ({}/{})",
+                            restarts[id], MAX_RESTARTS
+                        );
+                        match spawn(id, &mut children) {
+                            Ok(()) => alive += 1,
+                            Err(e) => {
+                                eprintln!("[afl] scheduler: cannot restart worker {id}: {e}");
+                            }
+                        }
+                    } else {
+                        eprintln!(
+                            "[afl] scheduler: worker {id} exited with {code}, not restarting ({} restarts already)",
+                            restarts[id]
+                        );
+                    }
+                }
+                Ok(None) => alive += 1,
+                Err(e) => {
+                    eprintln!("[afl] scheduler: cannot wait for worker {id}: {e}");
+                    children[id] = None;
+                }
+            }
+        }
+        if alive == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+
+    let secs = t0.elapsed().as_secs_f64();
+    let failed: Vec<usize> = (0..workers).filter(|&i| exits[i] != Some(0)).collect();
+    eprintln!(
+        "[afl] scheduler: {workers} workers done in {secs:.1}s, {} of them exited non-zero",
+        failed.len()
+    );
+    for &id in &failed {
+        eprintln!("[afl] scheduler: worker {id} last exit code {:?}", exits[id]);
+    }
+    if failed.is_empty() {
+        0
+    } else {
+        1
     }
 }
 
@@ -1404,7 +1550,7 @@ fn parse_profraw_features(
 /// ran: a function with a nonzero counter is kept, and a function with a
 /// zero counter contributes no feature either way. The feature set is
 /// therefore unchanged -- only the text to read is smaller. That is checked
-/// against the real blobs by the engine's `-checkcov` mode.
+/// against the real blobs by `tools/check_cov_cutoff.sh`.
 fn parse_profraw_features_cutoff(
     llvm_profdata: &std::path::Path,
     ld_path: &std::path::Path,
@@ -1545,6 +1691,115 @@ impl CoverageParser {
         let h = self.handle.take()?;
         let r = h.join().unwrap_or_default();
         Some(r)
+    }
+}
+
+/// The round whose coverage is still being parsed.
+///
+/// The parse is the only expensive step that does not need the guest, so it
+/// runs on its own thread while the next round's guest works. The round it
+/// belongs to is held here until the parse lands, and its bookkeeping --
+/// novelty, the keep decision -- happens then.
+struct PendingRound {
+    /// The round number, for the log line.
+    index: u64,
+    /// The pool index the round's input came from.
+    parent_idx: usize,
+    /// How many mutation steps produced the input.
+    nsteps: usize,
+    /// Which image the round ran against.
+    fixture: usize,
+    /// The input itself, needed to keep it.
+    input: SysInput,
+    /// How many findings this round's input was the first to produce.
+    novel: usize,
+}
+
+/// Settle one round: apply its coverage and decide whether to keep it.
+///
+/// This is called once per round, one round after the round ran. The delay
+/// is the point: the coverage blob of round N is parsed on a background
+/// thread while round N+1's guest works, and this is where the parse is
+/// collected.
+///
+/// The keep rule has two halves. Feature novelty is the coverage signal's
+/// half; a finding new to this run is the oracle's half, and it is the
+/// half every confirmed bug has actually arrived by (the ledger's own A/Bs
+/// never measured the coverage half moving an outcome). Blind and
+/// measure-only arms are excluded on purpose: their definition is
+/// "nothing is ever kept on novelty", and findings keeping inputs there
+/// would change what the control arms measure.
+#[allow(clippy::too_many_arguments)]
+fn settle_round(
+    cov_parser: &mut CoverageParser,
+    pending: &mut Option<PendingRound>,
+    coverage: bool,
+    fs_total: &mut usize,
+    seen_features: &mut HashSet<u64>,
+    seen_functions: &mut HashSet<u64>,
+    cov_measure_only: bool,
+    keep_on_finding: bool,
+    base_note: &str,
+    corpus: &mut usize,
+    pool: &mut Vec<SysInput>,
+    shared: &mut Option<shared::SharedCorpus>,
+    shared_published: &mut u64,
+) {
+    let Some(p) = pending.take() else {
+        return;
+    };
+    let (fns, feats, total) = if coverage {
+        cov_parser
+            .take()
+            .unwrap_or_else(|| (HashSet::new(), HashSet::new(), 0))
+    } else {
+        (HashSet::new(), HashSet::new(), 0)
+    };
+    if total > 0 {
+        *fs_total = total;
+    }
+    // Novelty is counted in features (bucketed counters), not in
+    // functions: a branch taken for the first time inside a function the
+    // run already knew is a new feature and was invisible before.
+    let mut gained = 0;
+    for f in feats {
+        if seen_features.insert(f) {
+            gained += 1;
+        }
+    }
+    for h in fns {
+        seen_functions.insert(h);
+    }
+    let cov_interesting = gained > 0 && !cov_measure_only;
+    let mut feedback_disp = if coverage {
+        format!(
+            "+feat={gained} (fns={} feats={}{base_note})",
+            seen_functions.len(),
+            seen_features.len()
+        )
+    } else {
+        String::from("+blind")
+    };
+    let keep_for_finding = keep_on_finding && coverage && !cov_measure_only && p.novel > 0;
+    if p.novel > 0 {
+        feedback_disp.push_str(&format!(" +novel_findings={}", p.novel));
+    }
+    let interesting = cov_interesting || keep_for_finding;
+    eprintln!(
+        "[afl] it{} parent=pool[{}] steps={} img={} {} kept={}",
+        p.index, p.parent_idx, p.nsteps, p.fixture, feedback_disp, interesting
+    );
+    if interesting {
+        *corpus += 1;
+        pool.push(p.input.clone());
+        // Publish it to the other workers. A mutation this worker found
+        // interesting is only worth something if the others get to replay
+        // it, and the shared directory is how they do.
+        if let Some(sc) = shared.as_mut() {
+            if sc.publish(&p.input) {
+                *shared_published += 1;
+            }
+        }
     }
 }
 

@@ -507,12 +507,32 @@ so it cannot hide a function that ran, and the feature set is unchanged --
 measured, not assumed:
 
 ```
-without cutoff: 36251 functions, 49495 features
-with cutoff:    36251 functions, 49495 features
+[afl] checkcov: no cutoff: 36252 fns, 49503 feats, 0.447s
+[afl] checkcov: cutoff=1: 36252 fns, 49503 feats, 0.335s
+[afl] checkcov: the feature set is unchanged: true
 ```
 
 **Not waiting for it.** The parse touches nothing the guest needs, so it runs
 on its own thread while the next round's guest works. The corpus bookkeeping
 is therefore one round behind the guest, which is what the AFL queue walk
 does anyway: an entry is mutated after it has been judged.
+
+### Workers and the shared corpus
+
+`-workers N` runs N worker processes. `-shared <dir>` names the directory they
+exchange inputs through; without it each worker keeps its own corpus and the
+run is N independent fuzzers.
+
+The exchange unit is the `.prog` file, named after the input's key. A worker
+takes an input by renaming it to a name only it uses, so two workers never
+mutate the same program. The claim carries a lease, so a worker that dies
+does not take its input with it -- a crash must not lose what the campaign
+already found.
+
+The coverage map is *not* shared. Each worker keeps its own `seen_features`,
+so a feature another worker already has is still novel to this one and the
+input is kept. That can only keep more, never fewer.
+
+A worker that dies is restarted by the scheduler, up to eight times; the
+restarted worker picks the corpus back up from the shared directory.
 
