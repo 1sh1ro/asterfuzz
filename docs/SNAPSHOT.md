@@ -400,9 +400,12 @@ guest 走到正常的 init 结束关机状态之后，恢复同样有效：三�
 ```
 
 最终报告里有一行 `deaths=` 和 `recoveries=`，两个数一起说明"死了几次"和
-"救回来几次"。
+"救回来几次"。`deaths` 是**所有阶段**的死亡总数：baseline 阶段、seed 阶段、
+mutation 阶段都算，因为计数放在 executor 里，而这三个阶段都走 executor。
+（早先只数 seed 和 mutation 两段，于是 baseline 阶段的一次死亡会报成
+`deaths=0 recoveries=1`——两个数自相矛盾，看起来像一次干净跑。）
 
-KVM 上实测：在 seed 阶段把 guest 的 QEMU 从外面杀掉，引擎发现了它、带
+KVM 上实测：在 baseline 阶段把 guest 的 QEMU 从外面杀掉，引擎发现了它、带
 `-loadvm` 重起了一个 QEMU，然后**继续跑完了剩下的轮次**：
 
 ```
@@ -413,12 +416,16 @@ KVM 上实测：在 seed 阶段把 guest 的 QEMU 从外面杀掉，引擎发现
 [afl] done: boots=63 corpus=50 distinct_findings=5 functions_covered=37740
            fuzzer_added=1191 features_covered=53428 fuzzer_added_features=4493
            filtered_total=36394 baseline=36549 baseline_features=48935
-           coverage_dumps=62/63 hangs=0 deaths=0 recoveries=1
+           coverage_dumps=62/63 hangs=0 deaths=1 seed_deaths=0
+           baseline_deaths=1 recoveries=1
 ```
 
 `recoveries=1` 是一次真的恢复；轮次从被打断的地方一路跑到 it24，campaign
 没有因为 guest 死掉而中断。`coverage_dumps=62/63` 里少的那个是死掉的那一轮
 ——它没有 blob 可读，这也是对的。
+
+`seed_deaths` 和 `baseline_deaths` 是分段计数，`deaths` 是它们的和加上
+mutation 阶段的死亡；三个数加起来等于 `deaths`。
 
 ### 内存
 

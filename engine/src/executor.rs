@@ -204,6 +204,14 @@ pub struct QemuExec {
     /// Each recovery relaunches QEMU with `-loadvm`, so the counter is the
     /// number of times the campaign paid a restart.
     pub guest_recoveries: u64,
+    /// How many rounds ended with the guest gone.
+    ///
+    /// Counted here rather than in the caller because every phase of a run
+    /// goes through this executor: the baseline phase, the seed pass and
+    /// the mutation loop. A death in the baseline phase is recovered by the
+    /// next round, so without this counter the report could say
+    /// `deaths=0 recoveries=1`, which is self-contradictory.
+    pub guest_deaths: u64,
 }
 
 impl QemuExec {
@@ -255,6 +263,7 @@ impl QemuExec {
             minicov_dumps: 0,
             minicov_misses: 0,
             guest_recoveries: 0,
+            guest_deaths: 0,
         }
     }
 
@@ -445,6 +454,12 @@ impl QemuExec {
                     );
                 }
             }
+        }
+        if r.dead {
+            // Every phase of a run goes through here, so this is the one
+            // place that sees every death: the baseline phase, the seed
+            // pass and the mutation loop alike.
+            self.guest_deaths += 1;
         }
         Ok(RunResult {
             minicov_blob,
@@ -817,5 +832,30 @@ fn wait_with_timeout(
             return (true, None);
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A run that lost a guest has to say so.
+    ///
+    /// The death counter lives on the executor because every phase of a run
+    /// goes through it: the baseline phase, the seed pass and the mutation
+    /// loop. When the counter lived in the caller, a death in the baseline
+    /// phase was counted nowhere, and the report said `deaths=0
+    /// recoveries=1` -- which is self-contradictory, and reads like a clean
+    /// run to anyone who does not check the arithmetic.
+    #[test]
+    fn the_executor_starts_with_no_deaths_and_no_recoveries() {
+        let mut cfg = QemuCfg::default();
+        // The default paths point at a real fuzzing host. The executor only
+        // reads them, but a stray minicov directory would make it look for
+        // llvm-profdata and refuse to start.
+        cfg.minicov = None;
+        let exec = QemuExec::new(cfg);
+        assert_eq!(exec.guest_deaths, 0);
+        assert_eq!(exec.guest_recoveries, 0);
     }
 }

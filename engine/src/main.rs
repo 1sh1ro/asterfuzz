@@ -497,6 +497,9 @@ fn main() {
     let mut fs_total: usize = 0;
     let mut baseline_functions: usize = 0;
     let mut baseline_features: usize = 0;
+    // Rounds whose guest died during the auto-baseline phase. That phase
+    // runs before the seed pass, so its deaths are counted nowhere else.
+    let mut baseline_deaths = 0u64;
 
     // Coverage filtering, both optional and both off by default so a run with
     // neither behaves exactly as before.
@@ -640,6 +643,9 @@ fn main() {
                 let mut feat_union: HashSet<u64> = HashSet::new();
                 let mut n_blobs = 0usize;
                 let mut fails = 0u32;
+                // Rounds whose guest died during the baseline phase are
+                // counted in `baseline_deaths` above, so that the report can
+                // account for every recovery.
                 for fx in &targets {
                     let empty = SysInput::new(prog::Prog::default());
                     let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &empty, *fx) {
@@ -657,6 +663,13 @@ fn main() {
                         }
                     };
                     fails = 0;
+                    if r.dead {
+                        // The guest died during the baseline boot. The next
+                        // round recovers it, but the baseline is then missing
+                        // this fixture's contribution, so it is said out loud.
+                        baseline_deaths += 1;
+                        eprintln!("[afl] baseline boot for fixture {fx}: the guest died");
+                    }
                     if let Some(blob) = &r.minicov_blob {
                         let (fns, feats, t) = parse_profraw_features(
                             &profdata_bin,
@@ -950,9 +963,10 @@ fn run_round(
 
     let t0 = Instant::now();
     let mut hangs = 0u64;
-    // Rounds whose guest died. A death is not a hang: the guest is gone
-    // rather than stuck, and the engine recovers it.
-    let mut deaths = 0u64;
+    // Rounds whose guest died are counted by the executor, which sees every
+    // phase of the run: the baseline phase, the seed pass and the mutation
+    // loop. A death is not a hang: the guest is gone rather than stuck, and
+    // the engine recovers it.
     let mut keys: HashSet<u64> = HashSet::new();
     // Every seed's key, not just the first: a mutation that rebuilds a byte
     // identical copy of seed #3 passes a one-element prelude and costs a full
@@ -1096,7 +1110,6 @@ fn run_round(
             // losing the machine. This is not a hang -- the guest is gone.
             // The next round recovers it by relaunching QEMU with
             // `-loadvm`, so the campaign goes on.
-            deaths += 1;
             eprintln!("[afl] it{i}: the guest died during the round");
         }
         // The coverage of this round is parsed on a background thread while
@@ -1218,7 +1231,7 @@ fn run_round(
                     seen_functions.len(),
                     seen_features.len(),
                     hangs,
-                    deaths,
+                    exec.guest_deaths,
                     exec.minicov_dumps,
                     exec.minicov_dumps + exec.minicov_misses,
                     secs / (i + 1) as f64
@@ -1270,7 +1283,7 @@ fn run_round(
         eprintln!(
             "\n[afl] done: boots={} corpus={} distinct_findings={} functions_covered={} \
              fuzzer_added={} features_covered={} fuzzer_added_features={} filtered_total={} \
-             baseline={} baseline_features={} coverage_dumps={}/{} hangs={} deaths={} seed_deaths={} recoveries={}",
+             baseline={} baseline_features={} coverage_dumps={}/{} hangs={} deaths={} seed_deaths={} baseline_deaths={} recoveries={}",
             exec.boots,
             corpus,
             dedup.distinct(),
@@ -1284,8 +1297,9 @@ fn run_round(
             exec.minicov_dumps,
             exec.minicov_dumps + exec.minicov_misses,
             hangs,
-            deaths,
+            exec.guest_deaths,
             seed_deaths,
+            baseline_deaths,
             exec.guest_recoveries
         );
         // A run that produced no coverage at all must not report a coverage

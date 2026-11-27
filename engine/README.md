@@ -558,3 +558,10 @@ guest is gone, QEMU is relaunched with `-loadvm` and the campaign continues.
 The final report carries `deaths=` and `recoveries=` so the two can be
 compared: a death that was not recovered is a hole in the campaign.
 
+`deaths` is the total across every phase of the run -- the baseline phase,
+the seed pass and the mutation loop -- because the counter lives on the
+executor and all three phases go through it. `seed_deaths` and
+`baseline_deaths` break the total down by phase. Counting only the seed
+pass and the mutation loop would report a death in the baseline phase as
+`deaths=0 recoveries=1`, which is self-contradictory.
+
