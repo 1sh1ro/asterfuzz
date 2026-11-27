@@ -237,58 +237,59 @@ candidates=0 corpus=54050 coverage=364977 exec total=20812492 (576/min)
 
 也就是说，快的那部分已经做到了；剩下的是覆盖率传输和调度这两块工程活。
 
-### guest 死掉时
+## 覆盖率通道
 
-内核 panic 会终结 guest，就地 `loadvm` 救不回来：`system_reset` 之后就地恢复
-留下的 guest 还是死的。用 `-loadvm` 重新起一个 QEMU 可以救回来，并跑完一个
-程序，耗时约 1.21 s。
+一轮开覆盖率的成本由三块组成：`memsave` 把 blob 从 guest 内存读出来、
+`llvm-profdata` 把它变成文本、引擎把文本变成特征集。三块分别处理。
 
-所以恢复路径是"带 `-loadvm` 重起一个 QEMU 进程"，而不是就地恢复。测的是
-`system_reset` 这条路径；真正的内核 panic 走同一条路，但没单独测过。
+### 读回：0.55 s → 0.019 s
 
-guest 走到正常的 init 结束关机状态之后，恢复同样有效：三轮恢复各自约
-0.95 s 跑完。
-
-### 内存
-
-一个 1 GB guest 约占 300 MB RSS。3.7 GB 的机器大概能带四到五个快照 guest；
-三个并发的 1 GB guest 实测把机器压进了内存紧张的状态。
-
-因为一个快照钉住一个文件系统，池是**按文件系统 fixture** 分配的，不是按程序。
-轮换 fixture 的 campaign 每个 fixture 留一个常驻 guest，拿不到 guest 的
-fixture 退回冷启动。
-
-### 隔离性检查
-
-`tools/snapshot_isolation.py` 直接检查上面的性质。它启动一次 guest，快照，
-恢复 N 次，断言每一轮看到的都是干净的文件系统和干净的内存：
-
-```sh
-python3 tools/snapshot_isolation.py
-```
-
-它自己驱动 QEMU 的 `savevm`/`loadvm`，所以测的是**机制**本身，不是引擎对
-它的使用。它跑的 workload（`tools/mkisolation.py`）是一个程序：先探内存里
-上一轮留下的标记，再探文件系统里上一轮留下的目录，然后把两处痕迹都留下给
-下一轮去找。
-
-断言看的是返回值，不是标记个数：`mkdirat r=0` 说明目录不在，`mkdirat r=-17`
-（EEXIST）说明文件系统没有回滚，`openat r=-2`（ENOENT）说明内存没有回滚。
-
-### 与引擎的兼容性
-
-引擎自己的 workload 格式（`AFS1`）在只读 workload 槽里原样可用。四个引擎
-生成的 workload 在一次启动里跑完，每个都产出自己的结果：
+原来 `memsave` 之后有两个固定 sleep。实测 `memsave` 本身只要 ~0.02 s，那
+0.55 s 几乎全是 sleep。现在 monitor 命令改成**等提示符**：`stop` 之后等 HMP
+的 `(qemu)` 提示符，`memsave` 之后再等一次，然后轮询输出文件的大小直到它
+达到请求的长度。
 
 ```
-[SX 0] renameat r=-2 e=2
+[afl] cov: dump=0.019 bytes=14201032
 ```
 
-## 这个模式不做的事
+超时的时候报的是实际写进去多少字节，而不是一句"读回失败"：
 
-* **它没有省掉收尾的耗时。** 程序后的收尾是 0.4–13.9 s（取决于机器上的并发
-  负载），快照并不会缩短它。
-* **它没有白送每个程序的覆盖率。** 内核的覆盖率计数器在恢复的内存里，所以
-  某一轮的覆盖率 blob 反映的就是那一轮；把它取出来需要一次活的 monitor 读回。
-* **它没有让崩溃可以就地复现。** 崩溃复现仍然是单程序的：崩溃的程序从快照
-  重跑，而不是在恢复出来的批量里重跑。
+```
+memsave wrote 4096 of 14201032 bytes
+```
+
+### 解析：0.44 s → 0.30 s，特征集不变
+
+`llvm-profdata show --all-functions --counts` 对一个 14 MB 的 raw profile 会
+输出约 38 MB、738788 行。加上 `--value-cutoff=1` 之后输出降到约 12 MB、
+49305 个函数。
+
+cutoff 是作用在**计数值**上的，所以它不可能藏掉一个跑过的函数：计数值非零
+的函数一定留下，计数值为零的函数本来就不贡献任何特征。特征集因此完全不变
+——这一点是量出来的，不是推出来的。KVM 上同一个 blob 两种 cutoff 各跑一遍：
+
+```
+[afl] checkcov: no cutoff: 36252 fns, 49503 feats, 0.447s
+[afl] checkcov: cutoff=1: 36252 fns, 49503 feats, 0.335s
+[afl] checkcov: the feature set is unchanged: true
+```
+
+引擎的 `-checkcov <blob>` 做的就是这件事：同一个 blob 两种 cutoff 各解析一遍
+再比集合，所以这个结论可以随时拿手上的 blob 重新验。
+
+### 流水化：解析和下一轮并行
+
+剩下那 0.30 s 花在 `llvm-profdata` 读那 14 MB 上，绕不过去 —— 就算一个
+flag 都不加，它也要 0.26 s。但它**不需要 guest**。所以解析放到后台线程上，
+和下一轮的 guest 同时跑。
+
+引擎的循环因此变成三段：上一轮的解析结果在这里收，走的是上一轮 blob 的
+特征；本轮照常跑；本轮的 blob 在这一轮末尾交给后台线程。
+
+**语料的判定因此比 guest 晚一轮**。这是有意的，而且和 AFL 的队列走法一致：
+一个队列项是被判定之后才被变异的，不是判定之前。搜索本身没变，变的只是两
+半谁先跑。
+
+代价是引擎的 `seen_features` 比 guest 慢一轮。这是流水线的定义，不是 bug。
+

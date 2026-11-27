@@ -146,6 +146,69 @@ fn main() {
     // than accumulating over the run.
     let snapshot_mode = a.iter().any(|x| x == "-snapshot");
 
+    // `-checkcov <blob>`: check that the coverage channel's counter cutoff
+    // does not change the feature set.
+    //
+    // The cutoff drops the functions a round never entered, so the text
+    // `llvm-profdata` prints drops from 38 MB to 12 MB. The claim is that
+    // the features come out the same, because a function with a zero
+    // counter contributes no feature either way. This parses the same blob
+    // both ways and compares, so the claim is checked on real data rather
+    // than argued.
+    if let Some(i) = a.iter().position(|x| x == "-checkcov") {
+        let blob = a.get(i + 1).map(std::path::PathBuf::from).unwrap_or_default();
+        if blob.as_os_str().is_empty() {
+            eprintln!("[afl] FATAL -checkcov needs a blob path");
+            std::process::exit(2);
+        }
+        let pd = std::path::PathBuf::from(crate::executor::profdata_path());
+        let ld = std::path::PathBuf::from(crate::executor::profdata_libdir());
+        let filter = std::env::var("ASTERFUZZ_COV_FILTER").ok();
+        let t = Instant::now();
+        let (fns_a, feats_a, _) =
+            parse_profraw_features_cutoff(&pd, &ld, &blob, filter.as_deref(), 0).unwrap_or_else(
+                |e| {
+                    eprintln!("[afl] FATAL {e}");
+                    std::process::exit(2);
+                },
+            );
+        let t_uncut = t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let (fns_b, feats_b, _) =
+            parse_profraw_features_cutoff(&pd, &ld, &blob, filter.as_deref(), 1).unwrap_or_else(
+                |e| {
+                    eprintln!("[afl] FATAL {e}");
+                    std::process::exit(2);
+                },
+            );
+        let t_cut = t.elapsed().as_secs_f64();
+        eprintln!(
+            "[afl] checkcov: no cutoff: {} fns, {} feats, {t_uncut:.3}s",
+            fns_a.len(),
+            feats_a.len()
+        );
+        eprintln!(
+            "[afl] checkcov: cutoff=1: {} fns, {} feats, {t_cut:.3}s",
+            fns_b.len(),
+            feats_b.len()
+        );
+        let same = fns_a == fns_b && feats_a == feats_b;
+        eprintln!("[afl] checkcov: the feature set is unchanged: {same}");
+        if !same {
+            eprintln!(
+                "[afl] checkcov: only without the cutoff: {} fns, {} feats",
+                fns_a.difference(&fns_b).count(),
+                feats_a.difference(&feats_b).count()
+            );
+            eprintln!(
+                "[afl] checkcov: only with the cutoff:    {} fns, {} feats",
+                fns_b.difference(&fns_a).count(),
+                feats_b.difference(&feats_a).count()
+            );
+        }
+        std::process::exit(if same { 0 } else { 1 });
+    }
+
     let table = match SysTable::load(&table_path) {
         Ok(t) => {
             eprintln!("[afl] syscall table: {} templates", t.tmpls.len());
@@ -671,6 +734,13 @@ fn run_round(
     let mut pool: Vec<SysInput> = Vec::new();
     let mut launch_failures = 0u32;
     let mut oracle_failures = 0u32;
+    // The background coverage parser. One blob is in flight at a time: the
+    // parse of round N overlaps the guest of round N+1.
+    let mut cov_parser = CoverageParser::new();
+    // The seed whose coverage is still being parsed. The parse runs on a
+    // background thread while the next seed's guest works, so the seed's
+    // own verdict lands one seed later.
+    let mut pending_seed: Option<(usize, usize)> = None;
     for (si, s) in seeds.into_iter().enumerate() {
         // The seed pass runs against the pristine image unless the run
         // pins a fixture, so the fixture index is 0 or the pinned one.
@@ -692,10 +762,17 @@ fn run_round(
             }
         };
         launch_failures = 0;
-        let (interesting, feedback_disp) = if coverage {
-            let (fns, feats, total) = if let Some(blob) = &r.minicov_blob {
-                parse_profraw_features(&profdata_bin, &profdata_ld, blob, cov_filter.as_deref())
-                    .unwrap_or_default()
+        // The previous seed's coverage was parsed on a background thread
+        // while this seed's guest ran, so it is ready now.
+        //
+        // The seed's own verdict lands one seed later, which is the same
+        // arrangement the mutation loop uses: the input is judged, then it
+        // is kept, and the judging happens as soon as the parse is done.
+        if let Some((psi, pops)) = pending_seed.take() {
+            let (fns, feats, total) = if coverage {
+                cov_parser
+                    .take()
+                    .unwrap_or_else(|| (HashSet::new(), HashSet::new(), 0))
             } else {
                 (HashSet::new(), HashSet::new(), 0)
             };
@@ -715,21 +792,20 @@ fn run_round(
                 seen_functions.insert(h);
             }
             let is_int = gained > 0 && !cov_measure_only;
-            (
-                is_int,
+            let feedback_disp = if coverage {
                 format!(
                     "+feat={gained} (fns={} feats={}{base_note})",
                     seen_functions.len(),
                     seen_features.len()
-                ),
-            )
-        } else {
-            // Blind run: nothing measured, nothing kept.
-            (false, String::from("+blind"))
-        };
-        // Per-seed tags rather than one shared "seed": a shared tag makes each
-        // seed's console overwrite the previous one's, after which no claim
-        // about an individual seed can be checked against what it printed.
+                )
+            } else {
+                String::from("+blind")
+            };
+            eprintln!("[afl] seed{psi} ops={pops} {feedback_disp} kept={is_int}");
+            if is_int {
+                corpus += 1;
+            }
+        }
         let tag = format!("seed{si}");
         match oracle.check(&s, &r.console, &tag, r.timed_out, r.dur, None, false) {
             Ok(_) => oracle_failures = 0,
@@ -746,16 +822,52 @@ fn run_round(
                 }
             }
         }
-        eprintln!(
-            "[afl] seed{si} ops={} {} kept={}",
-            s.prog.syscalls.len(),
-            feedback_disp,
-            interesting
-        );
-        if interesting {
+        pending_seed = Some((si, s.prog.syscalls.len()));
+        pool.push(s);
+        // Hand this seed's coverage blob to the background parser. It is
+        // parsed while the next seed's guest runs.
+        if coverage {
+            if let Some(blob) = &r.minicov_blob {
+                cov_parser.start(&profdata_bin, &profdata_ld, blob, cov_filter.as_deref());
+            }
+        }
+    }
+    // The last seed's coverage was handed to the parser but no seed
+    // follows to collect it, so it is collected here.
+    if let Some((psi, pops)) = pending_seed.take() {
+        let (fns, feats, total) = if coverage {
+            cov_parser
+                .take()
+                .unwrap_or_else(|| (HashSet::new(), HashSet::new(), 0))
+        } else {
+            (HashSet::new(), HashSet::new(), 0)
+        };
+        if total > 0 {
+            fs_total = total;
+        }
+        let mut gained = 0;
+        for f in feats {
+            if seen_features.insert(f) {
+                gained += 1;
+            }
+        }
+        for h in fns {
+            seen_functions.insert(h);
+        }
+        let is_int = gained > 0 && !cov_measure_only;
+        let feedback_disp = if coverage {
+            format!(
+                "+feat={gained} (fns={} feats={}{base_note})",
+                seen_functions.len(),
+                seen_features.len()
+            )
+        } else {
+            String::from("+blind")
+        };
+        eprintln!("[afl] seed{psi} ops={pops} {feedback_disp} kept={is_int}");
+        if is_int {
             corpus += 1;
         }
-        pool.push(s);
     }
     if pool.is_empty() {
         eprintln!("[afl] FATAL: nothing to mutate");
@@ -790,7 +902,37 @@ fn run_round(
         eprintln!("[afl] schedule: random (pre-AFL tail-biased draw)");
     }
 
+    // The round whose coverage is still being parsed. The parse is the only
+    // expensive step that does not need the guest, so it runs on its own
+    // thread while the next round's guest works.
+    let mut pending: Option<PendingRound> = None;
+
     for i in 0..iters {
+
+        // Settle the previous round.
+        //
+        // The coverage parse of the previous round's blob has been running
+        // on its own thread while this round's guest was busy, so by now it
+        // is usually done. Waiting for it here is free.
+        //
+        // The bookkeeping is deliberately one round behind the guest: the
+        // input is only kept once its own coverage has been parsed. That is
+        // what the AFL queue does too -- an entry is mutated after it has
+        // been judged, not before -- so nothing about the search changes,
+        // only the order the two halves run in.
+        settle_round(
+            &mut cov_parser,
+            &mut pending,
+            coverage,
+            &mut fs_total,
+            &mut seen_features,
+            &mut seen_functions,
+            cov_measure_only,
+            keep_on_finding,
+            &base_note,
+            &mut corpus,
+            &mut pool,
+        );
         if let Some(d) = deadline {
             if Instant::now() >= d {
                 eprintln!(
@@ -866,41 +1008,9 @@ fn run_round(
         if r.timed_out {
             hangs += 1;
         }
-        let (cov_interesting, mut feedback_disp) = if coverage {
-            let (fns, feats, total) = if let Some(blob) = &r.minicov_blob {
-                parse_profraw_features(&profdata_bin, &profdata_ld, blob, cov_filter.as_deref())
-                    .unwrap_or_default()
-            } else {
-                (HashSet::new(), HashSet::new(), 0)
-            };
-            if total > 0 {
-                fs_total = total;
-            }
-            // Novelty is counted in features (bucketed counters), not in
-            // functions: a branch taken for the first time inside a function
-            // the run already knew is a new feature and was invisible before.
-            let mut gained = 0;
-            for f in feats {
-                if seen_features.insert(f) {
-                    gained += 1;
-                }
-            }
-            for h in fns {
-                seen_functions.insert(h);
-            }
-            let is_int = gained > 0 && !cov_measure_only;
-            (
-                is_int,
-                format!(
-                    "+feat={gained} (fns={} feats={}{base_note})",
-                    seen_functions.len(),
-                    seen_features.len()
-                ),
-            )
-        } else {
-            // Blind run: nothing measured, nothing kept.
-            (false, String::from("+blind"))
-        };
+        // The coverage of this round is parsed on a background thread while
+        // the next round's guest works; the bookkeeping that depends on it
+        // happens at the top of the next round.
 
         // Forensics for every executed input, kept or not: the program and the
         // console so a behaviour claim can be checked against what the guest
@@ -968,26 +1078,35 @@ fn run_round(
             )));
         }
 
-        // The keep rule. Feature novelty is the coverage signal's half; a
-        // finding new to this run is the oracle's half, and it is the half
-        // every confirmed bug has actually arrived by (the ledger's own A/Bs
-        // never measured the coverage half moving an outcome). Blind and
-        // measure-only arms are excluded on purpose: their definition is
-        // "nothing is ever kept on novelty", and findings keeping inputs
-        // there would change what the control arms measure.
-        let keep_for_finding = keep_on_finding && coverage && !cov_measure_only && novel > 0;
-        if novel > 0 {
-            feedback_disp.push_str(&format!(" +novel_findings={novel}"));
-        }
-        let interesting = cov_interesting || keep_for_finding;
-        eprintln!(
-            "[afl] it{} parent=pool[{}] steps={} img={} {} kept={}",
-            i, parent_idx, nsteps, fx, feedback_disp, interesting
-        );
+        // The keep rule is applied one round later, when this round's
+        // coverage has been parsed. What is decided here is only the
+        // finding half -- the oracle's verdict is not gated on coverage,
+        // and it is already in hand.
+        //
+        // The keep rule has two halves: feature novelty is the coverage
+        // signal's half; a finding new to this run is the oracle's half,
+        // and it is the half every confirmed bug has actually arrived by
+        // (the ledger's own A/Bs never measured the coverage half moving
+        // an outcome). Blind and measure-only arms are excluded on
+        // purpose: their definition is "nothing is ever kept on novelty",
+        // and findings keeping inputs there would change what the control
+        // arms measure.
+        pending = Some(PendingRound {
+            index: i,
+            parent_idx,
+            nsteps,
+            fixture: fx,
+            input: inp.clone(),
+            novel,
+        });
 
-        if interesting {
-            corpus += 1;
-            pool.push(inp.clone());
+        // Hand this round's coverage blob to the background parser. It is
+        // parsed while the next round's guest runs, and collected at the
+        // top of that round.
+        if coverage {
+            if let Some(blob) = &r.minicov_blob {
+                cov_parser.start(&profdata_bin, &profdata_ld, blob, cov_filter.as_deref());
+            }
         }
 
         if (i + 1) % 5 == 0 || i + 1 == iters {
@@ -1026,6 +1145,24 @@ fn run_round(
             }
         }
     }
+
+    // Settle the last round. Its coverage was handed to the background
+    // parser but there is no next round to collect it, so it is collected
+    // here. Without this the final round's coverage would never be counted
+    // and the run would report one round less coverage than it measured.
+    settle_round(
+        &mut cov_parser,
+        &mut pending,
+        coverage,
+        &mut fs_total,
+        &mut seen_features,
+        &mut seen_functions,
+        cov_measure_only,
+        keep_on_finding,
+        &base_note,
+        &mut corpus,
+        &mut pool,
+    );
 
     if coverage {
         // `functions_covered` / `features_covered` are the unions the run saw,
@@ -1081,6 +1218,105 @@ fn run_round(
     }
     for (k, v) in dedup.counts() {
         eprintln!("      {k}  x{v}");
+    }
+}
+
+/// The round whose coverage is still being parsed.
+///
+/// The parse is the only expensive step that does not need the guest, so it
+/// runs on its own thread while the next round's guest works. The round it
+/// belongs to is held here until the parse lands, and its bookkeeping --
+/// novelty, the keep decision -- happens then.
+struct PendingRound {
+    /// The round number, for the log line.
+    index: u64,
+    /// The pool index the round's input came from.
+    parent_idx: usize,
+    /// How many mutation steps produced the input.
+    nsteps: usize,
+    /// Which image the round ran against.
+    fixture: usize,
+    /// The input itself, needed to keep it.
+    input: SysInput,
+    /// How many findings this round's input was the first to produce.
+    novel: usize,
+}
+
+/// Settle one round: apply its coverage and decide whether to keep it.
+///
+/// This is called once per round, one round after the round ran. The delay
+/// is the point: the coverage blob of round N is parsed on a background
+/// thread while round N+1's guest works, and this is where the parse is
+/// collected.
+///
+/// The keep rule has two halves. Feature novelty is the coverage signal's
+/// half; a finding new to this run is the oracle's half, and it is the
+/// half every confirmed bug has actually arrived by (the ledger's own A/Bs
+/// never measured the coverage half moving an outcome). Blind and
+/// measure-only arms are excluded on purpose: their definition is
+/// "nothing is ever kept on novelty", and findings keeping inputs there
+/// would change what the control arms measure.
+#[allow(clippy::too_many_arguments)]
+fn settle_round(
+    cov_parser: &mut CoverageParser,
+    pending: &mut Option<PendingRound>,
+    coverage: bool,
+    fs_total: &mut usize,
+    seen_features: &mut HashSet<u64>,
+    seen_functions: &mut HashSet<u64>,
+    cov_measure_only: bool,
+    keep_on_finding: bool,
+    base_note: &str,
+    corpus: &mut usize,
+    pool: &mut Vec<SysInput>,
+) {
+    let Some(p) = pending.take() else {
+        return;
+    };
+    let (fns, feats, total) = if coverage {
+        cov_parser
+            .take()
+            .unwrap_or_else(|| (HashSet::new(), HashSet::new(), 0))
+    } else {
+        (HashSet::new(), HashSet::new(), 0)
+    };
+    if total > 0 {
+        *fs_total = total;
+    }
+    // Novelty is counted in features (bucketed counters), not in
+    // functions: a branch taken for the first time inside a function the
+    // run already knew is a new feature and was invisible before.
+    let mut gained = 0;
+    for f in feats {
+        if seen_features.insert(f) {
+            gained += 1;
+        }
+    }
+    for h in fns {
+        seen_functions.insert(h);
+    }
+    let cov_interesting = gained > 0 && !cov_measure_only;
+    let mut feedback_disp = if coverage {
+        format!(
+            "+feat={gained} (fns={} feats={}{base_note})",
+            seen_functions.len(),
+            seen_features.len()
+        )
+    } else {
+        String::from("+blind")
+    };
+    let keep_for_finding = keep_on_finding && coverage && !cov_measure_only && p.novel > 0;
+    if p.novel > 0 {
+        feedback_disp.push_str(&format!(" +novel_findings={}", p.novel));
+    }
+    let interesting = cov_interesting || keep_for_finding;
+    eprintln!(
+        "[afl] it{} parent=pool[{}] steps={} img={} {} kept={}",
+        p.index, p.parent_idx, p.nsteps, p.fixture, feedback_disp, interesting
+    );
+    if interesting {
+        *corpus += 1;
+        pool.push(p.input.clone());
     }
 }
 
@@ -1150,12 +1386,40 @@ fn parse_profraw_features(
     blob: &std::path::Path,
     filter: Option<&str>,
 ) -> Result<(HashSet<u64>, HashSet<u64>, usize), String> {
+    parse_profraw_features_cutoff(llvm_profdata, ld_path, blob, filter, 1)
+}
+
+/// The feature parser, with the counter cutoff as a parameter.
+///
+/// `--value-cutoff=N` drops every function whose maximum counter is below
+/// N. A function the round never entered has a zero counter, so a cutoff of
+/// 1 drops exactly those: the profile carries every function the kernel was
+/// *built* with -- 147756 of them -- while a round enters about 900.
+///
+/// Without the cutoff `llvm-profdata` prints all 147756 with their
+/// counters: 38 MB of text per round, which the parser then reads line by
+/// line. With it, 49305 functions survive and the text drops to 12 MB.
+///
+/// The cutoff is on the *counter value*, so it cannot hide a function that
+/// ran: a function with a nonzero counter is kept, and a function with a
+/// zero counter contributes no feature either way. The feature set is
+/// therefore unchanged -- only the text to read is smaller. That is checked
+/// against the real blobs by the engine's `-checkcov` mode.
+fn parse_profraw_features_cutoff(
+    llvm_profdata: &std::path::Path,
+    ld_path: &std::path::Path,
+    blob: &std::path::Path,
+    filter: Option<&str>,
+    cutoff: u32,
+) -> Result<(HashSet<u64>, HashSet<u64>, usize), String> {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     use std::io::BufRead;
 
+    let t0 = std::time::Instant::now();
     let mut cmd = Command::new(llvm_profdata);
     cmd.args(["show", "--all-functions", "--counts"])
+        .arg(format!("--value-cutoff={cutoff}"))
         .arg(blob)
         .env("LD_LIBRARY_PATH", ld_path)
         .stdout(Stdio::piped())
@@ -1217,7 +1481,71 @@ fn parse_profraw_features(
         }
     }
     let _ = child.wait();
+    if std::env::var("ASTERFUZZ_TRACE_ROUND").is_ok() {
+        eprintln!(
+            "[afl] cov: parse={:.3} fns={} feats={}",
+            t0.elapsed().as_secs_f64(),
+            functions.len(),
+            features.len()
+        );
+    }
     Ok((functions, features, matching_names.len()))
+}
+
+/// The coverage parser, run on a background thread.
+///
+/// Parsing a blob is pure computation over a file that is already on disk,
+/// and it does not touch the guest. The guest, on the other hand, is idle
+/// for the whole ~0.3s the parse takes. Running the parse on its own
+/// thread means the next round's guest work starts while the previous
+/// round's blob is still being read, so the parse costs nothing in
+/// wall-clock terms.
+///
+/// The thread is joined at the point where the result is needed, which is
+/// exactly one round later -- so the overlap is a full round.
+pub struct CoverageParser {
+    handle: Option<std::thread::JoinHandle<(HashSet<u64>, HashSet<u64>, usize)>>,
+}
+
+impl CoverageParser {
+    /// A parser with nothing in flight.
+    pub fn new() -> Self {
+        CoverageParser { handle: None }
+    }
+
+    /// Start parsing a blob in the background.
+    ///
+    /// The previous parse, if any, is dropped: it is already stale by the
+    /// time a second blob is handed over, and waiting for it would
+    /// serialize the pipeline back into one parse per round.
+    pub fn start(
+        &mut self,
+        llvm_profdata: &std::path::Path,
+        ld_path: &std::path::Path,
+        blob: &std::path::Path,
+        filter: Option<&str>,
+    ) {
+        // Drop the in-flight parse without joining it: the thread owns
+        // its own copy of the blob path and finishes on its own.
+        self.handle = None;
+        let llvm_profdata = llvm_profdata.to_path_buf();
+        let ld_path = ld_path.to_path_buf();
+        let blob_path = blob.to_path_buf();
+        let filter = filter.map(|s| s.to_string());
+        self.handle = Some(std::thread::spawn(move || {
+            parse_profraw_features(&llvm_profdata, &ld_path, &blob_path, filter.as_deref())
+                .unwrap_or_default()
+        }));
+    }
+
+    /// Wait for the parse and take its result.
+    ///
+    /// Returns `None` when there was nothing in flight.
+    pub fn take(&mut self) -> Option<(HashSet<u64>, HashSet<u64>, usize)> {
+        let h = self.handle.take()?;
+        let r = h.join().unwrap_or_default();
+        Some(r)
+    }
 }
 
 /// One coverage feature: which counter of which function, in which bucket.

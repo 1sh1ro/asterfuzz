@@ -10,7 +10,7 @@
 //!     that produced no bitmap inherits the previous run's coverage and looks
 //!     like it found something new.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -430,11 +430,16 @@ impl QemuExec {
         let _ = std::fs::create_dir_all(dir);
         let out = dir.join(format!("{}.raw", self.boots));
         let _ = std::fs::remove_file(&out);
+        let t0 = Instant::now();
         if monitor_memsave_live(snap.mon_sock(), &vaddr, len, &out).is_err() {
             return None;
         }
+        let t_dump = t0.elapsed().as_secs_f64();
         let size = std::fs::metadata(&out).map(|m| m.len() as usize).ok();
         if size == Some(len) {
+            if std::env::var("ASTERFUZZ_TRACE_ROUND").is_ok() {
+                eprintln!("[afl] cov: dump={t_dump:.3} bytes={len}");
+            }
             Some(out)
         } else {
             None
@@ -584,6 +589,73 @@ disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1 \
     }
 }
 
+/// Read the HMP monitor's output up to its next prompt.
+///
+/// The monitor echoes every character it is given and then prints a
+/// prompt, so the prompt is the acknowledgement that a command finished.
+/// Waiting on a fixed delay instead means paying that delay on every round
+/// whether or not the command needed it -- and the `stop` before a
+/// `memsave` does not need 300 ms.
+fn read_until_prompt(
+    stream: &mut UnixStream,
+    timeout: std::time::Duration,
+) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(timeout))?;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = match stream.read(&mut chunk) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the monitor closed the connection",
+                ))
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // The read timed out. If the prompt is already in the buffer
+                // the command did finish; otherwise it did not.
+                if buf.windows(6).any(|w| w == b"(qemu)") {
+                    return Ok(());
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(6).any(|w| w == b"(qemu)") {
+            return Ok(());
+        }
+    }
+}
+
+/// Connect to a monitor socket and consume the banner and the first prompt.
+fn monitor_connect(sock: &std::path::Path) -> std::io::Result<UnixStream> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let mut stream = UnixStream::connect(sock)?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
+    // The banner and the first prompt. Waiting for the prompt is how the
+    // monitor says it is ready for a command.
+    read_until_prompt(&mut stream, std::time::Duration::from_secs(10))?;
+    Ok(stream)
+}
+
+/// Send one HMP command and wait for the monitor to acknowledge it.
+fn monitor_cmd(
+    stream: &mut UnixStream,
+    cmd: &str,
+    timeout: std::time::Duration,
+) -> std::io::Result<()> {
+    stream.write_all(cmd.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+    read_until_prompt(stream, timeout)
+}
+
 /// Read the minicov blob out of a guest that is still alive.
 ///
 /// The cold-boot path asks the monitor to `quit` after the dump, because the
@@ -595,22 +667,15 @@ fn monitor_memsave_live(
     len: usize,
     out: &std::path::Path,
 ) -> std::io::Result<()> {
-    let deadline = Instant::now() + std::time::Duration::from_secs(5);
-    while !sock.exists() && Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let mut stream = UnixStream::connect(sock)?;
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
-    stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    let mut stream = monitor_connect(sock)?;
 
-    stream.write_all(b"stop\n")?;
-    stream.flush()?;
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    // The guest is left stopped for the dump, so the `stop` has to have
+    // taken effect before the memory is read. The monitor's prompt is the
+    // acknowledgement, so there is no need to guess how long that takes.
+    monitor_cmd(&mut stream, "stop", std::time::Duration::from_secs(30))?;
 
-    let cmd = format!("memsave {vaddr} {len} \"{}\"\n", out.display());
-    stream.write_all(cmd.as_bytes())?;
-    stream.flush()?;
+    let cmd = format!("memsave {vaddr} {len} \"{}\"", out.display());
+    monitor_cmd(&mut stream, &cmd, std::time::Duration::from_secs(120))?;
 
     // The dump is synchronous, so the file is complete once QEMU has
     // written it -- but "once QEMU has written it" is not "after a fixed
@@ -630,10 +695,11 @@ fn monitor_memsave_live(
                 format!("memsave wrote {size} of {len} bytes"),
             ));
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
 
     Ok(())
+
 }
 
 /// Speak three HMP commands to a QEMU monitor socket and wait for the dump.

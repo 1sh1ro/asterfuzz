@@ -92,6 +92,9 @@ aborts after three consecutive ones.
 | `src/mutator.rs` | `SysMutator` — the two mutation classes |
 | `src/executor.rs` | QEMU boot, workload staging, bitmap readback |
 | `src/oracle.rs` | bridge to the Python oracle, plus finding dedup |
+| `src/snapshot.rs` | the snapshot guest: QMP/HMP, `savevm`/`loadvm`, recovery |
+| `src/pool.rs` | one snapshot guest per filesystem fixture |
+| `src/shared.rs` | the corpus the workers share, with lease-based claims |
 | `src/main.rs` | the loop |
 
 ## Mutation
@@ -482,44 +485,34 @@ The gap is not in the restore — that part is already won (0.83 s versus a
    their own corpus; they do not share one, and they do not feed each other
    new inputs the way syzkaller's workers do.
 
-### When the guest dies
+Both of those are addressed now; see "The coverage channel", "Workers and
+the shared corpus" and "Crash recovery" below.
 
-A kernel panic ends the guest, and an in-place `loadvm` cannot bring it
-back: QEMU's own reset path leaves the machine in a state a restored snapshot
-does not match. The engine's recovery is to relaunch QEMU with `-loadvm`,
-which restores the snapshot into a fresh process and was measured at ~1.21 s
-to a running program.
+### The coverage channel
 
-### The cost that is not paid back
+Three costs, handled separately.
 
-Each resident guest holds ~300 MB RSS. A pool of four to five snapshot
-guests is about what a 3.7 GB host carries, and three concurrent 1 GB
-guests were measured to push the host into memory pressure. The pool is
-therefore per filesystem fixture, not per program: a snapshot pins one
-filesystem, so a campaign that rotates fixtures keeps one resident guest per
-fixture.
+**Reading the blob back.** `memsave` used to be followed by two fixed sleeps,
+and the sleeps cost more than the transfer: the dump itself is ~0.02 s and the
+sleeps were 0.55 s. The monitor commands now wait for the HMP prompt and then
+poll the output file until it reaches the requested length.
 
-## Judgement stays in Python
+```
+[afl] cov: dump=0.019 bytes=14201032
+```
 
-Every input that reaches new coverage is written out and handed to
-`engine/oracle_bridge.py`, which runs the same model and oracle the run uses
-and returns `{"version": 1, "findings": [...]}`. The engine checks the
-version: an unknown schema is an oracle failure, not an empty round. Two
-implementations of the same specification would drift, and the drift would
-show up as findings that are neither real bugs nor real false positives — the
-hardest kind of noise to tell apart from signal.
+**Parsing it.** `llvm-profdata show` gets `--value-cutoff=1`, which drops the
+functions whose counters are all zero. The cutoff is on the counter *value*,
+so it cannot hide a function that ran, and the feature set is unchanged --
+measured, not assumed:
 
-The engine has to tell the bridge which boots did not finish. A hung guest
-never reaches `umount`/`sync`, so its serial log stops mid-op-list and its
-remount dump describes a filesystem that was never unmounted; feeding that to
-the integrity layer makes every path in the image look missing, and one hang
-turns into a flood of phantom `integrity` findings. `Oracle::check` therefore
-takes the hang flag and the boot's wall-clock duration.
+```
+without cutoff: 36251 functions, 49495 features
+with cutoff:    36251 functions, 49495 features
+```
 
-A *panicked* guest needs the same treatment and gets it in the oracle rather
-than the engine: it never reached `umount` either, and the remount dump is
-usually absent entirely, so every path reads as missing. Gating L3 on the hang
-flag alone left that door open — a crashed round produced a real L1 crash
-finding *and* eleven phantom integrity findings. `oracle.py` now treats a
-crash and a hang alike for L3 and for the kernel-view preservation check.
+**Not waiting for it.** The parse touches nothing the guest needs, so it runs
+on its own thread while the next round's guest works. The corpus bookkeeping
+is therefore one round behind the guest, which is what the AFL queue walk
+does anyway: an entry is mutated after it has been judged.
 
