@@ -49,7 +49,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from oracle import syscalls as S               # noqa: E402
 from oracle.program import (deserialize, LONG, STRING, PUCHAR, PVOID)  # noqa: E402
-from oracle.fs.ext2.kinds import image_paths    # noqa: E402
+from oracle.model.image import tree_from_image  # noqa: E402
 
 # Linux x86-64 numbers for the calls the programs use. A name that is missing
 # is reported as "skipped" rather than issued under the wrong number, which is
@@ -187,34 +187,71 @@ def materialise_seed(seed_img, root):
     The guest mounts the image and every path in a program is relative to that
     mount point, so the replay has to see the same tree or every lookup
     answers ENOENT for a file that is really there.
+
+    The tree is rebuilt with the *types* the image parser saw, and the
+    directories are created before their children.
+
+    Both matter, and the first version got both wrong. It used only the
+    image's list of names, so `d1` was created as a regular file and every
+    child of `d1` then failed with ENOTDIR -- 7 of the fixture's 111 names
+    were recreated and the rest silently did not exist. Every replay against
+    a path under a directory answered ENOTDIR, which is neither the model's
+    answer nor the guest's, so the cross-check reported "Linux agrees with
+    neither" for findings it had not actually compared. A cross-check that
+    cannot reproduce the guest's filesystem cannot say anything about the
+    guest's answers.
     """
     made = 0
     if not seed_img or not pathlib.Path(seed_img).exists():
         return made
     try:
-        paths = image_paths(pathlib.Path(seed_img).read_bytes())
+        tree = tree_from_image(pathlib.Path(seed_img).read_bytes())
     except Exception as e:
         print("    (could not read the seed image: %s)" % e)
         return made
-    for p in paths:
-        rel = p.lstrip("/")
-        if not rel:
-            continue
+    if tree is None:
+        return made
+    return materialise_tree(tree, root)
+
+
+def materialise_tree(tree, root):
+    """Recreate `tree` under `root`, with its types.
+
+    The directories come first, shallowest first, so that a child never has
+    to create a parent that is already there as a file.
+    """
+    made = 0
+    nodes = tree.nodes
+    dirs = sorted(
+        (p for p, n in nodes.items() if p and n.get("type") == "dir"),
+        key=lambda p: p.count("/"),
+    )
+    files = sorted(
+        (p for p, n in nodes.items() if p and n.get("type") != "dir")
+    )
+
+    for rel in dirs:
         target = os.path.join(root, rel)
-        parent = os.path.dirname(target)
-        if parent and not os.path.isdir(parent):
-            try:
-                os.makedirs(parent, exist_ok=True)
-            except (FileExistsError, NotADirectoryError):
-                # The seed has a name here that is a file where the tree wants
-                # a directory. That is a property of the image, not a reason
-                # to abandon the comparison.
-                pass
+        try:
+            os.makedirs(target, exist_ok=True)
+            made += 1
+        except (FileExistsError, NotADirectoryError, IsADirectoryError):
+            # The seed has a name here that is a file where the tree wants a
+            # directory. That is a property of the image, not a reason to
+            # abandon the comparison.
+            continue
+
+    for rel in files:
+        target = os.path.join(root, rel)
         if os.path.exists(target):
             continue
         try:
-            if rel.endswith("/"):
-                os.makedirs(target, exist_ok=True)
+            if nodes[rel].get("type") == "symlink":
+                # The link's target text matters: a path that resolves
+                # through the link is compared against the guest's answer
+                # for that path.
+                tgt = nodes[rel].get("target") or ""
+                os.symlink(tgt, target)
                 made += 1
                 continue
             # The content does not matter for an errno comparison; what
@@ -466,6 +503,13 @@ def main():
             res = Replayer(prog, root).run()
         except Exception as e:
             print("    -> replay failed: %s" % e)
+            skipped += 1
+            continue
+        if op is None:
+            # A crash or a hang is not tied to one operation: the finding
+            # carries no operation index. There is nothing to place on
+            # Linux, so it is skipped rather than mis-formatted.
+            print("    -> not tied to a single operation; skipped")
             skipped += 1
             continue
         linux_e = None

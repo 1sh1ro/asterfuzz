@@ -166,3 +166,48 @@ def test_a_path_argument_is_not_confused_with_an_xattr_name():
     assert errname(22) == "EINVAL"
     assert errname(29) == "ESPIPE"
     assert errname(95) == "EOPNOTSUPP"
+
+
+def test_the_seed_tree_is_rebuilt_with_its_types():
+    """The replay has to see the guest's filesystem, or it says nothing.
+
+    The first version rebuilt the tree from the image's *list of names*,
+    which does not say which name is a directory. So `d1` was created as a
+    regular file, every child of `d1` then failed with ENOTDIR, and 7 of the
+    fixture's 111 names existed in the scratch root. Every replay against a
+    path under a directory answered ENOTDIR -- which is neither the model's
+    answer nor the guest's -- and the tool reported "Linux agrees with
+    neither" for findings it had never actually compared.
+
+    The rebuild has to use the tree with its types, and it has to create the
+    directories before their children.
+    """
+    import os
+    import shutil
+    import tempfile
+
+    from oracle.model import Tree
+    from tools.linux_crosscheck import materialise_tree
+
+    # A tree with a directory, a file inside it, and a symlink.
+    tree = Tree()
+    tree.nodes["d1"] = tree._node("dir", mode=0o755, nlink=2)
+    tree.nodes["d1/inner"] = tree._node("file", mode=0o644, uid=1000, size=4)
+    tree.nodes["d1/link"] = tree._node("symlink", mode=0o777, uid=1000,
+                                       target="inner")
+
+    root = tempfile.mkdtemp()
+    try:
+        made = materialise_tree(tree, root)
+        # The directory is a directory, not a file.
+        assert os.path.isdir(os.path.join(root, "d1")), "d1 must be a directory"
+        # The file inside it exists.
+        assert os.path.isfile(os.path.join(root, "d1", "inner")), \
+            "the child of d1 must exist"
+        # The symlink is a symlink and points where the tree says.
+        link = os.path.join(root, "d1", "link")
+        assert os.path.islink(link), "d1/link must be a symlink"
+        assert os.readlink(link) == "inner"
+        assert made == 3
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
