@@ -455,6 +455,33 @@ are throughput and not coverage growth.
 The engine itself has no worker scheduler yet — the parallel numbers above
 come from running several engine processes, not from the engine.
 
+### Against syzkaller on the same box
+
+That box already runs four syzkaller managers (`cfgA74` … `cfgD74`, 4 VMs
+each), so they are the natural reference. From the manager logs:
+
+```
+candidates=0 corpus=54050 coverage=364977 exec total=20812492 (576/min)
+```
+
+All four together are **2147 exec/min ≈ 35.8 exec/s**; a clean 60-second
+window measured **50 exec/s**.
+
+The AsterFuzz numbers above were taken while syzkaller was running on the
+same 64 cores, so they are *understated* — both were competing for CPU. The
+coverage-enabled run is the honest comparison: 16 workers did 1002 boots in
+282 s, **3.6 exec/s**, against syzkaller's ~50 exec/s in the same window.
+
+The gap is not in the restore — that part is already won (0.83 s versus a
+4.74 s cold boot). The gap is two pieces of engineering:
+
+1. **Coverage readback is expensive.** 1.2 s of the 2.0 s round is reading a
+   14 MB blob out of guest memory. syzkaller uses shared memory and
+   incremental coverage, not a whole-image dump.
+2. **The engine has no worker scheduler.** Several engine processes each run
+   their own corpus; they do not share one, and they do not feed each other
+   new inputs the way syzkaller's workers do.
+
 ### When the guest dies
 
 A kernel panic ends the guest, and an in-place `loadvm` cannot bring it
