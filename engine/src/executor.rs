@@ -212,6 +212,13 @@ pub struct QemuExec {
     /// next round, so without this counter the report could say
     /// `deaths=0 recoveries=1`, which is self-contradictory.
     pub guest_deaths: u64,
+    /// Whether the previous round ended with the guest gone.
+    ///
+    /// The guest can also die *between* rounds, after the last round
+    /// finished. That death is not observed by any round, so the recovery
+    /// site counts it. This flag is what tells the recovery site that the
+    /// death has already been counted by the round that reported it.
+    last_round_dead: bool,
 }
 
 impl QemuExec {
@@ -264,6 +271,7 @@ impl QemuExec {
             minicov_misses: 0,
             guest_recoveries: 0,
             guest_deaths: 0,
+            last_round_dead: false,
         }
     }
 
@@ -402,6 +410,11 @@ impl QemuExec {
         // Coverage stays `None` -- there is no blob, and a crash before system
         // exit has none -- so the round earns no novelty and cannot dilute the
         // corpus. The oracle judges the console and L1 does the reporting.
+        // A cold boot has no persistent guest to die: QEMU is started and
+        // stopped for this round alone. The flag is cleared so that a
+        // following snapshot round does not mistake this round's ending
+        // for a death it has already counted.
+        self.last_round_dead = false;
         Ok(RunResult {
             minicov_blob,
             console,
@@ -433,6 +446,14 @@ impl QemuExec {
         // The guest is relaunched with `-loadvm` instead, which comes back
         // at the snapshot point with the filesystem rewound.
         if !snap.is_alive() {
+            // A dead guest here means the guest died since the last round.
+            // That death was not observed by a round -- the round finished
+            // cleanly and the guest died afterwards -- so this is where it
+            // has to be counted. If the previous round did report the death
+            // itself, it has already been counted there.
+            if !self.last_round_dead {
+                self.guest_deaths += 1;
+            }
             eprintln!("[afl] recovering the guest: relaunching with -loadvm");
             snap.restart()?;
             self.guest_recoveries += 1;
@@ -461,6 +482,9 @@ impl QemuExec {
             // pass and the mutation loop alike.
             self.guest_deaths += 1;
         }
+        // Remembered so that the next round's recovery site does not count
+        // this death a second time.
+        self.last_round_dead = r.dead;
         Ok(RunResult {
             minicov_blob,
             console: r.console,

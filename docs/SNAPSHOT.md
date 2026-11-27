@@ -405,6 +405,11 @@ mutation 阶段都算，因为计数放在 executor 里，而这三个阶段都�
 （早先只数 seed 和 mutation 两段，于是 baseline 阶段的一次死亡会报成
 `deaths=0 recoveries=1`——两个数自相矛盾，看起来像一次干净跑。）
 
+guest 还可以死在**两轮之间**——上一轮正常结束了，guest 之后才死。这种死亡没
+有任何一轮观察到，所以只能在恢复点计数：恢复点看到 guest 已经不在，就说明
+上一轮之后死过一次。恢复点用一个"上一轮是否已报过死亡"的标记避免同一次死
+亡数两次。
+
 KVM 上实测：在 baseline 阶段把 guest 的 QEMU 从外面杀掉，引擎发现了它、带
 `-loadvm` 重起了一个 QEMU，然后**继续跑完了剩下的轮次**：
 
@@ -425,7 +430,7 @@ KVM 上实测：在 baseline 阶段把 guest 的 QEMU 从外面杀掉，引擎�
 ——它没有 blob 可读，这也是对的。
 
 `seed_deaths` 和 `baseline_deaths` 是分段计数，`deaths` 是它们的和加上
-mutation 阶段的死亡；三个数加起来等于 `deaths`。
+mutation 阶段和轮次之间的死亡。
 
 ### 内存
 

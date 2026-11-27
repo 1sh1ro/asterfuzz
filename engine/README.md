@@ -565,3 +565,9 @@ executor and all three phases go through it. `seed_deaths` and
 pass and the mutation loop would report a death in the baseline phase as
 `deaths=0 recoveries=1`, which is self-contradictory.
 
+The guest can also die *between* rounds, after the last round finished.
+No round observes that death, so it is counted at the recovery site: a
+recovery point that finds the guest gone knows the guest died since the
+last round. A flag recording whether the last round already reported a
+death keeps the same death from being counted twice.
+
