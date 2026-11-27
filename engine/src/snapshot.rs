@@ -263,6 +263,12 @@ pub struct SnapshotExec {
     /// read the console there would never see the marker, so the blob
     /// could never be read back and every round would be a miss.
     pub expect_coverage: bool,
+    /// The command line the guest was started with.
+    ///
+    /// Recovery needs it: a guest that died is replaced by a *new* QEMU
+    /// launched with `-loadvm`, and that QEMU has to be started with the
+    /// same devices, the same sockets and the same disks as the old one.
+    qemu_args: Vec<String>,
 }
 
 impl SnapshotExec {
@@ -291,6 +297,7 @@ impl SnapshotExec {
             ready: false,
             expect_coverage: false,
             round_offset: 0,
+            qemu_args: Vec::new(),
         }
     }
 
@@ -372,6 +379,7 @@ impl SnapshotExec {
     /// printed well before that, so stopping on it is both early enough
     /// and late enough.
     pub fn start(&mut self, qemu_args: &[String]) -> Result<(), String> {
+        self.qemu_args = qemu_args.to_vec();
         self.build_overlay()?;
         let _ = std::fs::remove_file(&self.qmp_sock);
         let _ = std::fs::remove_file(&self.console);
@@ -529,6 +537,7 @@ impl SnapshotExec {
 
         let deadline = t0 + Duration::from_secs(150);
         let mut timed_out = false;
+        let mut died = false;
         loop {
             let text = String::from_utf8_lossy(&self.round_bytes()).to_string();
             if text.contains("[FDONE]") {
@@ -538,6 +547,14 @@ impl SnapshotExec {
                 if !self.expect_coverage || text.contains("#### Coverage:") {
                     break;
                 }
+            }
+            // A guest that died mid-round -- a kernel panic -- will never
+            // reach `[FDONE]`. Waiting out the 150s timeout would report
+            // the crash as a hang, which is a different bug class and a
+            // different finding, so the death is noticed at once.
+            if !self.is_alive() {
+                died = true;
+                break;
             }
             if Instant::now() >= deadline {
                 timed_out = true;
@@ -552,7 +569,7 @@ impl SnapshotExec {
         // A round that crashed the guest has no post state worth reading,
         // and the export of a broken disk is no better.
         let t_export = Instant::now();
-        if !timed_out && !text.trim().is_empty() {
+        if !timed_out && !died && !text.trim().is_empty() {
             let _ = self.export_post_image();
         }
         let t_export = t_export.elapsed().as_secs_f64();
@@ -565,11 +582,129 @@ impl SnapshotExec {
         }
 
         Ok(SnapRun {
-            dead: text.trim().is_empty(),
+            dead: died || text.trim().is_empty(),
             console: text,
             timed_out,
             dur,
         })
+    }
+
+    /// Is the guest still alive?
+    ///
+    /// A guest that panicked, or that QEMU lost, leaves a process that has
+    /// already exited. `try_wait` reaps it without blocking, so this is
+    /// cheap enough to ask before every round.
+    ///
+    /// The answer matters because a dead guest cannot be restored *in
+    /// place*: an in-place `loadvm` after the guest died leaves a QEMU that
+    /// answers the monitor but has no machine to restore into. Recovery
+    /// means launching a *new* QEMU with `-loadvm`, which is what
+    /// `restart` does.
+    pub fn is_alive(&mut self) -> bool {
+        let Some(child) = self.child.as_mut() else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                eprintln!(
+                    "[afl] guest died: qemu exited with {}",
+                    status.code().unwrap_or(-1)
+                );
+                self.child = None;
+                self.ready = false;
+                false
+            }
+            Ok(None) => true,
+            Err(e) => {
+                eprintln!("[afl] cannot check the guest: {e}");
+                false
+            }
+        }
+    }
+
+    /// The command line the replacement guest is launched with.
+    ///
+    /// It is the original command line with `-loadvm <tag>` appended.
+    ///
+    /// `-no-shutdown` stays. The restored guest runs the same init script
+    /// as the original, and that script ends with `poweroff -f`; without
+    /// the flag QEMU would exit when the guest powers off, and the guest
+    /// would look dead at the end of every round. The flag is also what
+    /// lets the monitor stop the guest before it gets there.
+    ///
+    /// `-loadvm` is the whole point: the snapshot lives inside the qcow2
+    /// image, and a QEMU started with `-loadvm` comes up at the snapshot
+    /// point with the filesystem rewound. Without it the replacement would
+    /// boot from the ISO -- a cold boot that also throws the snapshot away.
+    pub fn restart_args(&self) -> Vec<String> {
+        let mut args: Vec<String> = self.qemu_args.clone();
+        args.push("-loadvm".to_string());
+        args.push(self.snap_tag.clone());
+        args
+    }
+    /// Bring the guest back after it died.
+    ///
+    /// The snapshot lives inside the qcow2 image, so a fresh QEMU started
+    /// with `-loadvm <tag>` comes up at the snapshot point with the
+    /// filesystem rewound. The guest does not have to boot from the ISO
+    /// again, which is the whole point: a cold boot is ~7s under TCG and
+    /// ~1.2s under KVM, while the restore is ~0.25s.
+    ///
+    /// The overlay is *not* rebuilt: it still holds the snapshot, and
+    /// rebuilding it would throw the snapshot away.
+    pub fn restart(&mut self) -> Result<(), String> {
+        // The old QEMU is gone (or wedged); make sure its sockets do not
+        // block the new one from binding them.
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.child = None;
+        self.ready = false;
+        let _ = std::fs::remove_file(&self.qmp_sock);
+        let _ = std::fs::remove_file(&self.mon_sock);
+
+        // `-loadvm` restores the machine; the snapshot point is before the
+        // init script's mount, so the guest is at the same place a fresh
+        // boot would be at when the snapshot was taken.
+        let args = self.restart_args();
+
+        let qerr = self.console.with_file_name(format!(
+            "{}.qemu_stderr.log",
+            self.console
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "snapshot".to_string())
+        ));
+        let qerr_file = std::fs::File::create(&qerr).ok();
+        let child = Command::new("qemu-system-x86_64")
+            .args(&args)
+            .stdout(Stdio::null())
+            .stderr(match qerr_file {
+                Some(f) => Stdio::from(f),
+                None => Stdio::null(),
+            })
+            .spawn()
+            .map_err(|e| format!("respawn qemu: {e}"))?;
+        self.child = Some(child);
+
+        // The restored guest is at the snapshot point, but it does not
+        // reprint the marker: the marker was printed by the *original*
+        // boot and the console file still holds it. So readiness is the
+        // QMP socket answering, not the console.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            if Monitor::connect(&self.qmp_sock).is_ok() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err("the restarted guest did not come up".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.round_offset = self.console_size();
+        self.ready = true;
+        Ok(())
     }
 
     /// The console text of the round that just ran.
@@ -754,4 +889,98 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+
+    /// A guest that died must be noticed.
+    ///
+    /// This is the detection half of crash recovery. The recovery half --
+    /// relaunching QEMU with `-loadvm` -- needs a real snapshot, so it is
+    /// measured on the KVM host; but the detection has to be right or the
+    /// recovery never runs, and that is checkable here.
+    ///
+    /// The test is not vacuous: it asks about a guest that is *alive* and
+    /// about one that has exited, and the two answers have to differ.
+    #[test]
+    fn a_dead_guest_is_noticed() {
+        let dir = std::env::temp_dir()
+            .join(format!("asterfuzz-snap-dead-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut snap = SnapshotExec::new(
+            &dir.join("base.img"),
+            &dir.join("workload"),
+            &dir.join("console"),
+            &dir.join("qmp.sock"),
+            &dir.join("mon.sock"),
+            &dir.join("fs.qcow2"),
+        );
+
+        // A guest that has not been started is not alive.
+        assert!(!snap.is_alive(), "a guest with no process is not alive");
+
+        // A guest that is running is alive.
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        snap.child = Some(child);
+        assert!(snap.is_alive(), "a running guest must be reported alive");
+
+        // A guest that has exited is not alive.
+        let mut child = snap.child.take().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        snap.child = Some(child);
+        assert!(
+            !snap.is_alive(),
+            "an exited guest must not be reported alive"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The recovery command line has to carry `-loadvm`.
+    ///
+    /// A guest that died cannot be restored in place: there is no QEMU
+    /// left to restore into. The recovery is a *new* QEMU launched with
+    /// `-loadvm`, and if that flag were missing the new QEMU would boot
+    /// from the ISO instead -- a cold boot that also throws away the
+    /// snapshot, so the run would silently lose the fast path.
+    #[test]
+    fn the_restart_command_line_restores_the_snapshot() {
+        let dir = std::env::temp_dir()
+            .join(format!("asterfuzz-snap-loadvm-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut snap = SnapshotExec::new(
+            &dir.join("base.img"),
+            &dir.join("workload"),
+            &dir.join("console"),
+            &dir.join("qmp.sock"),
+            &dir.join("mon.sock"),
+            &dir.join("fs.qcow2"),
+        );
+        let tag = snap.snap_tag.clone();
+        snap.qemu_args = vec![
+            "-no-shutdown".to_string(),
+            "-serial".to_string(),
+            "file:console".to_string(),
+        ];
+        let args = snap.restart_args();
+        assert!(
+            args.windows(2).any(|w| w[0] == "-loadvm" && w[1] == tag),
+            "the restart must restore the snapshot: {args:?}"
+        );
+        // The flag stays: the restored guest runs the same init script, and
+        // that script ends with `poweroff -f`. Without `-no-shutdown` QEMU
+        // would exit when the guest powers off and the guest would look
+        // dead at the end of every round.
+        assert!(
+            args.iter().any(|a| a == "-no-shutdown"),
+            "the restored guest needs -no-shutdown: {args:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
+

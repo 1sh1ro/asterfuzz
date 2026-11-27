@@ -792,6 +792,11 @@ fn run_round(
     };
     let mut shared_published: u64 = 0;
     let mut shared_taken: u64 = 0;
+    // Rounds whose guest died, in the seed pass. The seed pass is counted
+    // separately because it runs before the mutation loop's counter exists;
+    // a campaign that lost a guest to a panic in the seed pass is not a
+    // clean run and must say so.
+    let mut seed_deaths = 0u64;
     for (si, s) in seeds.into_iter().enumerate() {
         // The seed pass runs against the pristine image unless the run
         // pins a fixture, so the fixture index is 0 or the pinned one.
@@ -813,6 +818,13 @@ fn run_round(
             }
         };
         launch_failures = 0;
+        if r.dead {
+            // The guest died during the seed round. The next round recovers
+            // it; the count is reported so a campaign that died in the seed
+            // pass is not silently reported as a clean run.
+            seed_deaths += 1;
+            eprintln!("[afl] seed{si}: the guest died during the round");
+        }
         // The previous seed's coverage was parsed on a background thread
         // while this seed's guest ran, so it is ready now.
         //
@@ -938,6 +950,9 @@ fn run_round(
 
     let t0 = Instant::now();
     let mut hangs = 0u64;
+    // Rounds whose guest died. A death is not a hang: the guest is gone
+    // rather than stuck, and the engine recovers it.
+    let mut deaths = 0u64;
     let mut keys: HashSet<u64> = HashSet::new();
     // Every seed's key, not just the first: a mutation that rebuilds a byte
     // identical copy of seed #3 passes a one-element prelude and costs a full
@@ -1076,6 +1091,14 @@ fn run_round(
         if r.timed_out {
             hangs += 1;
         }
+        if r.dead {
+            // The guest died during the round: a kernel panic, or QEMU
+            // losing the machine. This is not a hang -- the guest is gone.
+            // The next round recovers it by relaunching QEMU with
+            // `-loadvm`, so the campaign goes on.
+            deaths += 1;
+            eprintln!("[afl] it{i}: the guest died during the round");
+        }
         // The coverage of this round is parsed on a background thread while
         // the next round's guest works; the bookkeeping that depends on it
         // happens at the top of the next round.
@@ -1186,7 +1209,7 @@ fn run_round(
                 // the same run reports funcs=N dumps=0, which is obviously
                 // broken to anyone reading the line.
                 eprintln!(
-                    "[afl] [{:>4}/{}] t={:.0}s corpus={} findings={} funcs={} feats={} hangs={} dumps={}/{} {:.1}s/exec",
+                    "[afl] [{:>4}/{}] t={:.0}s corpus={} findings={} funcs={} feats={} hangs={} deaths={} dumps={}/{} {:.1}s/exec",
                     i + 1,
                     total_disp,
                     secs,
@@ -1195,6 +1218,7 @@ fn run_round(
                     seen_functions.len(),
                     seen_features.len(),
                     hangs,
+                    deaths,
                     exec.minicov_dumps,
                     exec.minicov_dumps + exec.minicov_misses,
                     secs / (i + 1) as f64
@@ -1246,7 +1270,7 @@ fn run_round(
         eprintln!(
             "\n[afl] done: boots={} corpus={} distinct_findings={} functions_covered={} \
              fuzzer_added={} features_covered={} fuzzer_added_features={} filtered_total={} \
-             baseline={} baseline_features={} coverage_dumps={}/{}",
+             baseline={} baseline_features={} coverage_dumps={}/{} hangs={} deaths={} seed_deaths={} recoveries={}",
             exec.boots,
             corpus,
             dedup.distinct(),
@@ -1258,7 +1282,11 @@ fn run_round(
             baseline_functions,
             baseline_features,
             exec.minicov_dumps,
-            exec.minicov_dumps + exec.minicov_misses
+            exec.minicov_dumps + exec.minicov_misses,
+            hangs,
+            deaths,
+            seed_deaths,
+            exec.guest_recoveries
         );
         // A run that produced no coverage at all must not report a coverage
         // figure as if it meant something. Exiting non-zero makes it

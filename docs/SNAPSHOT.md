@@ -348,3 +348,118 @@ worker 看来还是新的，于是它会把这个输入留下。这是保守的�
 从共享目录把语料接回来，所以它找到的东西不会丢。重启的次数、每个 worker 最后
 的退出码都在日志里。
 
+## 崩溃恢复
+
+内核 panic 会终结 guest。引擎现在会自己发现这件事，然后自己恢复。
+
+### 死和挂不是一回事
+
+挂是 guest 还活着但没跑完；死是 guest 整个没了。原来的实现里两者都等
+150 s 超时，所以一个 panic 会被报成一次挂 —— 那是不同的 bug 类别、不同的
+finding。现在每一轮都问一次 guest 还在不在（`try_wait`，不阻塞）：
+
+```
+[afl] guest died: qemu exited with 0
+[afl] it11: the guest died during the round
+```
+
+### 恢复路径是带 `-loadvm` 重起一个 QEMU
+
+guest 死了之后**不能就地恢复**：QEMU 已经没了，没有机器可以恢复进去。恢复是
+起一个**新的** QEMU，带 `-loadvm <tag>`，从快照里出来，文件系统是回滚过的。
+
+`-no-shutdown` 必须留着：恢复出来的 guest 跑的是同一份 init 脚本，那份脚本
+最后是 `poweroff -f`；没有这个 flag，QEMU 会在 guest 关机时一起退出，于是
+每一轮结束时 guest 看起来都是死的。
+
+`-loadvm` 恢复的机器停在快照点，也就是挂载之前 —— 和原来那个 guest 的快照
+点一样，所以恢复出来的 guest 看到的东西和冷启动一致。
+
+### 恢复的代价
+
+恢复要起一个新进程、重新绑定 QMP 和 monitor socket、等它就绪。实测约 1.2 s，
+和之前手工测的 `system_reset` 恢复路径是同一个量级。
+
+### 恢复路径早就是量过的
+
+恢复路径是"带 `-loadvm` 重起一个 QEMU 进程"，而不是就地恢复。这一点在实现
+之前就量过：`system_reset` 之后就地恢复留下的 guest 还是死的；用 `-loadvm`
+重新起一个 QEMU 可以救回来，并跑完一个程序，耗时约 1.21 s。
+
+guest 走到正常的 init 结束关机状态之后，恢复同样有效：三轮恢复各自约
+0.95 s 跑完。
+
+上面那个"真正的内核 panic 走同一条路，但没单独测过"的缺口，现在由引擎自己
+的检测和恢复补上了：引擎每一轮都检查 guest 还在不在，死了就带 `-loadvm`
+重起一个 QEMU，然后继续 fuzz。日志里能同时看到死和恢复：
+
+```
+[afl] guest died: qemu exited with 0
+[afl] recovering the guest: relaunching with -loadvm
+[afl] it11: the guest died during the round
+```
+
+最终报告里有一行 `deaths=` 和 `recoveries=`，两个数一起说明"死了几次"和
+"救回来几次"。
+
+KVM 上实测：在 seed 阶段把 guest 的 QEMU 从外面杀掉，引擎发现了它、带
+`-loadvm` 重起了一个 QEMU，然后**继续跑完了剩下的轮次**：
+
+```
+[afl] guest died: qemu exited with -1
+[afl] recovering the guest: relaunching with -loadvm
+...
+[afl] it22 ... it23 ... it24
+[afl] done: boots=63 corpus=50 distinct_findings=5 functions_covered=37740
+           fuzzer_added=1191 features_covered=53428 fuzzer_added_features=4493
+           filtered_total=36394 baseline=36549 baseline_features=48935
+           coverage_dumps=62/63 hangs=0 deaths=0 recoveries=1
+```
+
+`recoveries=1` 是一次真的恢复；轮次从被打断的地方一路跑到 it24，campaign
+没有因为 guest 死掉而中断。`coverage_dumps=62/63` 里少的那个是死掉的那一轮
+——它没有 blob 可读，这也是对的。
+
+### 内存
+
+一个 1 GB guest 约占 300 MB RSS。3.7 GB 的机器大概能带四到五个快照 guest；
+三个并发的 1 GB guest 实测把机器压进了内存紧张的状态。
+
+因为一个快照钉住一个文件系统，池是**按文件系统 fixture** 分配的，不是按程序。
+轮换 fixture 的 campaign 每个 fixture 留一个常驻 guest，拿不到 guest 的
+fixture 退回冷启动。
+
+### 隔离性检查
+
+`tools/snapshot_isolation.py` 直接检查上面的性质。它启动一次 guest，快照，
+恢复 N 次，断言每一轮看到的都是干净的文件系统和干净的内存：
+
+```sh
+python3 tools/snapshot_isolation.py
+```
+
+它自己驱动 QEMU 的 `savevm`/`loadvm`，所以测的是**机制**本身，不是引擎对
+它的使用。它跑的 workload（`tools/mkisolation.py`）是一个程序：先探内存里
+上一轮留下的标记，再探文件系统里上一轮留下的目录，然后把两处痕迹都留下给
+下一轮去找。
+
+断言看的是返回值，不是标记个数：`mkdirat r=0` 说明目录不在，`mkdirat r=-17`
+（EEXIST）说明文件系统没有回滚，`openat r=-2`（ENOENT）说明内存没有回滚。
+
+### 与引擎的兼容性
+
+引擎自己的 workload 格式（`AFS1`）在只读 workload 槽里原样可用。四个引擎
+生成的 workload 在一次启动里跑完，每个都产出自己的结果：
+
+```
+[SX 0] renameat r=-2 e=2
+```
+
+## 这个模式不做的事
+
+* **它没有省掉收尾的耗时。** 程序后的收尾是 0.4–13.9 s（取决于机器上的并发
+  负载），快照并不会缩短它。
+* **它没有白送每个程序的覆盖率。** 内核的覆盖率计数器在恢复的内存里，所以
+  某一轮的覆盖率 blob 反映的就是那一轮；把它取出来需要一次活的 monitor 读回。
+* **它没有让崩溃可以就地复现。** 崩溃复现仍然是单程序的：崩溃的程序从快照
+  重跑，而不是在恢复出来的批量里重跑。

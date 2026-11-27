@@ -175,6 +175,14 @@ pub struct RunResult {
     /// hang signal for the case where the exit code was lost, and it is what
     /// `check`'s `dur`/`timeout_s` comparison reads.
     pub dur: f64,
+    /// The guest died during the round.
+    ///
+    /// A kernel panic takes the whole guest with it, so the round produced
+    /// no `[FDONE]` and no post-image. This is a different thing from a
+    /// hang: a hang is the guest alive and not finishing, a death is the
+    /// guest gone. The oracle wants to tell them apart -- a hang is an
+    /// L1 finding, a panic is an L0 one -- and so does the log.
+    pub dead: bool,
 }
 
 pub struct QemuExec {
@@ -190,6 +198,12 @@ pub struct QemuExec {
     /// is what separates them after the fact.
     pub minicov_dumps: u64,
     pub minicov_misses: u64,
+    /// How many times a dead guest was brought back.
+    ///
+    /// A kernel panic takes the guest with it, and the run has to go on.
+    /// Each recovery relaunches QEMU with `-loadvm`, so the counter is the
+    /// number of times the campaign paid a restart.
+    pub guest_recoveries: u64,
 }
 
 impl QemuExec {
@@ -235,7 +249,13 @@ impl QemuExec {
                 std::process::exit(2);
             }
         }
-        QemuExec { cfg, boots: 0, minicov_dumps: 0, minicov_misses: 0 }
+        QemuExec {
+            cfg,
+            boots: 0,
+            minicov_dumps: 0,
+            minicov_misses: 0,
+            guest_recoveries: 0,
+        }
     }
 
     /// Stage a specific image as the run's filesystem: the pristine seed, one
@@ -373,7 +393,13 @@ impl QemuExec {
         // Coverage stays `None` -- there is no blob, and a crash before system
         // exit has none -- so the round earns no novelty and cannot dilute the
         // corpus. The oracle judges the console and L1 does the reporting.
-        Ok(RunResult { minicov_blob, console, timed_out, dur })
+        Ok(RunResult {
+            minicov_blob,
+            console,
+            timed_out,
+            dur,
+            dead: false,
+        })
     }
 
     /// Run one round in snapshot mode: restore the guest, put the program
@@ -391,6 +417,18 @@ impl QemuExec {
         // A coverage run has to wait for the kernel's coverage marker,
         // which the kernel prints after the guest's `[FDONE]`.
         snap.expect_coverage = self.cfg.minicov.is_some();
+
+        // The guest may have died since the last round -- a kernel panic
+        // takes the whole guest with it. An in-place restore cannot fix
+        // that: QEMU is gone, so there is no machine to restore into.
+        // The guest is relaunched with `-loadvm` instead, which comes back
+        // at the snapshot point with the filesystem rewound.
+        if !snap.is_alive() {
+            eprintln!("[afl] recovering the guest: relaunching with -loadvm");
+            snap.restart()?;
+            self.guest_recoveries += 1;
+        }
+
         let r = snap.run_round(&input.prog.serialize())?;
         self.boots += 1;
         let minicov_blob = self.dump_minicov_live(snap);
@@ -413,10 +451,11 @@ impl QemuExec {
             console: r.console,
             timed_out: r.timed_out,
             dur: r.dur,
+            dead: r.dead,
         })
     }
 
-    /// Read the minicov blob out of the guest that is still alive.
+    /// Read the minicov blob out of a guest that is still alive.
     ///
     /// The cold-boot path asks the monitor to `quit` after the dump, because
     /// the boot is over. Here the guest has to stay alive for the next

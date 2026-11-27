@@ -536,3 +536,25 @@ input is kept. That can only keep more, never fewer.
 A worker that dies is restarted by the scheduler, up to eight times; the
 restarted worker picks the corpus back up from the shared directory.
 
+### Crash recovery
+
+A kernel panic ends the guest, and an in-place `loadvm` cannot bring it back:
+QEMU's own reset path leaves the machine in a state a restored snapshot does
+not match. The engine's recovery is to relaunch QEMU with `-loadvm`, which
+restores the snapshot into a fresh process and was measured at ~1.21 s to a
+running program.
+
+The engine now does this by itself. Every round asks whether the guest is
+still alive, so a panic is noticed at once rather than waited out as a
+150-second hang -- a hang and a death are different bug classes. When the
+guest is gone, QEMU is relaunched with `-loadvm` and the campaign continues.
+
+```
+[afl] guest died: qemu exited with 0
+[afl] recovering the guest: relaunching with -loadvm
+[afl] it11: the guest died during the round
+```
+
+The final report carries `deaths=` and `recoveries=` so the two can be
+compared: a death that was not recovered is a hole in the campaign.
+
