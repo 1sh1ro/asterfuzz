@@ -342,12 +342,162 @@ depending on host co-tenancy, the minicov monitor readback 0.55 s, profdata
 0.28 s, the oracle bridge 0.05 s. So "resumable" alone buys less than the
 roadmap hoped, and the load-sensitive teardown is not removed by a snapshot.
 The measured plan — snapshot point, rollback proof obligations, and the
-priority order they imply — is not implemented here.
+priority order they imply — is implemented; see below.
 
-Closing that gap needs the target to be resumable: either a QEMU fork-server
-(`libafl_qemu`'s snapshot support over QMP `snapshot-save`/`snapshot-load`), or
-an Asterinas build whose filesystem state can be snapshotted and restored. Both
-are real projects and neither is started here.
+Closing that gap needs the target to be resumable. It is now, two ways:
+`-snapshot` restores a QEMU `savevm` snapshot instead of rebooting, and the
+guest's own batch mode runs many programs in one boot. See
+[Snapshot mode](#snapshot-mode-restore-instead-of-reboot) and
+[../docs/SNAPSHOT.md](../docs/SNAPSHOT.md).
+
+## Snapshot mode: restore instead of reboot
+
+`-snapshot` runs the campaign against a **saved machine state** instead of a
+fresh boot per program. The engine boots Asterinas once, stops the guest,
+`savevm`s it, and from then on every round is `loadvm` + a new workload +
+`cont`.
+
+```sh
+./target/release/asterafl -seedimg /path/to/seed.img -seeds ../seeds \
+    -table syscalls.txt -operators operators.txt \
+    -oracle oracle_bridge.py -out ../out -n 400 -snapshot
+```
+
+### What it needs from the disks
+
+| disk | format | mode | why |
+|---|---|---|---|
+| filesystem | qcow2 | writable | `savevm` refuses a writable disk that cannot hold a snapshot: `Device 'x3' is writable but does not support snapshots` |
+| workload | raw | **read-only** | a read-only disk is excluded from the snapshot's rollback, so the host can replace the program between restores |
+
+The workload image is the program the guest executes. Because it is
+read-only to the guest, the host owns its bytes, and it is rewritten
+**after** `loadvm` — restoring RAM before replacing the workload, or the
+guest would read the previous round's `/tmp/prog.bin`.
+
+### Where the snapshot is taken
+
+At the guest's `[X0] up` marker: before the mount, before the pre-scan, and
+before the workload is read. That point matters. A snapshot taken later
+(after `MOUNT_OK`) would restore a guest whose mount already happened, and
+the restored round would be missing the `MOUNT_OK` and `LS0` markers that the
+oracle expects — so the round would look like a different program than it
+was. A restored round's marker sequence is otherwise identical to a cold
+boot's.
+
+### What the restore actually rolls back
+
+Both the disk and the RAM. Measured, not assumed:
+
+* eight consecutive rounds each created the same `/mnt/SHARED` directory and
+  every `mkdirat` returned `r=0` — not `EEXIST` — so the filesystem is
+  genuinely clean each round;
+* a RAM probe that created `/tmp/marker` returned `openat r=-2 e=2` in every
+  round, so the memory is genuinely clean each round.
+
+### The console is segmented, not accumulated
+
+QEMU keeps its file offset on the serial console file, so truncating the
+file in place would leave a sparse hole of NUL bytes in the middle of it.
+The engine instead tracks the byte offset each round starts at and hands the
+oracle only the bytes that arrived during that round. The oracle's parsers
+take the *first* occurrence of their markers, so a round that saw the
+accumulated console would be judged against round one's result for ever.
+
+### Measured cost
+
+On `122` (QEMU 6.2, TCG, no KVM):
+
+| | time |
+|---|---|
+| cold boot | ~7.26 s |
+| `savevm` | ~0.30–0.44 s |
+| `loadvm` | ~0.18–0.27 s |
+| 12 programs in one boot | 9.73 s total, ~0.81 s/program |
+| 30 programs in one boot | 25.11 s total, ~0.84 s/program, 0 mismatches |
+
+So a snapshot round costs about **one ninth** of a cold boot. The guest's
+own batch mode reaches a similar rate (8 programs: 8.29 s batched against
+61 s of separate boots, ~7.4×) but without the isolation — see
+[../docs/SNAPSHOT.md](../docs/SNAPSHOT.md) for why the two are not
+interchangeable.
+
+On `172.28.102.14` (QEMU 8.2.2, KVM, 64 cores), a round's phases:
+
+```
+[afl] round: stop=0.001 loadvm=0.264 write=0.015 guest=0.565 export=0.009
+```
+
+| | time |
+|---|---|
+| cold boot to `[FDONE]` | ~4.74 s |
+| a snapshot round | **0.83 s** |
+| with minicov on | ~2.0 s (the extra ~1.2 s is reading a 14 MB blob back) |
+
+`ASTERFUZZ_TRACE_ROUND=1` prints those phases per round.
+
+### Throughput comes from parallelism, not from a fast round
+
+A 0.8 s round is not fast on its own. syzkaller's throughput comes from many
+parallel workers, not from a fast single round. Measured on the 64-core KVM
+box, running independent engines side by side:
+
+| workers | executions | wall | throughput |
+|---|---|---|---|
+| 8 | 504 | 81 s | 6.2 exec/s |
+| 24 | 1512 | 156 s | 9.7 exec/s |
+| 48 | 3024 | 261 s | **11.6 exec/s** |
+
+At 48 workers the load average is 72 on 64 cores, so ~12 exec/s is about
+where this machine saturates. Those numbers are blind (minicov off), so they
+are throughput and not coverage growth.
+
+The engine itself has no worker scheduler yet — the parallel numbers above
+come from running several engine processes, not from the engine.
+
+### Against syzkaller on the same box
+
+That box already runs four syzkaller managers (`cfgA74` … `cfgD74`, 4 VMs
+each), so they are the natural reference. From the manager logs:
+
+```
+candidates=0 corpus=54050 coverage=364977 exec total=20812492 (576/min)
+```
+
+All four together are **2147 exec/min ≈ 35.8 exec/s**; a clean 60-second
+window measured **50 exec/s**.
+
+The AsterFuzz numbers above were taken while syzkaller was running on the
+same 64 cores, so they are *understated* — both were competing for CPU. The
+coverage-enabled run is the honest comparison: 16 workers did 1002 boots in
+282 s, **3.6 exec/s**, against syzkaller's ~50 exec/s in the same window.
+
+The gap is not in the restore — that part is already won (0.83 s versus a
+4.74 s cold boot). The gap is two pieces of engineering:
+
+1. **Coverage readback is expensive.** 1.2 s of the 2.0 s round is reading a
+   14 MB blob out of guest memory. syzkaller uses shared memory and
+   incremental coverage, not a whole-image dump.
+2. **The engine has no worker scheduler.** Several engine processes each run
+   their own corpus; they do not share one, and they do not feed each other
+   new inputs the way syzkaller's workers do.
+
+### When the guest dies
+
+A kernel panic ends the guest, and an in-place `loadvm` cannot bring it
+back: QEMU's own reset path leaves the machine in a state a restored snapshot
+does not match. The engine's recovery is to relaunch QEMU with `-loadvm`,
+which restores the snapshot into a fresh process and was measured at ~1.21 s
+to a running program.
+
+### The cost that is not paid back
+
+Each resident guest holds ~300 MB RSS. A pool of four to five snapshot
+guests is about what a 3.7 GB host carries, and three concurrent 1 GB
+guests were measured to push the host into memory pressure. The pool is
+therefore per filesystem fixture, not per program: a snapshot pins one
+filesystem, so a campaign that rotates fixtures keeps one resident guest per
+fixture.
 
 ## Judgement stays in Python
 

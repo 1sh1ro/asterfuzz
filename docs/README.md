@@ -12,6 +12,7 @@
 | [ORACLE.md](ORACLE.md) | 判定：一个缺陷类型一个 oracle，各自的证据、门控、去重键，以及怎么加一个 |
 | [CI.md](CI.md) | L0–L3 四层 CI、canary 的三方判定、草稿流程 |
 | [LONGRUN.md](LONGRUN.md) | 长时间 campaign：实例工作目录、sbatch 模板、启动失败处理 |
+| [SNAPSHOT.md](SNAPSHOT.md) | 快照模式：一次启动跑多个程序、磁盘与内存回滚的实测、隔离性检查 |
 | [../tools/README.md](../tools/README.md) | 工具索引；`checkdata.py` 检查部署的数据文件是否比代码旧 |
 | [../engine/README.md](../engine/README.md) | Rust 引擎：调用方式、覆盖率信号、吞吐上限、复现一条发现 |
 | [../runner/README.md](../runner/README.md) | Python 参考/对照驱动：为什么保留、包含什么、什么时候可以删 |

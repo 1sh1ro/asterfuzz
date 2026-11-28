@@ -52,6 +52,7 @@ use std::time::Instant;
 
 use crate::input::SysInput;
 
+use crate::snapshot::SnapshotExec;
 /// `#### Coverage: 0xffff800026000000 14207272` -- the one line the coverage
 /// build prints on its way out. The guest pointer and the byte count are the
 /// only two things the dump needs, and the last occurrence wins: a line that
@@ -417,6 +418,71 @@ impl QemuExec {
         Ok(RunResult { minicov_blob, console, timed_out, dur })
     }
 
+    /// Run one round in snapshot mode: restore the guest, put the program
+    /// in, let it run.
+    ///
+    /// The difference from `run` is that no QEMU is started: the guest is
+    /// already up, restored from the snapshot, and the round is a restore
+    /// plus a workload swap. The filesystem comes back rewound, so the
+    /// round sees the filesystem the snapshot was taken with.
+    pub fn run_snapshot(
+        &mut self,
+        snap: &mut SnapshotExec,
+        input: &SysInput,
+    ) -> Result<RunResult, String> {
+        // A coverage run has to wait for the kernel's coverage marker,
+        // which the kernel prints after the guest's `[FDONE]`.
+        snap.expect_coverage = self.cfg.minicov.is_some();
+        let r = snap.run_round(&input.prog.serialize())?;
+        self.boots += 1;
+        let minicov_blob = self.dump_minicov_live(snap);
+        if self.cfg.minicov.is_some() {
+            if minicov_blob.is_some() {
+                self.minicov_dumps += 1;
+            } else {
+                self.minicov_misses += 1;
+                if self.minicov_misses <= 5 {
+                    eprintln!(
+                        "[afl] WARNING: boot {} produced no coverage blob \
+                         ({} so far)",
+                        self.boots, self.minicov_misses
+                    );
+                }
+            }
+        }
+        Ok(RunResult {
+            minicov_blob,
+            console: r.console,
+            timed_out: r.timed_out,
+            dur: r.dur,
+        })
+    }
+
+    /// Read the minicov blob out of the guest that is still alive.
+    ///
+    /// The cold-boot path asks the monitor to `quit` after the dump, because
+    /// the boot is over. Here the guest has to stay alive for the next
+    /// round, so the blob is read and the machine is left stopped.
+    fn dump_minicov_live(&self, snap: &mut SnapshotExec) -> Option<std::path::PathBuf> {
+        let dir = self.cfg.minicov.as_ref()?;
+        let (vaddr, len) = match parse_minicov_marker(&snap.round_console()) {
+            Some((v, l)) if l > 0 => (v, l),
+            _ => return None,
+        };
+        let _ = std::fs::create_dir_all(dir);
+        let out = dir.join(format!("{}.raw", self.boots));
+        let _ = std::fs::remove_file(&out);
+        if monitor_memsave_live(snap.mon_sock(), &vaddr, len, &out).is_err() {
+            return None;
+        }
+        let size = std::fs::metadata(&out).map(|m| m.len() as usize).ok();
+        if size == Some(len) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
     /// Read the minicov blob out of a guest that has announced it and halted.
     ///
     /// The kernel prints `#### Coverage: <ptr> <len>` on the way out and
@@ -506,6 +572,110 @@ disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1 \
         );
         raw.split_whitespace().map(|s| s.to_string()).collect()
     }
+
+
+    /// The QEMU command line for a snapshot-mode run.
+    ///
+    /// Three things differ from the cold-boot line, and each one is
+    /// load-bearing (see `engine/src/snapshot.rs`):
+    ///
+    ///   * the filesystem disk is qcow2, because `savevm` refuses any
+    ///     writable device that cannot be snapshotted;
+    ///   * the workload disk is read-only, because a device that is not
+    ///     snapshotted is not rewound -- and that is what lets the host
+    ///     put the next program in it;
+    ///   * there is no `isa-debug-exit`: the guest has to stay alive for
+    ///     the monitor to snapshot it and to read the coverage blob back.
+    ///
+    /// The monitor socket is the HMP one the engine already uses for
+    /// `memsave`; the QMP socket is what speaks `savevm`/`loadvm`.
+    pub fn snapshot_qemu_args(
+        &self,
+        fs_disk: &Path,
+        qmp_sock: &Path,
+        mon_sock: &Path,
+        console: &Path,
+        workload: &Path,
+    ) -> Vec<String> {
+        let raw = format!(
+            "-drive file={},format=raw,index=2,media=cdrom \
+             -cpu Icelake-Server,+x2apic,+vmx -smp 1 -m 1G --no-reboot \
+             -machine q35,kernel-irqchip=split -accel {} \
+             -serial file:{} -display none -no-shutdown \
+             -monitor unix:{},server,nowait \
+             -qmp unix:{},server,nowait \
+             -device virtio-blk-pci,bus=pcie.0,addr=0x6,drive=x0,serial=vfz,\
+disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1,\
+request-merging=off,backend_defaults=off,discard=off,\
+write-zeroes=off,event_idx=off,indirect_desc=off \
+             -drive if=none,format=qcow2,id=x0,file={} \
+             -device virtio-blk-pci,bus=pcie.0,addr=0xd,drive=x3,serial=vw2,\
+disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1 \
+             -drive if=none,format=raw,id=x3,file={},readonly=on,cache.direct=on \
+             -bios {}",
+            self.cfg.iso.display(),
+            self.cfg.accel,
+            console.display(),
+            mon_sock.display(),
+            qmp_sock.display(),
+            fs_disk.display(),
+            workload.display(),
+            self.cfg.ovmf.display(),
+        );
+        raw.split_whitespace().map(|s| s.to_string()).collect()
+    }
+}
+
+/// Read the minicov blob out of a guest that is still alive.
+///
+/// The cold-boot path asks the monitor to `quit` after the dump, because the
+/// boot is over. In snapshot mode the guest has to stay up for the next
+/// round, so the blob is read and the machine is left stopped.
+fn monitor_memsave_live(
+    sock: &std::path::Path,
+    vaddr: &str,
+    len: usize,
+    out: &std::path::Path,
+) -> std::io::Result<()> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let mut stream = UnixStream::connect(sock)?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    stream.write_all(b"stop\n")?;
+    stream.flush()?;
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
+    let cmd = format!("memsave {vaddr} {len} \"{}\"\n", out.display());
+    stream.write_all(cmd.as_bytes())?;
+    stream.flush()?;
+
+    // The dump is synchronous, so the file is complete once QEMU has
+    // written it -- but "once QEMU has written it" is not "after a fixed
+    // delay". The blob is ~14 MB, and on a loaded machine the write takes
+    // well over a second; a fixed sleep followed by a size check threw the
+    // blob away because it was still short. The caller verifies the size
+    // anyway, so the wait is on the file itself.
+    let deadline = Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let size = std::fs::metadata(out).map(|m| m.len() as usize).unwrap_or(0);
+        if size >= len {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("memsave wrote {size} of {len} bytes"),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    Ok(())
 }
 
 /// Speak three HMP commands to a QEMU monitor socket and wait for the dump.
@@ -537,6 +707,7 @@ fn monitor_memsave(
     let cmd = format!("memsave {vaddr} {len} \"{}\"\n", out.display());
     stream.write_all(cmd.as_bytes())?;
     stream.flush()?;
+
     std::thread::sleep(std::time::Duration::from_millis(800));
 
     stream.write_all(b"quit\n")?;
