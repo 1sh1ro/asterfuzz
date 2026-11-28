@@ -1,7 +1,7 @@
 """The filesystem tree the model replays against, and one descriptor."""
 
 from .errors import E_LOOP, E_NOENT, MAX_SYMLINK_HOPS
-from .paths import canon
+from .paths import canon, norm
 
 
 class Tree:
@@ -64,19 +64,73 @@ class Tree:
         Textual so callers keep operating on real tree keys: creating through
         a dangling symlink must materialise the *target*, and permission
         checks must use the target's parent, not the link's.
+
+        Every component is resolved, not just the last one. The kernel walks
+        a path left to right, and an *interior* symlink is followed before
+        the rest of the path is walked -- so `d1/link/b`, where `d1/link`
+        names a directory, creates the entry inside that directory, and
+        `d1/link/../b` applies the `..` to the directory the link named,
+        not to `d1`.
+
+        Measured on Linux 5.15, with `d1/link -> /tmp/ddtest/d2/sub`:
+
+            mkdirat(rfd, "d1/link/b")    -> 0, creates /tmp/ddtest/d2/sub/b
+            mkdirat(rfd, "d1/link/../b") -> 0, creates /tmp/ddtest/d2/b
+
+        Following only the last component drew ENOTDIR for both: two
+        divergences invented by the model, one per spelling.
+
+        A `..` applies to the directory actually reached, so it is resolved
+        after the symlink it follows rather than before it. That is why the
+        walk cannot start from `canon(p)`: canon collapses `..` lexically,
+        which would drop the `..` before the link that gives it its meaning
+        has been followed.
         """
-        cur, seen, hops = canon(p), set(), 0
-        while True:
-            if not follow_final:
-                return cur
-            n = self.nodes.get(cur)
+        # The components still to walk, and the directory they hang off.
+        # A symlink's target replaces the pending components; an absolute
+        # target restarts the walk at the root.
+        pending = [c for c in norm(p).split("/") if c and c != "."]
+        base = ""
+        seen, hops = set(), 0
+        while pending:
+            part = pending.pop(0)
+            if part == "..":
+                base = self.parent_of(base)
+                continue
+            nxt = f"{base}/{part}" if base else part
+            n = self.nodes.get(nxt)
             if n is None or n["type"] != "symlink":
-                return cur
-            if cur in seen or hops >= MAX_SYMLINK_HOPS:
-                return cur
-            seen.add(cur)
-            cur = canon(n["target"])
+                base = nxt
+                continue
+            if not follow_final and not pending:
+                # The last component must not be followed: unlink, rmdir and
+                # link act on the link itself.
+                return nxt
+            if nxt in seen or hops >= MAX_SYMLINK_HOPS:
+                # A cycle, or a chain longer than the kernel allows. The
+                # lookup then finds nothing, which is what ELOOP wants:
+                # the point is that no node is claimed to exist here.
+                return nxt
+            seen.add(nxt)
             hops += 1
+            target = n["target"] or ""
+            if target.startswith("/"):
+                # An absolute target is read from the mount root.
+                base = ""
+            # A relative target is read from the directory that holds the
+            # link: the kernel stores the bytes verbatim, so the bytes are
+            # what say where the link points. Measured on Linux: a link at
+            # /d1/rel whose target is "target" stores exactly "target", and
+            # stat("/d1/rel") then fails with ENOENT because /d1/target is
+            # not there.
+            #
+            # The target's components go back on the front of the pending
+            # list, so a `..` in it is applied by the same code that applies
+            # a `..` in the original path -- after the link is followed, not
+            # before it.
+            tparts = [c for c in norm(target).split("/") if c]
+            pending = tparts + pending
+        return base
 
     def parent_of(self, p):
         p = canon(p)

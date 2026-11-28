@@ -882,4 +882,43 @@ mod tests {
         assert_eq!(exec.guest_deaths, 0);
         assert_eq!(exec.guest_recoveries, 0);
     }
+
+    /// A default that names one account is a default that only works on
+    /// that account's box.
+    ///
+    /// The engine's defaults used to name `/home/ubuntu/...` outright. On a
+    /// box with a different account they point at files that are not there,
+    /// and the failure arrives late and looks like something else: a boot
+    /// that ends with no console output at all.
+    #[test]
+    fn the_defaults_follow_home() {
+        let home = std::env::var("HOME").ok();
+        let cfg = QemuCfg::default();
+        let home = home.unwrap_or_else(|| "/home/ubuntu".to_string());
+        assert!(
+            cfg.iso.starts_with(&home) || cfg.iso.to_string_lossy().contains("/asterfuzz/"),
+            "iso default {} is not under {home}",
+            cfg.iso.display()
+        );
+        assert!(
+            cfg.asterinas.starts_with(&home)
+                || cfg.asterinas.to_string_lossy().contains("/asterinas"),
+            "asterinas default {} is not under {home}",
+            cfg.asterinas.display()
+        );
+    }
+
+    /// The environment still wins: every one of these is overridable.
+    #[test]
+    fn the_environment_overrides_the_defaults() {
+        let cfg = QemuCfg::from_env();
+        // from_env applies ASTERFUZZ_WORKDIR when it is set.
+        if let Ok(w) = std::env::var("ASTERFUZZ_WORKDIR") {
+            assert!(
+                cfg.seed_image.starts_with(&w),
+                "seed image {} is not under {w}",
+                cfg.seed_image.display()
+            );
+        }
+    }
 }

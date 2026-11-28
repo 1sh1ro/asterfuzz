@@ -67,9 +67,11 @@ def test_drop_uid_then_write_held_fd():
     rep = SysReplay(p, base=_tree())
     # open OK; setresuid OK; ftruncate on the HELD fd still succeeds
     # (access fixed at open -- this was the ftruncate:13:0 finding);
-    # fallocate mode 0 is EOPNOTSUPP on ext2 regardless of credentials;
+    # fallocate mode 0 is the plain allocate, which the guest's ext2
+    # supports -- Linux's ext2 refuses it, the guest does not, and the model
+    # predicts the guest (see tests/test_model_fallocate.py);
     # close OK; the closed fd is EBADF.
-    assert rep.replay().expects == [E_OK, E_OK, E_OK, 95, E_OK, 9]
+    assert rep.replay().expects == [E_OK, E_OK, E_OK, E_OK, E_OK, 9]
 
 
 def test_literal_path_is_efault_not_enoent():

@@ -32,7 +32,7 @@ from oracle import config, fs as fs_mod, model, oracle
 from oracle.status import print_oracle_registry, print_oracle_summary
 from . import generator as gen_mod
 from . import fuzzer as fuzzer_mod
-from .fuzzer import Executor, Feedback, Corpus
+from .fuzzer import Executor, Feedback, Corpus, features_of_blob
 from oracle.program import serialize, FO_FILE, FO_DIR, FO_SYMLINK
 
 # Share of rounds that run on the pristine seed, i.e. the share whose errno
@@ -478,6 +478,14 @@ def main():
                 stem = f"id_{qid:04d}_r{it:03d}_feats{new_feats}"
                 (qdir / f"{stem}.prog").write_bytes(serialize(prog))
                 (qdir / f"{stem}.txt").write_text(prog.show())
+                # The feature set this program reached, one id per line.
+                # tools/cmin.py distils a corpus by reading exactly these
+                # files; without them the nightly's distillation step finds
+                # nothing and keeps nothing, silently.
+                feats = features_of_blob(blob)
+                if feats:
+                    (qdir / f"{stem}.feats").write_text(
+                        "\n".join(sorted(feats)) + "\n")
                 # Keep the image next to the program it was paired with.
                 # Without it a queue entry is unreproducible: the syscalls
                 # alone do not say what the filesystem looked like going in.

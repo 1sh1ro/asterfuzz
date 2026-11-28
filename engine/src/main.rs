@@ -125,6 +125,20 @@ fn main() {
         oracle_default.to_str().unwrap_or("oracle_bridge.py"),
     );
     let out_dir = arg("-out", "out");
+    // The output directory and the corpus queue inside it. The queue is what
+    // the nightly pipeline reads: `tools/cmin.py` distils a corpus by
+    // reading `<tag>.feats` files, and the workflow looks for them under
+    // `$WORKDIR/out/queue`. The engine wrote its artifacts flat into `out/`
+    // and never created the queue, so every nightly step that wanted it
+    // found nothing and the distill/promote/inherit chain was a no-op that
+    // still looked green.
+    let queue_dir = std::path::Path::new(&out_dir).join("queue");
+    if let Err(e) = std::fs::create_dir_all(&queue_dir) {
+        eprintln!(
+            "[afl] WARN: cannot create the corpus queue {}: {e}",
+            queue_dir.display()
+        );
+    }
     // The knowledge base is a prior, so a missing default file is not an
     // error -- but a path named on the command line that cannot be read is.
     let ops_path = arg(
@@ -170,6 +184,10 @@ fn main() {
     // it shows what the shared corpus is worth -- so `-workers` with no
     // `-shared` still runs the workers, they just do not exchange.
     let worker_id: usize = arg("-worker-id", "0").parse().unwrap_or(0);
+    // The tag the corpus queue entries carry. A worker needs its own, or
+    // two workers writing the same round index would overwrite each
+    // other's queue entry.
+    let queue_tag = format!("{worker_id}-{}", std::process::id());
     let worker_count: usize = arg("-worker-count", "0").parse().unwrap_or(0);
     let is_worker = worker_count > 1 && worker_id < worker_count;
     if workers > 1 && !is_worker {
@@ -197,7 +215,7 @@ fn main() {
         let ld = std::path::PathBuf::from(crate::executor::profdata_libdir());
         let filter = std::env::var("ASTERFUZZ_COV_FILTER").ok();
         let t = Instant::now();
-        let (fns_a, feats_a, _) =
+        let (fns_a, feats_a, _, _) =
             parse_profraw_features_cutoff(&pd, &ld, &blob, filter.as_deref(), 0)
                 .unwrap_or_else(|e| {
                     eprintln!("[afl] FATAL {e}");
@@ -205,7 +223,7 @@ fn main() {
                 });
         let t_uncut = t.elapsed().as_secs_f64();
         let t = Instant::now();
-        let (fns_b, feats_b, _) =
+        let (fns_b, feats_b, _, _) =
             parse_profraw_features_cutoff(&pd, &ld, &blob, filter.as_deref(), 1)
                 .unwrap_or_else(|e| {
                     eprintln!("[afl] FATAL {e}");
@@ -608,7 +626,7 @@ fn main() {
                 let mut total = 0usize;
                 let mut n_blobs = 0usize;
                 for p in paths.split(':').filter(|s| !s.is_empty()) {
-                    let (fns, feats, t) = parse_profraw_features(
+                    let (fns, feats, t, _) = parse_profraw_features(
                         &profdata_bin,
                         &profdata_ld,
                         std::path::Path::new(p),
@@ -686,7 +704,7 @@ fn main() {
                         eprintln!("[afl] baseline boot for fixture {fx}: the guest died");
                     }
                     if let Some(blob) = &r.minicov_blob {
-                        let (fns, feats, t) = parse_profraw_features(
+                        let (fns, feats, t, _) = parse_profraw_features(
                             &profdata_bin,
                             &profdata_ld,
                             blob,
@@ -797,7 +815,7 @@ fn run_round(
     // The seed whose coverage is still being parsed. The parse runs on a
     // background thread while the next seed's guest works, so the seed's
     // own verdict lands one seed later.
-    let mut pending_seed: Option<(usize, usize)> = None;
+    let mut pending_seed: Option<(usize, usize, SysInput)> = None;
     // The mix of mutations, settled from what the run has measured. The
     // weight it starts from is the old hardcoded 0.5; from there it moves
     // towards whichever class of mutation is actually gaining coverage.
@@ -863,13 +881,13 @@ fn run_round(
         // The seed's own verdict lands one seed later, which is the same
         // arrangement the mutation loop uses: the input is judged, then it
         // is kept, and the judging happens as soon as the parse is done.
-        if let Some((psi, pops)) = pending_seed.take() {
-            let (fns, feats, total) = if coverage {
+        if let Some((psi, pops, pseed)) = pending_seed.take() {
+            let (fns, feats, total, ids) = if coverage {
                 cov_parser
                     .take()
-                    .unwrap_or_else(|| (HashSet::new(), HashSet::new(), 0))
+                    .unwrap_or_else(|| (HashSet::new(), HashSet::new(), 0, HashSet::new()))
             } else {
-                (HashSet::new(), HashSet::new(), 0)
+                (HashSet::new(), HashSet::new(), 0, HashSet::new())
             };
             if total > 0 {
                 fs_total = total;
@@ -899,6 +917,9 @@ fn run_round(
             eprintln!("[afl] seed{psi} ops={pops} {feedback_disp} kept={is_int}");
             if is_int {
                 corpus += 1;
+                // A kept seed goes into the corpus queue with the feature
+                // set it reached, so `tools/cmin.py` can distil it.
+                write_queue_entry(&queue_dir, &format!("{queue_tag}-seed{psi}"), &pseed, &ids);
             }
         }
         // Per-seed tags rather than one shared "seed": a shared tag makes each
@@ -920,7 +941,7 @@ fn run_round(
                 }
             }
         }
-        pending_seed = Some((si, s.prog.syscalls.len()));
+        pending_seed = Some((si, s.prog.syscalls.len(), s.clone()));
         pool.push(s);
         // Hand this seed's coverage blob to the background parser. It is
         // parsed while the next seed's guest runs.
@@ -932,13 +953,13 @@ fn run_round(
     }
     // The last seed's coverage was handed to the parser but no seed
     // follows to collect it, so it is collected here.
-    if let Some((psi, pops)) = pending_seed.take() {
-        let (fns, feats, total) = if coverage {
+    if let Some((psi, pops, pseed)) = pending_seed.take() {
+        let (fns, feats, total, ids) = if coverage {
             cov_parser
                 .take()
-                .unwrap_or_else(|| (HashSet::new(), HashSet::new(), 0))
+                .unwrap_or_else(|| (HashSet::new(), HashSet::new(), 0, HashSet::new()))
         } else {
-            (HashSet::new(), HashSet::new(), 0)
+            (HashSet::new(), HashSet::new(), 0, HashSet::new())
         };
         if total > 0 {
             fs_total = total;
@@ -965,6 +986,7 @@ fn run_round(
         eprintln!("[afl] seed{psi} ops={pops} {feedback_disp} kept={is_int}");
         if is_int {
             corpus += 1;
+            write_queue_entry(&queue_dir, &format!("{queue_tag}-seed{psi}"), &pseed, &ids);
         }
     }
     if pool.is_empty() {
@@ -1045,6 +1067,8 @@ fn run_round(
             &mut shared,
             &mut shared_published,
             &mut tuner,
+            &queue_dir,
+            &queue_tag,
         );
         // The mix of mutations is settled from the run's own yield.  The
         // tuner only moves once its window is full, and then it moves a
@@ -1335,6 +1359,8 @@ fn run_round(
         &mut shared,
         &mut shared_published,
         &mut tuner,
+        &queue_dir,
+        &queue_tag,
     );
 
     if coverage {
@@ -1639,7 +1665,7 @@ fn parse_profraw_features(
     ld_path: &std::path::Path,
     blob: &std::path::Path,
     filter: Option<&str>,
-) -> Result<(HashSet<u64>, HashSet<u64>, usize), String> {
+) -> Result<(HashSet<u64>, HashSet<u64>, usize, HashSet<String>), String> {
     parse_profraw_features_cutoff(llvm_profdata, ld_path, blob, filter, 1)
 }
 
@@ -1665,7 +1691,7 @@ fn parse_profraw_features_cutoff(
     blob: &std::path::Path,
     filter: Option<&str>,
     cutoff: u32,
-) -> Result<(HashSet<u64>, HashSet<u64>, usize), String> {
+) -> Result<(HashSet<u64>, HashSet<u64>, usize, HashSet<String>), String> {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     use std::io::BufRead;
@@ -1686,7 +1712,10 @@ fn parse_profraw_features_cutoff(
     let mut functions: HashSet<u64> = HashSet::new();
     let mut features: HashSet<u64> = HashSet::new();
     let mut matching_names: HashSet<u64> = HashSet::new();
-    let mut current_fn: Option<(u64, bool)> = None;
+    // The same features in their pre-hash form, for the corpus files that
+    // `tools/cmin.py` reads.
+    let mut feature_ids: HashSet<String> = HashSet::new();
+    let mut current_fn: Option<(u64, bool, String)> = None;
 
     for line in reader.lines() {
         let line = match line {
@@ -1706,8 +1735,8 @@ fn parse_profraw_features_cutoff(
             if kept {
                 matching_names.insert(hash);
             }
-            current_fn = Some((hash, kept));
-        } else if let Some((hash, true)) = current_fn {
+            current_fn = Some((hash, kept, fn_name.to_string()));
+        } else if let Some((hash, true, ref fn_name)) = current_fn {
             // Both counter lines below belong to the function whose name was
             // read last; a function the filter dropped contributes nothing.
             if line.contains("Function count:") {
@@ -1716,6 +1745,9 @@ fn parse_profraw_features_cutoff(
                         if cnt > 0 {
                             functions.insert(hash);
                             features.insert(feature(hash, 0, count_class(cnt)));
+                            // The same id `tools/blobfeatures.py` prints.
+                            feature_ids.insert(format!(
+                                "eb:{fn_name}:{}", count_class(cnt)));
                         }
                     }
                 }
@@ -1729,6 +1761,8 @@ fn parse_profraw_features_cutoff(
                     };
                     if cnt > 0 {
                         features.insert(feature(hash, i + 1, count_class(cnt)));
+                        feature_ids.insert(format!(
+                            "rb:{fn_name}#{i}:{}", count_class(cnt)));
                     }
                 }
             }
@@ -1743,7 +1777,7 @@ fn parse_profraw_features_cutoff(
             features.len()
         );
     }
-    Ok((functions, features, matching_names.len()))
+    Ok((functions, features, matching_names.len(), feature_ids))
 }
 
 /// The coverage parser, run on a background thread.
@@ -1758,7 +1792,7 @@ fn parse_profraw_features_cutoff(
 /// The thread is joined at the point where the result is needed, which is
 /// exactly one round later -- so the overlap is a full round.
 pub struct CoverageParser {
-    handle: Option<std::thread::JoinHandle<(HashSet<u64>, HashSet<u64>, usize)>>,
+    handle: Option<std::thread::JoinHandle<(HashSet<u64>, HashSet<u64>, usize, HashSet<String>)>>,
 }
 
 impl CoverageParser {
@@ -1795,7 +1829,7 @@ impl CoverageParser {
     /// Wait for the parse and take its result.
     ///
     /// Returns `None` when there was nothing in flight.
-    pub fn take(&mut self) -> Option<(HashSet<u64>, HashSet<u64>, usize)> {
+    pub fn take(&mut self) -> Option<(HashSet<u64>, HashSet<u64>, usize, HashSet<String>)> {
         let h = self.handle.take()?;
         let r = h.join().unwrap_or_default();
         Some(r)
@@ -1853,16 +1887,18 @@ fn settle_round(
     shared: &mut Option<shared::SharedCorpus>,
     shared_published: &mut u64,
     tuner: &mut tuner::Tuner,
+    queue_dir: &std::path::Path,
+    tag: &str,
 ) {
     let Some(p) = pending.take() else {
         return;
     };
-    let (fns, feats, total) = if coverage {
+    let (fns, feats, total, ids) = if coverage {
         cov_parser
             .take()
-            .unwrap_or_else(|| (HashSet::new(), HashSet::new(), 0))
+            .unwrap_or_else(|| (HashSet::new(), HashSet::new(), 0, HashSet::new()))
     } else {
-        (HashSet::new(), HashSet::new(), 0)
+        (HashSet::new(), HashSet::new(), 0, HashSet::new())
     };
     if total > 0 {
         *fs_total = total;
@@ -1904,6 +1940,9 @@ fn settle_round(
     if interesting {
         *corpus += 1;
         pool.push(p.input.clone());
+        // A kept input goes into the corpus queue with the feature set it
+        // reached, so `tools/cmin.py` can distil the queue.
+        write_queue_entry(queue_dir, &format!("{tag}-{}", p.index), &p.input, &ids);
         // Publish it to the other workers. A mutation this worker found
         // interesting is only worth something if the others get to replay
         // it, and the shared directory is how they do.
@@ -1913,6 +1952,39 @@ fn settle_round(
             }
         }
     }
+}
+
+/// Write one corpus entry: the program and the feature set it reached.
+///
+/// `tools/cmin.py` distils a corpus by reading the `<tag>.feats` files --
+/// one feature id per line -- and picks the smallest subset that still
+/// covers the union. The feature ids have to be the pre-hash strings
+/// `tools/blobfeatures.py` prints (`eb:` / `rb:`): the engine hashes
+/// features to u64 for its own novelty rule, but `DefaultHasher` is not
+/// stable across Rust versions, so a hashed id written to disk would not
+/// survive a rebuild.
+///
+/// The nightly pipeline reads this directory (`$WORKDIR/out/queue`), so
+/// without it the distill/promote/inherit chain finds nothing and keeps
+/// nothing while still looking green.
+fn write_queue_entry(
+    queue_dir: &std::path::Path,
+    tag: &str,
+    input: &SysInput,
+    ids: &HashSet<String>,
+) {
+    let _ = input.to_file(queue_dir.join(format!("{tag}.prog")));
+    if ids.is_empty() {
+        return;
+    }
+    let mut lines: Vec<&String> = ids.iter().collect();
+    lines.sort();
+    let body: String = lines
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = std::fs::write(queue_dir.join(format!("{tag}.feats")), format!("{body}\n"));
 }
 
 /// One coverage feature: which counter of which function, in which bucket.
@@ -1940,6 +2012,48 @@ fn count_class(c: u64) -> u8 {
         16..=31 => 6,
         32..=127 => 7,
         _ => 8,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A corpus queue entry has to carry the feature set it reached.
+    ///
+    /// `tools/cmin.py` distils a corpus by reading the `<tag>.feats` files.
+    /// Without them the distill/promote/inherit chain finds nothing and
+    /// keeps nothing while still looking green -- so the file has to be
+    /// written, and it has to carry the ids `tools/blobfeatures.py` prints
+    /// rather than the engine's own hashed ones.
+    #[test]
+    fn a_queue_entry_carries_the_feature_set_it_reached() {
+        let dir = std::env::temp_dir()
+            .join(format!("asterfuzz-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut ids: HashSet<String> = HashSet::new();
+        ids.insert("eb:some_fn:8".to_string());
+        ids.insert("rb:some_fn#3:4".to_string());
+
+        let input = SysInput::new(prog::Prog::default());
+        write_queue_entry(&dir, "a", &input, &ids);
+
+        let feats = std::fs::read_to_string(dir.join("a.feats")).unwrap();
+        let mut lines: Vec<&str> = feats.lines().collect();
+        lines.sort();
+        assert_eq!(lines, vec!["eb:some_fn:8", "rb:some_fn#3:4"]);
+        assert!(dir.join("a.prog").exists(), "the program was not written");
+
+        // An entry with no features still carries its program: the queue is
+        // what `cmin.py` reads, and a program with no feature set is still
+        // a program the run kept.
+        write_queue_entry(&dir, "b", &input, &HashSet::new());
+        assert!(dir.join("b.prog").exists());
+        assert!(!dir.join("b.feats").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

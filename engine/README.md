@@ -534,6 +534,15 @@ The gap is not in the restore — that part is already won (0.83 s versus a
 Both of those are addressed now; see "The coverage channel", "Workers and
 the shared corpus" and "Crash recovery" below.
 
+### The cost that is not paid back
+
+Each resident guest holds ~300 MB RSS. A pool of four to five snapshot
+guests is about what a 3.7 GB host carries, and three concurrent 1 GB
+guests were measured to push the host into memory pressure. The pool is
+therefore per filesystem fixture, not per program: a snapshot pins one
+filesystem, so a campaign that rotates fixtures keeps one resident guest per
+fixture.
+
 ### The coverage channel
 
 Three costs, handled separately.
@@ -621,3 +630,26 @@ death keeps the same death from being counted twice.
 `deaths` is the total, so the difference between it and the two phase
 counters is the number of deaths that happened between rounds.
 
+## Judgement stays in Python
+
+Every input that reaches new coverage is written out and handed to
+`engine/oracle_bridge.py`, which runs the same model and oracle the run uses
+and returns `{"version": 1, "findings": [...]}`. The engine checks the
+version: an unknown schema is an oracle failure, not an empty round. Two
+implementations of the same specification would drift, and the drift would
+show up as findings that are neither real bugs nor real false positives — the
+hardest kind of noise to tell apart from signal.
+
+The engine has to tell the bridge which boots did not finish. A hung guest
+never reaches `umount`/`sync`, so its serial log stops mid-op-list and its
+remount dump describes a filesystem that was never unmounted; feeding that to
+the integrity layer makes every path in the image look missing, and one hang
+turns into a flood of phantom `integrity` findings. `Oracle::check` therefore
+takes the hang flag and the boot's wall-clock duration.
+
+A *panicked* guest needs the same treatment and gets it in the oracle rather
+than the engine: it never reached `umount` either, and the remount dump is
+usually absent entirely, so every path reads as missing. Gating L3 on the hang
+flag alone left that door open — a crashed round produced a real L1 crash
+finding *and* eleven phantom integrity findings. `oracle.py` now treats a
+crash and a hang alike for L3 and for the kernel-view preservation check.

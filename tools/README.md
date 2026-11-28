@@ -53,6 +53,7 @@ these directly (`canary.py`, `cmin.py`, `reach.py`, `select_cases.py`,
 | `minimize.py` | Shrink one finding's program in two phases, split the way syz-repro splits them: syntactic (drop unreferenced variables, no boot) then semantic (halving-granularity chunk deletion, then single-op passes in both directions, one boot per candidate). 40 → 3 ops and 49 → 3 variables on a real fchmodat case in 49 boots, then re-read from disk and booted once more |
 | `repro.sh` | Boot a single program and keep the console |
 | `smoke.sh` / `mksmoke.py` | Smoke tests: does a guest boot, does the oracle still agree with itself |
+| `linux_crosscheck.py` | Replay a run's findings against **real Linux** and say which ones are true positives. The oracle's verdict is a claim about the kernel, and a symbolic model can be wrong in either direction: this replays each finding's own `.prog` on the host kernel and compares three answers -- the model's, the guest's, and Linux's. Linux agreeing with the guest is a real divergence; Linux agreeing with the model means the *model* is the thing that is wrong. The programs carry Asterinas' syscall numbers, so every call is renumbered for Linux on the way out, and the paths are replayed against a mount of the same seed image |
 
 ## Deployment — is this copy older than the code?
 

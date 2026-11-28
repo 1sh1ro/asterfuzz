@@ -2,11 +2,11 @@
 
 from ...program import PUCHAR, PVOID, STRING
 from ..errors import (
-    AT_FDCWD, E_ACCES, E_BADF, E_FAULT, E_INVAL, E_NAMETOOLONG, E_NOENT,
-    E_NOTDIR, E_OK, NAME_MAX, _s64,
+    AT_FDCWD, E_ACCES, E_BADF, E_FAULT, E_INVAL, E_LOOP, E_NAMETOOLONG,
+    E_NOENT, E_NOTDIR, E_OK, MAX_SYMLINK_HOPS, NAME_MAX, _s64,
 )
 from ..image import Arg_lit
-from ..paths import canon, norm
+from ..paths import canon, join, norm
 from ..perms import can
 from ..state import CrashState, Replay, _FdFault
 from ..tree import Fd, Tree
@@ -72,7 +72,19 @@ class _BaseOps:
             # its own literal lookups would see zero forever.
             vs = self.p.variables
             if 0 <= var_index < len(vs):
-                vs[var_index].value = num.to_bytes(8, "little")
+                self._write_var(vs[var_index],
+                                num.to_bytes(8, "little"))
+    def _write_var(self, v, raw: bytes) -> None:
+        """Write a variable's bytes.
+
+        The guest's executor writes a call's return value into the variable
+        the call records it in, so the model writes it there too: a later
+        call has to read the *result* of the earlier one rather than the
+        program's initial bytes.  The shadow replay keeps its own descriptor
+        table and reads the program's bytes for flags and lengths, so the
+        write does not change what it sees.
+        """
+        v.value = raw
     def _drop_fd(self, fd: Fd) -> None:
         for i, f in list(self.fds.items()):
             if f is fd:
@@ -83,6 +95,9 @@ class _BaseOps:
     @property
     def euid(self):
         return self.ids[1]
+    @property
+    def egid(self):
+        return self.gids[1]
     def _arg(self, a, fd=False):
         """Resolve one argument to (kind, payload).
 
@@ -141,6 +156,7 @@ class _BaseOps:
                 return ("buf", None)
             return ("lit", self._var_int(v))
         return ("lit", 0)
+
     def _var_bytes(self, a) -> bytes:
         """The raw contents of the variable an argument points at.
 
@@ -155,8 +171,7 @@ class _BaseOps:
         vs = self.p.variables
         i = a.index
         return bytes(vs[i].value or b"") if 0 <= i < len(vs) else b""
-    @staticmethod
-    def _var_int(v) -> int:
+    def _var_int(self, v) -> int:
         """The integer a variable holds, decoded from its bytes.
 
         `Variable.as_int` decodes only LONG variables and answers 0 for every
@@ -238,13 +253,13 @@ class _BaseOps:
         if path.startswith("/"):
             # An absolute path is resolved from the mount root and the dirfd
             # is never consulted -- not even for validity.
-            return canon(path)
+            return join(base="", path=path)
         base, err = self._dirfd_path(dirfd_arg)
         if err:
             raise _FdFault(err)
         if base is None:
-            return canon(path)
-        return canon(base + "/" + path)
+            return join(base="", path=path)
+        return join(base=base, path=path)
     def _dotdot_errno(self, path: str) -> int:
         """The errno a left-to-right walk of `path` produces at its '..'.
 
@@ -255,25 +270,60 @@ class _BaseOps:
         collapse created d1/b. A component that exists but is not a
         directory is ENOTDIR, the same answer the walk itself would give.
         Paths without '..' -- the common case -- are E_OK.
+
+        A symlink in the middle of the walk is followed, as the kernel
+        follows it: the `..` applies to the directory the link named, not
+        to the link. Measured on Linux 5.15, with `d1/link -> d2/sub`:
+
+            mkdirat(rfd, "d1/link/../b") -> 0, creates d2/b
+
+        The walk stopped at the link and called it ENOTDIR, which is what
+        the old code answered.
         """
         if ".." not in path.split("/"):
             return E_OK
-        parts: list[str] = []
-        for part in norm(path).split("/"):
-            if part in ("", "."):
-                continue
+        # The components still to walk, and the directory they hang off.
+        # A symlink's target goes back on the front of the list, so the walk
+        # that follows it is the same walk.
+        #
+        # A component has to exist only when something follows it: the name
+        # being created is allowed to be absent, which is the whole point of
+        # mkdirat.
+        pending = [c for c in norm(path).split("/") if c and c != "."]
+        base = ""
+        seen, hops = set(), 0
+        while pending:
+            part = pending.pop(0)
+            is_last = not pending
             if part == "..":
-                if not parts:
+                if not base:
                     continue          # '..' at the mount root stays at the root
-                cur = "/".join(parts)
-                node = self.t.nodes.get(cur)
+                node = self.t.nodes.get(base)
                 if node is None:
                     return E_NOENT
                 if node["type"] != "dir":
                     return E_NOTDIR
-                parts.pop()
-            else:
-                parts.append(part)
+                base = self.t.parent_of(base)
+                continue
+            cur = f"{base}/{part}" if base else part
+            node = self.t.nodes.get(cur)
+            if node is None:
+                if is_last:
+                    break             # the name being created need not exist
+                return E_NOENT
+            if node["type"] != "symlink":
+                base = cur
+                continue
+            if cur in seen or hops >= MAX_SYMLINK_HOPS:
+                return E_LOOP
+            seen.add(cur)
+            hops += 1
+            target = node.get("target") or ""
+            if target.startswith("/"):
+                base = ""
+            tparts = [c for c in norm(target).split("/") if c]
+            # The target replaces the components that were pending.
+            pending = tparts + pending
         return E_OK
     def _path_of(self, arg) -> str:
         """The path a non-`*at` syscall names, as an absolute tree key."""
@@ -300,7 +350,17 @@ class _BaseOps:
         return E_OK, node
     def _parent_writable(self, node) -> bool:
         """Whether `node` may be searched and added to by this process."""
-        return can(self.uid, node, "x") and can(self.uid, node, "w")
+        return self.can(node, "x") and self.can(node, "w")
+
+    def can(self, node, bit: str) -> bool:
+        """The POSIX mode-bit check for this process's credentials.
+
+        The caller's group is part of the answer, so every check goes
+        through here rather than through `perms.can` directly: the group
+        class is consulted when the caller is not the owner but is in the
+        file's group.
+        """
+        return can(self.uid, node, bit, self.egid)
     def _searchable(self, p) -> int:
         """EACCES if any directory on the way to `p` cannot be searched.
 
@@ -323,13 +383,13 @@ class _BaseOps:
                 return E_OK          # reported by resolve() as ENOENT
             if node["type"] != "dir":
                 return E_OK          # likewise: the walk stops at a non-dir
-            if not can(self.uid, node, "x"):
+            if not self.can(node, "x"):
                 return E_ACCES
             cur = par
         return E_OK
     def _lookup(self, path, follow_final=True):
         """Resolve like the kernel: (errno, node, final path)."""
-        p = self.t.final_path(canon(path), follow_final)
+        p = self.t.final_path(join(base="", path=path), follow_final)
         e = self._searchable(p)
         if e:
             return e, None, p
@@ -342,7 +402,7 @@ class _BaseOps:
             return E_NOENT, None, p
         if pnode["type"] != "dir":
             return E_NOTDIR, None, p
-        if not can(self.uid, pnode, "x"):
+        if not self.can(pnode, "x"):
             return E_ACCES, None, p
         return E_OK, node, p
     def _check_name(self, path) -> int:
@@ -391,22 +451,54 @@ class _BaseOps:
                 self.notes.append(f"{sc.name}: no model")
                 continue
             try:
-                expects.append(int(handler(sc)))
+                err = int(handler(sc))
+                expects.append(err)
                 enabled.append(True)
             except _FdFault as fault:
                 # The kernel answers EBADF/ENOTDIR on the dirfd before it
                 # looks at the path, and so does the model.
-                expects.append(fault.errno)
+                err = fault.errno
+                expects.append(err)
                 enabled.append(True)
             except Exception as exc:            # a model bug, not a kernel bug
+                err = E_OK
                 expects.append(E_OK)
                 enabled.append(False)
                 self.notes.append(f"{sc.name}: model error {exc!r}")
+            # The guest's executor writes the raw return value into the
+            # variable the call records it in: the descriptor number on
+            # success, the negative errno on failure. The model has to
+            # mirror that, or a later call reads a stale value out of the
+            # variable and the model answers for a descriptor the guest
+            # never had. Measured on Linux: a failed openat leaves -14 in
+            # the variable, and a fallocate on that variable is EBADF --
+            # not ENODEV, which is what the model answered when it read
+            # the variable's initial zero instead.
+            self._write_ret(sc, err)
             stateful.append(self.fingerprint() != before)
         return Replay(expects=expects, final_tree=self.t.nodes,
                       base=self.base,
                       notes=self.notes, enabled=enabled, stateful=stateful,
                       crash=self.crash, euid_timeline=euids)
+
+    def _write_ret(self, sc, err: int) -> None:
+        """Write a call's return value into the variable it records it in."""
+        idx = sc.ret_index
+        if idx is None or idx < 0:
+            return
+        vs = self.p.variables
+        if not (0 <= idx < len(vs)):
+            return
+        # A successful call that allocated a descriptor has already written
+        # the descriptor number into the variable; a failure writes the
+        # *negative* errno, which is what the guest's executor leaves
+        # behind -- the raw return value of the syscall, -14 for a failed
+        # openat.  The sign matters: a later call reads the variable as a
+        # descriptor number, and 14 is a valid one while -14 is not.
+        if err == E_OK and idx in self.fds:
+            return
+        self._write_var(vs[idx],
+                        (-err).to_bytes(8, "little", signed=True))
     def _args(self, sc):
         return [self._arg(a) for a in sc.args]
     def _a(self, sc, i, default=0):

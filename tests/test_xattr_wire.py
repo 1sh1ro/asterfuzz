@@ -17,7 +17,7 @@ These tests fail if any of the three comes back.
 """
 from oracle import syscalls as S
 from oracle.model import (SysReplay, Tree, POSIX_ACL_NAMES, E_OK,
-                          E_NOENT, E_ERANGE, E_OPNOTSUPP)
+                          E_NOENT, E_ERANGE, E_OPNOTSUPP, E_XATTR_E2BIG)
 from oracle.program import Program, Arg, Syscall
 
 NR = {"setxattr": 188, "getxattr": 191, "listxattr": 194, "removexattr": 197}
@@ -84,9 +84,24 @@ def test_setxattr_truncates_to_a_smaller_size():
     assert rep.final_tree["d1/a_rw"]["xattrs"]["user.foo"] == b"bar"
 
 
-def test_setxattr_rejects_a_negative_size():
+def test_setxattr_answers_e2big_for_a_negative_size():
+    """The size is an unsigned length, so a negative one is a huge length.
+
+    Measured on Linux 5.15:
+
+        setxattr(path, name, value, size=-2,  flags=0)  -> E2BIG
+        setxattr(path, name, value, size=16,  flags=-2) -> EINVAL
+
+    The model used to answer ERANGE for a negative size. No Linux version
+    produces ERANGE here: the size is taken as an unsigned length at the
+    syscall's entry, so -2 becomes a large positive number and the answer
+    is E2BIG, the same as for any other size past the limit.
+
+    The old answer made the model's `setxattr:34:95` finding a model
+    artifact; the correct one turns it into a real divergence from Linux.
+    """
     prog = _set("user.foo", "bar", -1)
-    assert SysReplay(prog, base=_tree()).replay().expects == [E_ERANGE]
+    assert SysReplay(prog, base=_tree()).replay().expects == [E_XATTR_E2BIG]
 
 
 # -- 3. POSIX ACL names -------------------------------------------------------
