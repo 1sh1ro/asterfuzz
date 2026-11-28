@@ -28,8 +28,8 @@ mod oracle;
 mod pool;
 mod prog;
 mod shared;
-mod snapshot;
 mod tuner;
+mod snapshot;
 
 mod syscalls;
 
@@ -557,20 +557,6 @@ fn main() {
     let keep_on_finding = std::env::var("ASTERFUZZ_KEEP_ON_FINDING")
         .map(|s| s != "0")
         .unwrap_or(true);
-    // Whether the mix between the two classes of mutation is settled from
-    // the run's own yield, or pinned at the old hardcoded 0.5. "fixed"
-    // pins it, and is what the measurement compares against; anything else
-    // leaves it adaptive.
-    let adaptive_mix = std::env::var("ASTERFUZZ_MUTATION_MIX")
-        .map(|s| s != "fixed")
-        .unwrap_or(true);
-    // How often a worker takes an input another worker found interesting.
-    // The old value was a hardcoded 5; the measurement needs to be able to
-    // set it, and 0 means "never share".
-    let shared_every: u64 = std::env::var("ASTERFUZZ_SHARED_EVERY")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(5);
     // Auto-minted baselines. §1b's denoised signal exists only when the
     // harness-shaped boot path is pre-spent, and the switch is an env var
     // that is easy to forget: an un-baselined guided run reports +35,666
@@ -1017,24 +1003,6 @@ fn run_round(
             &mut shared_published,
             &mut tuner,
         );
-        // The mix of mutations is settled from the run's own yield.  The
-        // tuner only moves once its window is full, and then it moves a
-        // little.  It is consulted here, once per round, because a weight
-        // that is only settled at the end of the run settles nothing: the
-        // rounds it would have changed have already been run.
-        if adaptive_mix {
-            if let Some(next) = tuner.adjust(mutator.structural_weight()) {
-                mutator.set_structural_weight(next);
-                eprintln!(
-                    "[afl] mutation mix: structural {:.2} (structural {} rounds {} gains, argument {} rounds {} gains)",
-                    next,
-                    tuner.seen().0,
-                    tuner.gained().0,
-                    tuner.seen().1,
-                    tuner.gained().1,
-                );
-            }
-        }
         // Image first: which filesystem this input runs against is drawn
         // before the program is mutated, and it stays fixed while the
         // program's mutation steps run. Zero means the pristine seed; anything
@@ -1053,10 +1021,7 @@ fn run_round(
         // fuzzers side by side rather than one campaign. The input joins
         // this worker's pool too, so it is not replayed once and forgotten.
         if let Some(sc) = shared.as_mut() {
-            // A divisor of zero panics, so "never share" is a separate
-            // case rather than a remainder against zero.
-            let take_shared = shared_every > 0 && i % shared_every == 0;
-            if take_shared {
+            if i % 5 == 0 {
                 if let Some(si) = sc.take() {
                     shared_taken += 1;
                     pool.push(si.clone());
@@ -1092,7 +1057,7 @@ fn run_round(
                     mutator.splice_from(&mut rng, &mut inp.prog, &pool[j].prog),
                     mutator::MutClass::Structural,
                 ),
-                None => mutator.mutate_once(&mut rng, &mut inp.prog),
+                None => mutator.mutate_once_classed(&mut rng, &mut inp.prog),
             };
             if res == libafl::mutators::MutationResult::Mutated {
                 changed = true;
@@ -1100,19 +1065,6 @@ fn run_round(
                 // the coverage the round that used it produced.
                 tuner.note_class(class);
             }
-        }
-        if adaptive_mix && i % 32 == 31 {
-            // What the tuner has seen so far, so a run that never adjusts can
-            // be told apart from a run whose tuner is not being fed.
-            eprintln!(
-                "[afl] tuner: {} rounds seen (structural {}, argument {}), {} gains (structural {}, argument {})",
-                tuner.seen().0 + tuner.seen().1,
-                tuner.seen().0,
-                tuner.seen().1,
-                tuner.gained().0 + tuner.gained().1,
-                tuner.gained().0,
-                tuner.gained().1,
-            );
         }
         if !changed {
             continue;
@@ -1296,6 +1248,20 @@ fn run_round(
         &mut shared_published,
         &mut tuner,
     );
+
+    // The mix of mutations is settled from the run's own yield. The tuner
+    // only moves once its window is full, and then it moves a little.
+    if let Some(next) = tuner.adjust(mutator.structural_weight()) {
+        mutator.set_structural_weight(next);
+        eprintln!(
+            "[afl] mutation mix: structural {:.2} (structural {} rounds {} gains, argument {} rounds {} gains)",
+            next,
+            tuner.seen().0,
+            tuner.gained().0,
+            tuner.seen().1,
+            tuner.gained().1,
+        );
+    }
 
     if coverage {
         // `functions_covered` / `features_covered` are the unions the run saw,

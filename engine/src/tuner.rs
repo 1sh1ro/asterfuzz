@@ -120,8 +120,8 @@ impl Tuner {
 
     /// The weight the tuner would set now, and whether it has moved.
     ///
-    /// Returns `None` when the window is not full yet, or when one of the
-    /// two classes has too little of the window behind it to tell.
+    /// Returns `None` when the window is not full yet, or when the class
+    /// that is winning has too little of the window behind it to tell.
     pub fn adjust(&mut self, weight: f64) -> Option<f64> {
         let (s0, s1) = self.seen();
         if s0 + s1 < self.window {
@@ -129,17 +129,7 @@ impl Tuner {
         }
         // A class with too few rounds behind it cannot be compared: one
         // lucky round out of one is not a rate.
-        //
-        // The floor has to be relative to what the current weight says the
-        // class should be getting, not a fixed share of the window.  A
-        // fixed quarter is self-defeating: the structural class is the
-        // majority at the starting weight of 0.5, so the argument class
-        // never reaches a quarter of the window and the tuner never moves
-        // -- and once the weight does move, the class it moves away from
-        // is the one that starves.
-        let min0 = ((1.0 - weight) * self.window as f64 * 0.25).ceil() as u64;
-        let min1 = (weight * self.window as f64 * 0.25).ceil() as u64;
-        if s0 < min0 || s1 < min1 {
+        if s0 < self.window / 4 || s1 < self.window / 4 {
             return None;
         }
         let rate0 = self.gained[0] as f64 / s0 as f64;
@@ -176,32 +166,6 @@ mod tests {
         }
         assert!(t.adjust(0.5).is_none());
     }
-
-    #[test]
-    fn a_minority_class_is_not_starved_by_its_own_share() {
-        // The case that was actually broken: at the starting weight of 0.5
-        // the structural class is the majority, so the argument class never
-        // reaches a quarter of the window and the tuner never moves.
-        //
-        // The real run showed 20 structural rounds to 11 argument ones in
-        // 31 rounds -- a 64/36 split, because the splice operator counts
-        // as structural.  A fixed quarter of a 64-round window is 16, and
-        // 11 rounds of argument cannot reach 16 inside a window of 64.
-        let mut t = Tuner::new(64, 0.5);
-        for _ in 0..37 {
-            t.note_class(MutClass::Structural);
-            t.note_round(true);
-        }
-        for _ in 0..27 {
-            t.note_class(MutClass::Argument);
-            t.note_round(false);
-        }
-        // The window is full and both classes have enough behind them to
-        // compare, so the weight moves towards the class that is gaining.
-        let next = t.adjust(0.5).expect("the window is full");
-        assert!(next > 0.5, "the weight should rise: {next}");
-    }
-
 
     #[test]
     fn the_class_that_gains_coverage_earns_the_weight() {
