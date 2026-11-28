@@ -488,7 +488,7 @@ impl SysMutator {
     /// is worth: the run knows how often a structural edit produced new
     /// coverage and how often an argument edit did, and that is what the
     /// weight should be set from.
-    pub fn mutate_once_classed(
+    pub fn mutate_once(
         &mut self,
         rng: &mut impl Rng,
         p: &mut Prog,
@@ -498,10 +498,6 @@ impl SysMutator {
         } else {
             (self.argument(rng, p), MutClass::Argument)
         }
-    }
-
-    pub fn mutate_once(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
-        self.mutate_once_classed(rng, p).0
     }
 
     /// AFL's splice, expressed in the discrete program space: re-issue a call

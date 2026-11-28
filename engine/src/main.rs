@@ -1089,7 +1089,7 @@ fn run_round(
                     mutator.splice_from(&mut rng, &mut inp.prog, &pool[j].prog),
                     mutator::MutClass::Structural,
                 ),
-                None => mutator.mutate_once_classed(&mut rng, &mut inp.prog),
+                None => mutator.mutate_once(&mut rng, &mut inp.prog),
             };
             if res == libafl::mutators::MutationResult::Mutated {
                 changed = true;
