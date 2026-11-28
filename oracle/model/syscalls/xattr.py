@@ -1,7 +1,7 @@
 """Extended attributes, including the wire format."""
 
 from ..errors import (
-    E_ACCES, E_BADF, E_ERANGE, E_EXIST, E_INVAL, E_NODATA, E_OK,
+    E_ACCES, E_BADF, E_EXIST, E_INVAL, E_NODATA, E_OK,
     E_XATTR_E2BIG, E_XATTR_NODATA,
 )
 from ..paths import canon
@@ -29,23 +29,35 @@ class _XattrOps:
                                path=canon(fd.path))
     def _set_xattr(self, node, sc, name_i, val_i, flag_i=None, size_i=None,
                    path=None):
+        """setxattr's checks, in the order Linux does them.
+
+        Measured on Linux 5.15, one variable changed at a time:
+
+            missing path, bad flags, bad size, bad name -> ENOENT
+            good path,   bad flags, bad size, bad name -> EINVAL
+            good path,   good flags, bad size, bad name -> E2BIG
+            good path,   good flags, good size, bad name -> EOPNOTSUPP
+
+        So the order is path, then flags, then size, then the name. The
+        old code checked size first, then flags, then the name, and it
+        answered ERANGE for a negative size.
+
+        The negative size is the interesting one. Linux takes the size as
+        an unsigned length at the syscall's entry, so -2 becomes a huge
+        positive number and the answer is E2BIG -- the same answer as any
+        other size past the limit. The old code answered ERANGE, which no
+        Linux version produces here.
+
+        The flags word was checked *after* the size, so a program with a
+        mutated flags word and a large size got E2BIG where Linux gives
+        EINVAL.
+        """
         name = self._str(self._a(sc, name_i))
         val = self._bytes_of(self._a(sc, val_i))
         if size_i is not None:
             size = self._int(self._a(sc, size_i))
-            if size < 0:
-                return E_ERANGE
-            # Linux caps the declared size at the syscall's entry: E2BIG
-            # before the name is parsed, before the flags are validated, and
-            # before any byte is copied. The depth campaign's fsetxattr with
-            # a mutated size variable (the bytes of a path string read as an
-            # integer) answered E2BIG here while the model, checking the
-            # name first, answered EINVAL.
-            if size > xattr_max_value(name.split(".", 1)[0]):
-                return E_XATTR_E2BIG
-            # Linux stores exactly `size` bytes.  Bytes past that were never
-            # handed to the kernel and must not reappear in a later read.
-            val = val[:size]
+        else:
+            size = None
         flags = self._int(self._a(sc, flag_i)) if flag_i is not None else 0
         if flags & ~0x3:
             # XATTR_CREATE (1) and XATTR_REPLACE (2) are the whole
@@ -54,6 +66,14 @@ class _XattrOps:
             # (the live run's fsetxattr(trusted.*, 4064, flags=11) answered
             # 22 where the model reached the not-in-xattrs branch).
             return E_INVAL
+        if size is not None:
+            # The size is an unsigned length. A negative one is not
+            # ERANGE: it is a huge length, and the answer is E2BIG.
+            if size < 0 or size > xattr_max_value(name.split(".", 1)[0]):
+                return E_XATTR_E2BIG
+            # Linux stores exactly `size` bytes.  Bytes past that were never
+            # handed to the kernel and must not reappear in a later read.
+            val = val[:size]
         e = xattr_name_errno(name)
         if e:
             return e
