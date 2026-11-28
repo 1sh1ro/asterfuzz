@@ -326,9 +326,18 @@ impl SharedFeatures {
     /// not kept a second time.
     pub fn insert_all(&mut self, feats: &HashSet<u64>) -> usize {
         self.refresh();
+        // The union of the other workers' features, built once. Asking each
+        // feature whether it is in every shard in turn would be O(features
+        // x shards) per round, and the round carries tens of thousands of
+        // features.
+        let others: HashSet<u64> = self
+            .others
+            .values()
+            .flat_map(|(s, _)| s.iter().copied())
+            .collect();
         let mut gained = 0;
         for f in feats {
-            if !self.mine.contains(f) && !self.others.values().any(|(s, _)| s.contains(f)) {
+            if !self.mine.contains(f) && !others.contains(f) {
                 gained += 1;
             }
         }
