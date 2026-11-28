@@ -557,6 +557,13 @@ fn main() {
     let keep_on_finding = std::env::var("ASTERFUZZ_KEEP_ON_FINDING")
         .map(|s| s != "0")
         .unwrap_or(true);
+    // Whether the mix between the two classes of mutation is settled from
+    // the run's own yield, or pinned at the old hardcoded 0.5. "fixed"
+    // pins it, and is what the measurement compares against; anything else
+    // leaves it adaptive.
+    let adaptive_mix = std::env::var("ASTERFUZZ_MUTATION_MIX")
+        .map(|s| s != "fixed")
+        .unwrap_or(true);
     // Auto-minted baselines. §1b's denoised signal exists only when the
     // harness-shaped boot path is pre-spent, and the switch is an env var
     // that is easy to forget: an un-baselined guided run reports +35,666
@@ -1251,16 +1258,18 @@ fn run_round(
 
     // The mix of mutations is settled from the run's own yield. The tuner
     // only moves once its window is full, and then it moves a little.
-    if let Some(next) = tuner.adjust(mutator.structural_weight()) {
+    if adaptive_mix {
+        if let Some(next) = tuner.adjust(mutator.structural_weight()) {
         mutator.set_structural_weight(next);
-        eprintln!(
-            "[afl] mutation mix: structural {:.2} (structural {} rounds {} gains, argument {} rounds {} gains)",
-            next,
-            tuner.seen().0,
-            tuner.gained().0,
-            tuner.seen().1,
-            tuner.gained().1,
-        );
+            eprintln!(
+                "[afl] mutation mix: structural {:.2} (structural {} rounds {} gains, argument {} rounds {} gains)",
+                next,
+                tuner.seen().0,
+                tuner.gained().0,
+                tuner.seen().1,
+                tuner.gained().1,
+            );
+        }
     }
 
     if coverage {
