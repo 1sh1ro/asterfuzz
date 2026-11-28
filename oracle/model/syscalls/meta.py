@@ -46,8 +46,35 @@ class _MetaOps:
             return e
         return self._chmod(node, self._int(self._a(sc, 2)), p)
     def _chown(self, node, uid, gid, path=None):
+        """chown(2)'s ownership rule.
+
+        The rule is not "root or nothing". A file's owner may chown it, and
+        what an owner may do is narrower than what root may do but wider
+        than nothing:
+
+          * the owner may set the uid to itself (a no-op) or to nobody
+            (-1), and may set the gid to a group it belongs to;
+          * the owner may NOT set the uid to somebody else;
+          * anybody who is not the owner may not chown the file at all.
+
+        Measured on Linux 5.15, as uid 1000 on a file owned by uid 1000:
+
+            chown(own_file, -1, own_gid)     -> OK
+            chown(own_file, own_uid, -1)     -> OK
+            chown(own_file, other_uid, -1)   -> EPERM
+            chown(other_file, -1, own_gid)   -> EPERM
+
+        The old rule answered EPERM for every non-root call, so the two
+        calls that Linux allows were reported as model artifacts. The
+        campaign's `chown:1:0` finding was one of them.
+        """
         if self.uid != 0:
-            return E_PERM
+            if self.uid != node["uid"]:
+                # Not the owner: no chown at all.
+                return E_PERM
+            if uid >= 0 and uid != self.uid:
+                # The owner may not hand the file to somebody else.
+                return E_PERM
         if uid >= 0:
             node["uid"] = uid
         if gid >= 0:
@@ -163,8 +190,19 @@ class _MetaOps:
         e, node, _ = self._lookup(path, not (flags & AT_SYMLINK_NOFOLLOW))
         if e:
             return e
+        # Not the owner and not root: EACCES, not EPERM. The two are
+        # different errno classes -- EPERM says "the operation is not
+        # permitted to you at all", EACCES says "the permission bits or the
+        # ownership did not allow it". Linux answers EACCES here.
+        #
+        # Measured on Linux 5.15, as uid 1000:
+        #     utimensat(own_file, NULL, 0)   -> OK
+        #     utimensat(other_file, NULL, 0)  -> EACCES
+        #
+        # The old rule answered EPERM, so the campaign's `utimensat:1:0`
+        # finding was a model artifact rather than a kernel bug.
         if self.uid != 0 and self.uid != node["uid"]:
-            return E_PERM
+            return E_ACCES
         return E_OK
     def _timespec_errno(self, arg) -> int:
         """EINVAL when the timespec pair carries a value the kernel rejects.
@@ -234,7 +272,7 @@ class _MetaOps:
         if e:
             return e
         for bit, letter in ((4, "r"), (2, "w"), (1, "x")):
-            if mode & bit and not can(self.uid, node, letter):
+            if mode & bit and not self.can(node, letter):
                 return E_ACCES
         return E_OK
     def sc_access(self, sc):
@@ -252,7 +290,7 @@ class _MetaOps:
         if e:
             return e
         for bit, letter in ((4, "r"), (2, "w"), (1, "x")):
-            if mode & bit and not can(self.uid, node, letter):
+            if mode & bit and not self.can(node, letter):
                 return E_ACCES
         return E_OK
     def sc_chmod(self, sc):

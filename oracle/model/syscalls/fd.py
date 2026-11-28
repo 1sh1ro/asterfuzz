@@ -88,13 +88,13 @@ class _FdOps:
             return self._open_ret(sc, Fd("file", p, flags, 0))
         need = {O_WRONLY: "w", O_RDWR: "w"}.get(acc)
         if need is None:
-            if not can(self.uid, node, "r"):
+            if not self.can(node, "r"):
                 return E_ACCES
         else:
-            if not can(self.uid, node, need):
+            if not self.can(node, need):
                 return E_ACCES
         if flags & O_TRUNC:
-            if not can(self.uid, node, "w"):
+            if not self.can(node, "w"):
                 return E_ACCES
             node["size"] = 0
             node["pos"] = 0

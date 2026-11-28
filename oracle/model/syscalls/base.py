@@ -72,7 +72,19 @@ class _BaseOps:
             # its own literal lookups would see zero forever.
             vs = self.p.variables
             if 0 <= var_index < len(vs):
-                vs[var_index].value = num.to_bytes(8, "little")
+                self._write_var(vs[var_index],
+                                num.to_bytes(8, "little"))
+    def _write_var(self, v, raw: bytes) -> None:
+        """Write a variable's bytes.
+
+        The guest's executor writes a call's return value into the variable
+        the call records it in, so the model writes it there too: a later
+        call has to read the *result* of the earlier one rather than the
+        program's initial bytes.  The shadow replay keeps its own descriptor
+        table and reads the program's bytes for flags and lengths, so the
+        write does not change what it sees.
+        """
+        v.value = raw
     def _drop_fd(self, fd: Fd) -> None:
         for i, f in list(self.fds.items()):
             if f is fd:
@@ -83,6 +95,9 @@ class _BaseOps:
     @property
     def euid(self):
         return self.ids[1]
+    @property
+    def egid(self):
+        return self.gids[1]
     def _arg(self, a, fd=False):
         """Resolve one argument to (kind, payload).
 
@@ -141,6 +156,7 @@ class _BaseOps:
                 return ("buf", None)
             return ("lit", self._var_int(v))
         return ("lit", 0)
+
     def _var_bytes(self, a) -> bytes:
         """The raw contents of the variable an argument points at.
 
@@ -155,8 +171,7 @@ class _BaseOps:
         vs = self.p.variables
         i = a.index
         return bytes(vs[i].value or b"") if 0 <= i < len(vs) else b""
-    @staticmethod
-    def _var_int(v) -> int:
+    def _var_int(self, v) -> int:
         """The integer a variable holds, decoded from its bytes.
 
         `Variable.as_int` decodes only LONG variables and answers 0 for every
@@ -335,7 +350,17 @@ class _BaseOps:
         return E_OK, node
     def _parent_writable(self, node) -> bool:
         """Whether `node` may be searched and added to by this process."""
-        return can(self.uid, node, "x") and can(self.uid, node, "w")
+        return self.can(node, "x") and self.can(node, "w")
+
+    def can(self, node, bit: str) -> bool:
+        """The POSIX mode-bit check for this process's credentials.
+
+        The caller's group is part of the answer, so every check goes
+        through here rather than through `perms.can` directly: the group
+        class is consulted when the caller is not the owner but is in the
+        file's group.
+        """
+        return can(self.uid, node, bit, self.egid)
     def _searchable(self, p) -> int:
         """EACCES if any directory on the way to `p` cannot be searched.
 
@@ -358,7 +383,7 @@ class _BaseOps:
                 return E_OK          # reported by resolve() as ENOENT
             if node["type"] != "dir":
                 return E_OK          # likewise: the walk stops at a non-dir
-            if not can(self.uid, node, "x"):
+            if not self.can(node, "x"):
                 return E_ACCES
             cur = par
         return E_OK
@@ -377,7 +402,7 @@ class _BaseOps:
             return E_NOENT, None, p
         if pnode["type"] != "dir":
             return E_NOTDIR, None, p
-        if not can(self.uid, pnode, "x"):
+        if not self.can(pnode, "x"):
             return E_ACCES, None, p
         return E_OK, node, p
     def _check_name(self, path) -> int:
@@ -426,22 +451,54 @@ class _BaseOps:
                 self.notes.append(f"{sc.name}: no model")
                 continue
             try:
-                expects.append(int(handler(sc)))
+                err = int(handler(sc))
+                expects.append(err)
                 enabled.append(True)
             except _FdFault as fault:
                 # The kernel answers EBADF/ENOTDIR on the dirfd before it
                 # looks at the path, and so does the model.
-                expects.append(fault.errno)
+                err = fault.errno
+                expects.append(err)
                 enabled.append(True)
             except Exception as exc:            # a model bug, not a kernel bug
+                err = E_OK
                 expects.append(E_OK)
                 enabled.append(False)
                 self.notes.append(f"{sc.name}: model error {exc!r}")
+            # The guest's executor writes the raw return value into the
+            # variable the call records it in: the descriptor number on
+            # success, the negative errno on failure. The model has to
+            # mirror that, or a later call reads a stale value out of the
+            # variable and the model answers for a descriptor the guest
+            # never had. Measured on Linux: a failed openat leaves -14 in
+            # the variable, and a fallocate on that variable is EBADF --
+            # not ENODEV, which is what the model answered when it read
+            # the variable's initial zero instead.
+            self._write_ret(sc, err)
             stateful.append(self.fingerprint() != before)
         return Replay(expects=expects, final_tree=self.t.nodes,
                       base=self.base,
                       notes=self.notes, enabled=enabled, stateful=stateful,
                       crash=self.crash, euid_timeline=euids)
+
+    def _write_ret(self, sc, err: int) -> None:
+        """Write a call's return value into the variable it records it in."""
+        idx = sc.ret_index
+        if idx is None or idx < 0:
+            return
+        vs = self.p.variables
+        if not (0 <= idx < len(vs)):
+            return
+        # A successful call that allocated a descriptor has already written
+        # the descriptor number into the variable; a failure writes the
+        # *negative* errno, which is what the guest's executor leaves
+        # behind -- the raw return value of the syscall, -14 for a failed
+        # openat.  The sign matters: a later call reads the variable as a
+        # descriptor number, and 14 is a valid one while -14 is not.
+        if err == E_OK and idx in self.fds:
+            return
+        self._write_var(vs[idx],
+                        (-err).to_bytes(8, "little", signed=True))
     def _args(self, sc):
         return [self._arg(a) for a in sc.args]
     def _a(self, sc, i, default=0):
