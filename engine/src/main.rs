@@ -29,6 +29,7 @@ mod pool;
 mod prog;
 mod shared;
 mod snapshot;
+mod tuner;
 
 mod syscalls;
 
@@ -559,6 +560,20 @@ fn main() {
     let keep_on_finding = std::env::var("ASTERFUZZ_KEEP_ON_FINDING")
         .map(|s| s != "0")
         .unwrap_or(true);
+    // Whether the mix between the two classes of mutation is settled from
+    // the run's own yield, or pinned at the old hardcoded 0.5. "fixed"
+    // pins it, and is what the measurement compares against; anything else
+    // leaves it adaptive.
+    let adaptive_mix = std::env::var("ASTERFUZZ_MUTATION_MIX")
+        .map(|s| s != "fixed")
+        .unwrap_or(true);
+    // How often a worker takes an input another worker found interesting.
+    // The old value was a hardcoded 5; the measurement needs to be able to
+    // set it, and 0 means "never share".
+    let shared_every: u64 = std::env::var("ASTERFUZZ_SHARED_EVERY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5);
     // Auto-minted baselines. §1b's denoised signal exists only when the
     // harness-shaped boot path is pre-spent, and the switch is an env var
     // that is easy to forget: an un-baselined guided run reports +35,666
@@ -783,6 +798,10 @@ fn run_round(
     // background thread while the next seed's guest works, so the seed's
     // own verdict lands one seed later.
     let mut pending_seed: Option<(usize, usize)> = None;
+    // The mix of mutations, settled from what the run has measured. The
+    // weight it starts from is the old hardcoded 0.5; from there it moves
+    // towards whichever class of mutation is actually gaining coverage.
+    let mut tuner = tuner::Tuner::default();
     // The corpus the workers share. `None` means this run is on its own,
     // which is the default: a single worker has nobody to share with.
     let mut shared: Option<shared::SharedCorpus> = if shared_dir.is_empty() {
@@ -1025,7 +1044,29 @@ fn run_round(
             &mut pool,
             &mut shared,
             &mut shared_published,
+            &mut tuner,
         );
+        // The mix of mutations is settled from the run's own yield.  The
+        // tuner only moves once its window is full, and then it moves a
+        // little.  It is consulted here, once per round, because a weight
+        // that is only settled at the end of the run settles nothing: the
+        // rounds it would have changed have already been run.
+        if adaptive_mix {
+            if let Some(a) = tuner.adjust(mutator.structural_weight()) {
+                mutator.set_structural_weight(a.weight);
+                eprintln!(
+                    "[afl] mutation mix: structural {:.2} (was {:.2}; structural {} rounds {} gains at {:.3}/round, argument {} rounds {} gains at {:.3}/round)",
+                    a.weight,
+                    a.from,
+                    a.rounds[0],
+                    a.gains[0],
+                    a.rates[0],
+                    a.rounds[1],
+                    a.gains[1],
+                    a.rates[1],
+                );
+            }
+        }
         // Image first: which filesystem this input runs against is drawn
         // before the program is mutated, and it stays fixed while the
         // program's mutation steps run. Zero means the pristine seed; anything
@@ -1044,7 +1085,10 @@ fn run_round(
         // fuzzers side by side rather than one campaign. The input joins
         // this worker's pool too, so it is not replayed once and forgotten.
         if let Some(sc) = shared.as_mut() {
-            if i % 5 == 0 {
+            // A divisor of zero panics, so "never share" is a separate
+            // case rather than a remainder against zero.
+            let take_shared = shared_every > 0 && i % shared_every == 0;
+            if take_shared {
                 if let Some(si) = sc.take() {
                     shared_taken += 1;
                     pool.push(si.clone());
@@ -1073,13 +1117,34 @@ fn run_round(
             } else {
                 None
             };
-            let res = match donor {
-                Some(j) => mutator.splice_from(&mut rng, &mut inp.prog, &pool[j].prog),
+            // A splice moves a shape between lineages, so it counts as a
+            // structural mutation for the tuner.
+            let (res, class) = match donor {
+                Some(j) => (
+                    mutator.splice_from(&mut rng, &mut inp.prog, &pool[j].prog),
+                    mutator::MutClass::Structural,
+                ),
                 None => mutator.mutate_once(&mut rng, &mut inp.prog),
             };
             if res == libafl::mutators::MutationResult::Mutated {
                 changed = true;
+                // The tuner learns which class of mutation is paying from
+                // the coverage the round that used it produced.
+                tuner.note_class(class);
             }
+        }
+        if adaptive_mix && i % 32 == 31 {
+            // What the tuner has seen so far, so a run that never adjusts can
+            // be told apart from a run whose tuner is not being fed.
+            eprintln!(
+                "[afl] tuner: {} rounds seen (structural {}, argument {}), {} gains (structural {}, argument {})",
+                tuner.seen().0 + tuner.seen().1,
+                tuner.seen().0,
+                tuner.seen().1,
+                tuner.gained().0 + tuner.gained().1,
+                tuner.gained().0,
+                tuner.gained().1,
+            );
         }
         if !changed {
             continue;
@@ -1269,6 +1334,7 @@ fn run_round(
         &mut pool,
         &mut shared,
         &mut shared_published,
+        &mut tuner,
     );
 
     if coverage {
@@ -1786,6 +1852,7 @@ fn settle_round(
     pool: &mut Vec<SysInput>,
     shared: &mut Option<shared::SharedCorpus>,
     shared_published: &mut u64,
+    tuner: &mut tuner::Tuner,
 ) {
     let Some(p) = pending.take() else {
         return;
@@ -1812,6 +1879,9 @@ fn settle_round(
     for h in fns {
         seen_functions.insert(h);
     }
+    // The tuner learns which class of mutation is paying: a round that
+    // gained coverage is credited to the class that produced it.
+    tuner.note_round(gained > 0);
     let cov_interesting = gained > 0 && !cov_measure_only;
     let mut feedback_disp = if coverage {
         format!(
