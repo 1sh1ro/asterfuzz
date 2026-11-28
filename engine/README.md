@@ -624,24 +624,54 @@ the map, because every worker has it from the first second. Without that
 the first round of every worker would be credited with discovering the
 whole baseline.
 
+The two questions are different, and the map answers only one of them:
+
+- **keep** is the *worker's own* novelty. The worker keeps what it found
+  even when another worker got there first, because otherwise it has
+  nothing to mutate and nothing to publish.
+- **publish** is the *campaign-wide* novelty. An input that reached
+  nothing the campaign had not reached yet is not handed over: the other
+  workers would find the same features again. That is where the duplicate
+  programs go.
+
+An input that carried a new finding is published either way: a bug the
+coverage map has already seen is still a bug.
+
 The per-worker map still absorbs every feature the worker saw, so the run's
 own totals (`functions_covered`, `features_covered`) do not change. What
-changes is which inputs are kept: an input that reached nothing new *to the
-campaign* is not kept a second time.
+changes is what the workers hand to each other.
 
     ASTERFUZZ_SHARED_MAP=0     # the old behaviour: a map per worker (default)
     ASTERFUZZ_SHARED_MAP=1     # one map for the campaign
 
 How often a worker takes an input another worker found is
 `ASTERFUZZ_SHARED_EVERY`: every N rounds, with 0 meaning never. It was
-hardcoded to 5 and never measured, so it was measured -- three settings,
-four workers each, same seed and fixtures -- and the difference between
-the settings was inside the worker-to-worker spread of a single setting.
-The switch is there so that the measurement can be repeated, and so that
-the value can be changed without a rebuild.
+hardcoded to 5 and never measured, so it was measured.
+
+Three settings in the same order of magnitude -- every 5, every 20, never
+-- made no difference: the difference between them was inside the
+worker-to-worker spread of a single setting, and the one pair that looked
+like a result did not reproduce when the same setting was run twice.
+
+Taking from the shared corpus *every round* is a different order of
+magnitude, and it does make a difference. Measured over four workers and
+200 rounds, two runs of each setting:
+
+                        every20    every1     diff      same-setting bar
+    corpus              154.2      167.4    +13.1           7.2
+    findings             50.9       60.8     +9.9           5.0
+    functions          37785.9   37813.2    +27.4          40.0
+    fuzzer_added        1353.0     1459.0   +106.0          41.5
+    fuzzer_added_features 7120.9   7362.0   +241.1         194.2
+
+The sign is the same in both repeat pairs for every metric, and the
+findings and the fuzzer-added features are outside the bar. So the
+frequency matters after all -- the earlier three settings were all
+"rarely", and "every round" is a different regime.
 
     ASTERFUZZ_SHARED_EVERY=5     # the old value
     ASTERFUZZ_SHARED_EVERY=20
+    ASTERFUZZ_SHARED_EVERY=1     # take from the shared corpus every round
     ASTERFUZZ_SHARED_EVERY=0     # never take another worker's input
 
 
