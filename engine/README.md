@@ -588,8 +588,67 @@ The coverage map is *not* shared. Each worker keeps its own `seen_features`,
 so a feature another worker already has is still novel to this one and the
 input is kept. That can only keep more, never fewer.
 
+How often a worker takes an input another worker found is
+`ASTERFUZZ_SHARED_EVERY`: every N rounds, with 0 meaning never. It was
+hardcoded to 5 and never measured, so it was measured -- three settings,
+four workers each, same seed and fixtures -- and the difference between
+the settings was inside the worker-to-worker spread of a single setting.
+The switch is there so that the measurement can be repeated, and so that
+the value can be changed without a rebuild.
+
+    ASTERFUZZ_SHARED_EVERY=5     # the old value
+    ASTERFUZZ_SHARED_EVERY=20
+    ASTERFUZZ_SHARED_EVERY=0     # never take another worker's input
+
+
 A worker that dies is restarted by the scheduler, up to eight times; the
 restarted worker picks the corpus back up from the shared directory.
+
+### The mutation mix
+
+The mutator has two classes of edit. A **structural** one changes the shape
+of the program -- which calls it makes, in what order -- while an
+**argument** one changes a value inside a call. The weight between them
+used to be a hardcoded 0.5, on the reasoning that "an argument tweak and a
+sequence edit get comparable numbers of attempts". That is a guess about a
+kernel, and it has to be wrong for some of them.
+
+The run can measure it. Every round reports how many features it gained,
+and the mutator reports which class produced that round. The class that
+keeps producing coverage earns more of the next rounds; the class that
+keeps producing nothing loses. Three things keep that from being noise:
+it reacts to a *rate* over a window of rounds rather than to single
+rounds, a class with too little of the window behind it is not compared at
+all, and the weight moves a little at a time (at most 0.05) and stays
+inside the range a probability can take.
+
+The window is counted in rounds rather than in gains because the gains are
+too rare to be a clock: a run may go a thousand rounds without gaining
+anything and still be about to.
+
+**This does not make the fuzzer faster, and it is not claimed to.** Four
+runs of 200 iterations each, the same seed and fixtures, two arms of the
+old fixed mix and two of the adaptive one -- the second pair is what makes
+the first pair readable:
+
+```
+fixed    0.50: functions 37867 / 37840   features 55615 / 55380
+adaptive    : functions 37871 / 37857   features 55514 / 55480
+```
+
+The tuner works -- it moved twice in one arm, 0.50 -> 0.45 -> 0.50 -- but
+the difference between the settings is inside the noise: 4 functions
+against a within-setting spread of up to 27, 101 features against 235.
+The guest's coverage is not bit-identical between two boots of the same
+image, so the baseline itself moved by 39 features between two runs of
+the *same* setting. The mix is not the bottleneck at this scale.
+
+The switch keeps the old behaviour available, and the measurement
+reproducible:
+
+    ASTERFUZZ_MUTATION_MIX=fixed     # pin the mix at 0.5 (the old behaviour)
+    ASTERFUZZ_MUTATION_MIX=adaptive  # let the run settle it (the default)
+
 
 ### Crash recovery
 
