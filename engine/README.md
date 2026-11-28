@@ -90,6 +90,7 @@ aborts after three consecutive ones.
 | `src/syscalls.rs` | the syscall template table, loaded from `syscalls.txt` |
 | `src/operators.rs` | the reviewed argument values, loaded from `operators.txt` |
 | `src/mutator.rs` | `SysMutator` — the two mutation classes |
+| `src/tuner.rs` | the mix between the two classes, settled from the run's yield |
 | `src/executor.rs` | QEMU boot, workload staging, bitmap readback |
 | `src/oracle.rs` | bridge to the Python oracle, plus finding dedup |
 | `src/snapshot.rs` | the snapshot guest: QMP/HMP, `savevm`/`loadvm`, recovery |
@@ -99,7 +100,9 @@ aborts after three consecutive ones.
 
 ## Mutation
 
-Two classes, separately weighted, chosen at random per step:
+Two classes, separately weighted, chosen at random per step. The weight
+between them is not a constant: it starts at 0.5 and is settled from what
+the run measures — see *The mix* below.
 
 **Structural** — add a syscall, delete one, split one, duplicate one, move one.
 Splitting is a distinct operator rather than two inserts because the interesting
@@ -131,6 +134,49 @@ The table is generated from `syscalls.py` by `tools/dumpsys.py`, not retyped in
 Rust, so the generator and the mutator cannot disagree about which argument
 positions are pinned. A copy is committed at `engine/syscalls.txt`, and
 `tests/test_syscalls_table.py` fails if it stops matching the generator.
+
+## The mix: the weight between the two classes is measured, not guessed
+
+The two classes above reach different code. A structural edit changes the
+*shape* of the program — which calls it makes, in what order — while an
+argument edit changes a value inside a call. A filesystem's answers usually
+turn on the shape; a parser's turn on the bytes. Which one is worth more
+depends on the kernel, and the mix used to be a hardcoded 0.5 on the
+reasoning that "an argument tweak and a sequence edit get comparable
+numbers of attempts". That is a guess about a kernel, and it has to be
+wrong for some of them.
+
+The run can measure it. Every round reports how many features it gained,
+and the mutator reports which class produced the round. The class that
+keeps producing coverage earns more of the next rounds; the class that
+keeps producing nothing loses. `src/tuner.rs` is that.
+
+Three things keep it from being noise:
+
+- **It reacts to a rate, not to a round.** Most rounds gain nothing at
+  all, whichever class they came from, so a single round that gained
+  nothing says very little. The tuner compares the two classes' *rates*
+  over a window of 64 rounds.
+
+- **A class with too little of the window behind it is not compared.** One
+  lucky round out of one is not a rate, so a class needs a quarter of the
+  rounds its current weight says it should be getting before its rate
+  means anything. The floor follows the weight rather than being a fixed
+  share of the window: a fixed quarter is self-defeating, because the
+  structural class is the majority at the starting weight of 0.5 -- the
+  splice operator counts as structural -- so the argument class never
+  reaches a quarter of the window and the tuner never moves. And once the
+  weight *had* moved, a fixed floor would want a quarter of the window
+  from the class the weight was starving.
+
+- **It moves a little.** The step is at most 0.05, and the weight stays
+  inside the range a probability can take. A run that is halfway through
+  finding a new corner of the kernel should not have its mix rewritten
+  underneath it.
+
+The window is counted in rounds rather than in gains because the gains are
+too rare to be a clock: a run may go a thousand rounds without gaining
+anything and still be about to.
 
 ## The path pool: following Hydra
 
