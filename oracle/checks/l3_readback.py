@@ -28,6 +28,10 @@ def readback_mismatches(r):
     exp = Expected(r.base_image)
     table = FDTable()
     pos = {}
+    # Which descriptors were opened for appending.  A write on one of them
+    # goes to the end of the file, not to the position the descriptor is
+    # sitting at, so the expectation has to know.
+    append = {}
     wrote = set()
     varval = [int.from_bytes(v.value or b"", "little")
               for v in r.prog.variables]
@@ -56,6 +60,8 @@ def readback_mismatches(r):
                     and not sc.args[2].is_variable else 0
                 if flags & 0o1000:            # O_TRUNC
                     exp.note_truncate(pth, 0)
+                if flags & 0o2000:            # O_APPEND
+                    append[fdno] = True
                 exp.note_open(pth)
         elif sc.name == "close" and ok:
             fdno = varval[sc.args[0].index] \
@@ -63,6 +69,7 @@ def readback_mismatches(r):
                 and 0 <= sc.args[0].index < len(varval) else None
             table.map.pop(fdno, None)
             pos.pop(fdno, None)
+            append.pop(fdno, None)
         elif sc.name in ("write", "writev", "pwrite64", "pwritev") and ok:
             fdno = varval[sc.args[0].index] \
                 if sc.args and sc.args[0].is_variable \
@@ -78,8 +85,19 @@ def readback_mismatches(r):
             buf = buffer_of(r.prog, sc.args[1]) if len(sc.args) > 1 else b""
             n = row["ret"]
             if sc.name == "write" and 0 < n <= len(buf):
-                exp.note_write(pth, buf[:n], pos.get(fdno, 0) + off)
-                pos[fdno] = pos.get(fdno, 0) + n
+                # An appending descriptor writes at the *end* of the file,
+                # not at the position it happens to be sitting at.  A
+                # writev and a pwrite are not affected: a pwrite has an
+                # explicit offset, and a writev on an appending
+                # descriptor still appends -- but the trace hands back
+                # one count for the whole call, so only the plain write
+                # is booked here.
+                if append.get(fdno):
+                    at = len(exp.bytes_of(pth) or b"")
+                else:
+                    at = pos.get(fdno, 0)
+                exp.note_write(pth, buf[:n], at + off)
+                pos[fdno] = at + n
                 wrote.add(pth)
     mism = []
     for pth in sorted(wrote):
