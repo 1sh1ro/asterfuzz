@@ -187,8 +187,14 @@ fn main() {
     // repopulates this directory -- so parallel runs (or a repro booting
     // alongside a campaign) need their own copy or they race on the files.
     let fixdir = std::path::PathBuf::from(
-        std::env::var("ASTERFUZZ_FIXDIR")
-            .unwrap_or_else(|_| "/home/ubuntu/asterfuzz/fixtures".to_string()),
+        std::env::var("ASTERFUZZ_FIXDIR").unwrap_or_else(|_| {
+            // $HOME rather than a named account: the engine has to work on a
+            // box that is not the one these paths were written on.
+            format!(
+                "{}/asterfuzz/fixtures",
+                std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".to_string())
+            )
+        }),
     );
     // A pre-minted pool replaces the builder: a calibration phase writes its
     // kept images into the fixdir and starts the run with the builder
