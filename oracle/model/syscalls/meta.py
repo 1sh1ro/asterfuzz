@@ -4,7 +4,7 @@ from ...program import PUCHAR, PVOID
 from ..errors import (
     AT_EACCESS, AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT,
     AT_SYMLINK_NOFOLLOW, E_ACCES, E_BADF, E_FAULT, E_INVAL, E_OK, E_PERM,
-    UTIME_NOW, UTIME_OMIT,
+    FCHOWNAT_FLAG_VALUES, UTIME_NOW, UTIME_OMIT,
 )
 from ..image import Arg_lit
 from ..paths import canon
@@ -67,8 +67,13 @@ class _MetaOps:
         return self._chown(node, self._int(self._a(sc, 1)),
                            self._int(self._a(sc, 2)), canon(fd.path))
     def sc_fchownat(self, sc):
-        path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         flags = self._int(self._a(sc, 4))
+        # The flag word is checked before the path is looked at, the way the
+        # kernel does it: a word fchownat does not accept is EINVAL whatever
+        # the path is. See errors.FCHOWNAT_FLAG_VALUES for the measured set.
+        if flags not in FCHOWNAT_FLAG_VALUES:
+            return E_INVAL
+        path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         e, node, p = self._lookup(path, not (flags & AT_SYMLINK_NOFOLLOW))
         if e:
             return e
