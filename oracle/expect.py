@@ -70,6 +70,17 @@ class Expected:
         else:
             b.extend(b"\0" * (length - len(b)))
 
+    def bytes_of(self, path: str):
+        """The bytes the model currently believes the file holds.
+
+        `None` when the file is one the model cannot read.  The readback
+        oracle needs the *length* of the file to place an appending write,
+        and reaching into `touched` for it would make the oracle know
+        about the expectation's internals.
+        """
+        b = self._bytes(path)
+        return None if b is None else bytes(b)
+
     def digest(self, path: str):
         b = self._bytes(path)
         if b is None:
