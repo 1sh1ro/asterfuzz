@@ -28,8 +28,8 @@ mod oracle;
 mod pool;
 mod prog;
 mod shared;
-mod tuner;
 mod snapshot;
+mod tuner;
 
 mod syscalls;
 
@@ -1053,7 +1053,10 @@ fn run_round(
         // fuzzers side by side rather than one campaign. The input joins
         // this worker's pool too, so it is not replayed once and forgotten.
         if let Some(sc) = shared.as_mut() {
-            if i % shared_every == 0 {
+            // A divisor of zero panics, so "never share" is a separate
+            // case rather than a remainder against zero.
+            let take_shared = shared_every > 0 && i % shared_every == 0;
+            if take_shared {
                 if let Some(si) = sc.take() {
                     shared_taken += 1;
                     pool.push(si.clone());
