@@ -630,6 +630,30 @@ death keeps the same death from being counted twice.
 `deaths` is the total, so the difference between it and the two phase
 counters is the number of deaths that happened between rounds.
 
+
+### The corpus queue
+
+Every input the run keeps is written to `out/queue` as a pair: the program
+in `<tag>.prog` and the feature set it reached in `<tag>.feats`, one
+feature id per line.
+
+`tools/cmin.py` distils a corpus by reading those `.feats` files and
+keeping the smallest subset that still covers the union, and the nightly
+pipeline points it at `$WORKDIR/out/queue`. Without the queue the
+distill -> promote -> inherit chain finds nothing and keeps nothing while
+still looking green, which is why the directory is created at startup and
+not left to whoever reads it.
+
+The feature ids in the file are the *pre-hash* strings
+`tools/blobfeatures.py` prints (`eb:` / `rb:`). The engine hashes features
+to u64 for its own novelty rule, but `DefaultHasher` is not stable across
+Rust versions, so a hashed id written to disk would not survive a rebuild.
+
+With more than one worker each worker has its own output directory, so the
+queues are `out/w0/queue`, `out/w1/queue` and so on. `cmin.py` reads one
+directory of `<tag>.feats` files, so a caller that wants the whole run's
+corpus has to point it at one worker's queue or gather the queues first.
+
 ## Judgement stays in Python
 
 Every input that reaches new coverage is written out and handed to
