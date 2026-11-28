@@ -210,53 +210,43 @@ class _IoOps:
     def sc_fallocate(self, sc):
         k, fd = self._arg(self._a(sc, 0), fd=True)
         # The order of the checks is the substance of the function, and it
-        # is the kernel's order, not the model's. Measured on 5.15:
+        # is vfs_fallocate's order (fs/open.c).  Flag validation comes first,
+        # so a bad mode reports EOPNOTSUPP or EINVAL even on a descriptor
+        # that is not open for writing; the FMODE_WRITE test comes next;
+        # the object type and the permission bits come after that.
+        # Measured on 5.15, 30 of the 64 modes answer EOPNOTSUPP purely
+        # because of which check fires first, so swapping any two of these
+        # changes the answer for a large slice of the corpus.
         #
-        #   1. the descriptor has to be live         -> EBADF
-        #   2. the offset and the length have to be sane -> EINVAL
-        #   3. the mode word has to be one the kernel supports -> EOPNOTSUPP
-        #   4. the descriptor has to be open for writing -> EBADF
-        #   5. the object type                        -> ENODEV / ESPIPE / EBADF
-        #
-        # Swapping any two of these changes the answer for a large slice of
-        # the corpus. The old order put the object type first and the
-        # descriptor check in the middle, so a fallocate on a character
-        # device answered ENODEV where Linux answers EBADF for a descriptor
-        # that was never opened, and EOPNOTSUPP where Linux answers ENODEV.
+        # The old order put the object type first and the descriptor check
+        # in the middle, so a fallocate on the console answered ENODEV where
+        # Linux answers EBADF for a descriptor that was never opened.
         #
         # fallocate(fd, mode, offset, len).  The argument order is not a
-        # detail: it was wrong here for the whole run, with `mode` read
-        # out of the fourth slot, and the guest probe that found it
+        # detail: it was wrong here for the whole run, with `mode` read out
+        # of the fourth slot, and the guest probe that found it
         # (`fallocate(fd, 0, -4096, 4096)` -> EINVAL) shows the kernel
-        # reading slot 1 as the mode and slot 2 as the offset.  Every "mode N
-        # returns X" claim that came out of the old order was really "some
-        # other slot held N", which is how a report came to say mode 5
-        # succeeds when no program ever put 5 in the mode slot.
+        # reading slot 1 as the mode and slot 2 as the offset.  Every
+        # "mode N returns X" claim that came out of the old order was
+        # really "some other slot held N", which is how a report came to
+        # say mode 5 succeeds when no program ever put 5 in the mode slot.
         if k != "fd":
             return E_BADF
         mode = self._int(self._a(sc, 1))
         off, length = self._int(self._a(sc, 2)), self._int(self._a(sc, 3))
 
-        # The mode word is validated before the descriptor's write access is
-        # looked at, and before the object type.  Measured on 5.15 against
-        # the seed image loop-mounted as ext2, for every one of the 64
-        # modes: a read-only descriptor with mode 0 is EBADF, but with
-        # mode 4 it is EOPNOTSUPP, because mode 4 is outside the mask the
-        # kernel supports and the kernel refuses the word before it looks
-        # at the descriptor at all.
-        #
-        # The order of these checks is the substance of the function, and it
-        # is vfs_fallocate's order (fs/open.c). Flag validation comes first,
-        # so a bad mode reports EOPNOTSUPP or EINVAL even on a descriptor that
-        # is not open for writing; the FMODE_WRITE test comes next; the object
-        # type and the permission bits come after that. Measured on 5.15, 30 of
-        # the 64 modes answer EOPNOTSUPP purely because of which check fires
-        # first, so swapping any two of these changes the answer for a large
-        # slice of the corpus.
+        # The offset and the length are checked before the mode word.
+        # Measured on the guest: fallocate with a negative offset is EINVAL
+        # whatever the mode, and so is a zero length.
         if off < 0 or length <= 0:
             return E_INVAL
         if mode & ~FA_SUPPORTED_MASK:
             return E_OPNOTSUPP
+        # The mode word's own rules come next, and their order is the
+        # guest's: a punch hole together with a zero range is unsupported,
+        # a punch hole without KEEP_SIZE is unsupported, and a collapse or
+        # an insert range combined with any other flag is EINVAL.  Every
+        # one of these was measured in the guest, over all 64 modes.
         if (mode & (FA_PUNCH_HOLE | FA_ZERO_RANGE)) == \
                 (FA_PUNCH_HOLE | FA_ZERO_RANGE):
             return E_OPNOTSUPP
@@ -280,13 +270,15 @@ class _IoOps:
         # EACCES is unreachable here; the old code returned it and turned
         # every read-only fallocate in the corpus into a finding.
         #
-        # The mode word is checked before this, so a mode the kernel does
-        # not support answers EOPNOTSUPP even on a read-only descriptor.
-        # Measured on 5.15: fallocate(fd, O_RDONLY, mode 4) is EOPNOTSUPP
-        # and fallocate(fd, O_RDONLY, mode 0) is EBADF.
+        # The mode word is checked before this, so a mode the filesystem
+        # does not support answers EOPNOTSUPP even on a read-only
+        # descriptor.  Measured in the guest: fallocate(fd, O_RDONLY,
+        # mode 2) is EOPNOTSUPP and fallocate(fd, O_RDONLY, mode 0) is
+        # EBADF -- the mode word's own rules first, then the descriptor's
+        # write access, then the filesystem's support for the mode.
         if not (fd.flags & O_ACCMODE):
             return E_BADF
-        # The object type comes last. Measured on 5.15: a directory is
+        # The object type comes last.  Measured on 5.15: a directory is
         # EBADF (it is not open for writing), a pipe is ESPIPE, and a
         # character device is ENODEV.
         if node["type"] == "fifo":
@@ -295,16 +287,38 @@ class _IoOps:
             return E_BADF
         if node["type"] != "file":
             return E_NODEV
-        # ext2 punches holes and does nothing else.  Every mode that is not
-        # exactly PUNCH_HOLE|KEEP_SIZE is unsupported, including the plain
-        # allocate that a mode of 0 asks for.
+
+        # The mode table is the *guest's*, not Linux's.  Asterinas' ext2
+        # and Linux's ext2 answer three of the sixty-four modes
+        # differently, and the differences are exactly the ones a campaign
+        # runs into:
         #
-        # The whole 64-mode table is pinned by tests/test_model_fallocate.py
-        # against the kernel's own measurements, so the rules above are the
-        # specification rather than a summary of it.
-        if mode != FA_EXT2_MODES:
+        #     mode 0  (the plain allocate)   the guest says OK,
+        #                                       Linux's ext2 says EOPNOTSUPP
+        #     mode 1  (KEEP_SIZE alone)       the guest says OK,
+        #                                       Linux's ext2 says EOPNOTSUPP
+        #     mode 3  (PUNCH_HOLE|KEEP_SIZE)  the guest says EOPNOTSUPP,
+        #                                       Linux's ext2 says OK
+        #
+        # The guest implements the plain allocate and does not implement the
+        # punch hole; Linux's ext2 is the other way round.  The model
+        # predicts the guest, so the guest's table is the one here.
+        #
+        # No can() here: the FMODE_WRITE test above is the whole permission
+        # story for fallocate.  vfs_fallocate revalidates through f_cred,
+        # which on this kernel runs no DAC mode-bit check at all -- measured:
+        # a root-opened O_RDWR fd of a 444 file kept answering the same way
+        # after setresuid(1000), where answering with the caller's current
+        # credentials would have said EACCES.
+        #
+        # The whole 64-mode table was measured in the guest itself: 128
+        # programs, one per mode and per descriptor kind, run against
+        # Asterinas and read back from the executor's trace.  It is pinned
+        # by tests/test_model_fallocate.py.
+        if mode & (FA_PUNCH_HOLE | FA_ZERO_RANGE | FA_COLLAPSE_RANGE |
+                   FA_INSERT_RANGE | FA_UNSHARE_RANGE):
             return E_OPNOTSUPP
-        return E_OK                           # punch hole; size is unchanged
+        return E_OK                           # the plain allocate; the size grows
     def sc_fsync(self, sc):
         k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
