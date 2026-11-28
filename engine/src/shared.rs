@@ -303,10 +303,6 @@ impl SharedFeatures {
         self.mine.extend(feats.iter().copied());
     }
 
-    /// This worker's own features.
-    pub fn mine(&self) -> &HashSet<u64> {
-        &self.mine
-    }
 
     /// The features every worker has seen, this one included.
     pub fn union(&mut self) -> HashSet<u64> {
