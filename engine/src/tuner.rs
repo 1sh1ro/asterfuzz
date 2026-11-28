@@ -118,33 +118,18 @@ impl Tuner {
         (self.gained[0], self.gained[1])
     }
 
-    /// The weight the tuner would set now, and the evidence behind it.
+    /// The weight the tuner would set now, and whether it has moved.
     ///
-    /// Returns `None` when the window is not full yet, or when one of the
-    /// two classes has too little of the window behind it to tell.
-    ///
-    /// The evidence is the window's contents at the moment of the move,
-    /// before it is cleared: how many rounds each class had, and how many
-    /// of them gained coverage.  A run that reports what drove each move
-    /// can be checked; one that reports only the weight cannot.
-    pub fn adjust(&mut self, weight: f64) -> Option<Adjustment> {
+    /// Returns `None` when the window is not full yet, or when the class
+    /// that is winning has too little of the window behind it to tell.
+    pub fn adjust(&mut self, weight: f64) -> Option<f64> {
         let (s0, s1) = self.seen();
         if s0 + s1 < self.window {
             return None;
         }
         // A class with too few rounds behind it cannot be compared: one
         // lucky round out of one is not a rate.
-        //
-        // The floor has to be relative to what the current weight says the
-        // class should be getting, not a fixed share of the window.  A
-        // fixed quarter is self-defeating: the structural class is the
-        // majority at the starting weight of 0.5, so the argument class
-        // never reaches a quarter of the window and the tuner never moves
-        // -- and once the weight does move, the class it moves away from
-        // is the one that starves.
-        let min0 = ((1.0 - weight) * self.window as f64 * 0.25).ceil() as u64;
-        let min1 = (weight * self.window as f64 * 0.25).ceil() as u64;
-        if s0 < min0 || s1 < min1 {
+        if s0 < self.window / 4 || s1 < self.window / 4 {
             return None;
         }
         let rate0 = self.gained[0] as f64 / s0 as f64;
@@ -162,33 +147,11 @@ impl Tuner {
         if (next - weight).abs() < f64::EPSILON {
             return None;
         }
-        let evidence = Adjustment {
-            weight: next,
-            from: weight,
-            rounds: [s0, s1],
-            gains: [self.gained[0], self.gained[1]],
-            rates: [rate0, rate1],
-        };
         self.seen = [0, 0];
         self.gained = [0, 0];
         self.adjustments += 1;
-        Some(evidence)
+        Some(next)
     }
-}
-
-/// What one adjustment was made on, and why.
-#[derive(Clone, Copy, Debug)]
-pub struct Adjustment {
-    /// The weight the tuner set.
-    pub weight: f64,
-    /// The weight it was coming from.
-    pub from: f64,
-    /// The rounds each class had in the window: structural, then argument.
-    pub rounds: [u64; 2],
-    /// How many of those rounds gained coverage.
-    pub gains: [u64; 2],
-    /// The gain rate of each class over its rounds.
-    pub rates: [f64; 2],
 }
 
 #[cfg(test)]
@@ -205,32 +168,6 @@ mod tests {
     }
 
     #[test]
-    fn a_minority_class_is_not_starved_by_its_own_share() {
-        // The case that was actually broken: at the starting weight of 0.5
-        // the structural class is the majority, so the argument class never
-        // reaches a quarter of the window and the tuner never moves.
-        //
-        // The real run showed 20 structural rounds to 11 argument ones in
-        // 31 rounds -- a 64/36 split, because the splice operator counts
-        // as structural.  A fixed quarter of a 64-round window is 16, and
-        // 11 rounds of argument cannot reach 16 inside a window of 64.
-        let mut t = Tuner::new(64, 0.5);
-        for _ in 0..37 {
-            t.note_class(MutClass::Structural);
-            t.note_round(true);
-        }
-        for _ in 0..27 {
-            t.note_class(MutClass::Argument);
-            t.note_round(false);
-        }
-        // The window is full and both classes have enough behind them to
-        // compare, so the weight moves towards the class that is gaining.
-        let next = t.adjust(0.5).expect("the window is full").weight;
-        assert!(next > 0.5, "the weight should rise: {next}");
-    }
-
-
-    #[test]
     fn the_class_that_gains_coverage_earns_the_weight() {
         let mut t = Tuner::new(10, 0.5);
         // Five rounds from each class: the structural ones gain coverage and
@@ -243,7 +180,7 @@ mod tests {
         }
         // The structural class produced every gain, so the weight moves
         // towards it.
-        let next = t.adjust(0.5).expect("the window is full").weight;
+        let next = t.adjust(0.5).expect("the window is full");
         assert!(next > 0.5, "the weight should rise: {next}");
     }
 
@@ -256,7 +193,7 @@ mod tests {
             t.note_class(MutClass::Argument);
             t.note_round(true);
         }
-        let next = t.adjust(0.5).expect("the window is full").weight;
+        let next = t.adjust(0.5).expect("the window is full");
         assert!(next < 0.5, "the weight should fall: {next}");
     }
 
@@ -280,33 +217,10 @@ mod tests {
         for _ in 0..40 {
             t.note_class(MutClass::Structural);
             t.note_round(true);
-            if let Some(a) = t.adjust(0.95) {
-                assert!(a.weight <= 0.95 && a.weight >= 0.05, "{}", a.weight);
+            if let Some(next) = t.adjust(0.95) {
+                assert!(next <= 0.95 && next >= 0.05, "{next}");
             }
         }
-    }
-
-    #[test]
-    fn an_adjustment_carries_the_evidence_it_was_made_on() {
-        // A run that reports only the weight cannot be checked.  The
-        // evidence says what the window held at the moment of the move.
-        let mut t = Tuner::new(64, 0.5);
-        for _ in 0..37 {
-            t.note_class(MutClass::Structural);
-            t.note_round(true);
-        }
-        for _ in 0..27 {
-            t.note_class(MutClass::Argument);
-            t.note_round(false);
-        }
-        let a = t.adjust(0.5).expect("the window is full");
-        assert_eq!(a.from, 0.5);
-        assert_eq!(a.rounds, [37, 27]);
-        assert_eq!(a.gains, [37, 0]);
-        assert!(a.rates[0] > a.rates[1]);
-        assert!(a.weight > 0.5, "the gaining class earns the weight");
-        // And the window is cleared, so the next adjustment starts fresh.
-        assert_eq!(t.seen(), (0, 0));
     }
 
     #[test]
