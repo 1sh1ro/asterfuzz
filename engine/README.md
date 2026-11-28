@@ -160,7 +160,14 @@ Three things keep it from being noise:
 
 - **A class with too little of the window behind it is not compared.** One
   lucky round out of one is not a rate, so a class needs a quarter of the
-  window before its rate means anything.
+  rounds its current weight says it should be getting before its rate
+  means anything. The floor follows the weight rather than being a fixed
+  share of the window: a fixed quarter is self-defeating, because the
+  structural class is the majority at the starting weight of 0.5 -- the
+  splice operator counts as structural -- so the argument class never
+  reaches a quarter of the window and the tuner never moves. And once the
+  weight *had* moved, a fixed floor would want a quarter of the window
+  from the class the weight was starving.
 
 - **It moves a little.** The step is at most 0.05, and the weight stays
   inside the range a probability can take. A run that is halfway through
