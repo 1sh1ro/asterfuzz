@@ -27,7 +27,9 @@ mod operators;
 mod oracle;
 mod pool;
 mod prog;
+mod shared;
 mod snapshot;
+mod tuner;
 
 mod syscalls;
 
@@ -123,6 +125,20 @@ fn main() {
         oracle_default.to_str().unwrap_or("oracle_bridge.py"),
     );
     let out_dir = arg("-out", "out");
+    // The output directory and the corpus queue inside it. The queue is what
+    // the nightly pipeline reads: `tools/cmin.py` distils a corpus by
+    // reading `<tag>.feats` files, and the workflow looks for them under
+    // `$WORKDIR/out/queue`. The engine wrote its artifacts flat into `out/`
+    // and never created the queue, so every nightly step that wanted it
+    // found nothing and the distill/promote/inherit chain was a no-op that
+    // still looked green.
+    let queue_dir = std::path::Path::new(&out_dir).join("queue");
+    if let Err(e) = std::fs::create_dir_all(&queue_dir) {
+        eprintln!(
+            "[afl] WARN: cannot create the corpus queue {}: {e}",
+            queue_dir.display()
+        );
+    }
     // The knowledge base is a prior, so a missing default file is not an
     // error -- but a path named on the command line that cannot be read is.
     let ops_path = arg(
@@ -145,6 +161,101 @@ fn main() {
     // coverage counters, so each round measures its own program rather
     // than accumulating over the run.
     let snapshot_mode = a.iter().any(|x| x == "-snapshot");
+
+    // The worker scheduler.
+    //
+    // `-workers N` runs N worker processes instead of one. Each worker is
+    // the same engine with its own guest, its own coverage map and its own
+    // mutations; what they share is the corpus, through `-shared <dir>`.
+    //
+    // The workers are separate processes rather than threads because the
+    // guest is a separate process anyway and the engine's state is all
+    // process-local: the coverage map, the mutation RNG and the corpus are
+    // per worker. A thread would need all of that behind a lock, and the
+    // guest would still be a process.
+    //
+    // `-shared <dir>` names the directory the workers exchange inputs
+    // through. Without it each worker keeps its own corpus and the run is
+    // N independent fuzzers, which is a throughput measurement and not a
+    // fuzzing campaign.
+    let workers: usize = arg("-workers", "1").parse().unwrap_or(1);
+    let shared_dir = arg("-shared", "");
+    // A worker that only reads the shared corpus is useful as a control --
+    // it shows what the shared corpus is worth -- so `-workers` with no
+    // `-shared` still runs the workers, they just do not exchange.
+    let worker_id: usize = arg("-worker-id", "0").parse().unwrap_or(0);
+    // The tag the corpus queue entries carry. A worker needs its own, or
+    // two workers writing the same round index would overwrite each
+    // other's queue entry.
+    let queue_tag = format!("{worker_id}-{}", std::process::id());
+    let worker_count: usize = arg("-worker-count", "0").parse().unwrap_or(0);
+    let is_worker = worker_count > 1 && worker_id < worker_count;
+    if workers > 1 && !is_worker {
+        // This is the scheduler: spawn the workers and wait for them.
+        let rc = run_scheduler(&a, workers, &out_dir);
+        std::process::exit(rc);
+    }
+
+    // `-checkcov <blob>`: check that the coverage channel's counter cutoff
+    // does not change the feature set.
+    //
+    // The cutoff drops the functions a round never entered, so the text
+    // `llvm-profdata` prints drops from 38 MB to 12 MB. The claim is that
+    // the features come out the same, because a function with a zero
+    // counter contributes no feature either way. This parses the same blob
+    // both ways and compares, so the claim is checked on real data rather
+    // than argued.
+    if let Some(i) = a.iter().position(|x| x == "-checkcov") {
+        let blob = a.get(i + 1).map(std::path::PathBuf::from).unwrap_or_default();
+        if blob.as_os_str().is_empty() {
+            eprintln!("[afl] FATAL -checkcov needs a blob path");
+            std::process::exit(2);
+        }
+        let pd = std::path::PathBuf::from(crate::executor::profdata_path());
+        let ld = std::path::PathBuf::from(crate::executor::profdata_libdir());
+        let filter = std::env::var("ASTERFUZZ_COV_FILTER").ok();
+        let t = Instant::now();
+        let (fns_a, feats_a, _, _) =
+            parse_profraw_features_cutoff(&pd, &ld, &blob, filter.as_deref(), 0)
+                .unwrap_or_else(|e| {
+                    eprintln!("[afl] FATAL {e}");
+                    std::process::exit(2);
+                });
+        let t_uncut = t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let (fns_b, feats_b, _, _) =
+            parse_profraw_features_cutoff(&pd, &ld, &blob, filter.as_deref(), 1)
+                .unwrap_or_else(|e| {
+                    eprintln!("[afl] FATAL {e}");
+                    std::process::exit(2);
+                });
+        let t_cut = t.elapsed().as_secs_f64();
+        eprintln!(
+            "[afl] checkcov: no cutoff: {} fns, {} feats, {t_uncut:.3}s",
+            fns_a.len(),
+            feats_a.len()
+        );
+        eprintln!(
+            "[afl] checkcov: cutoff=1: {} fns, {} feats, {t_cut:.3}s",
+            fns_b.len(),
+            feats_b.len()
+        );
+        let same = fns_a == fns_b && feats_a == feats_b;
+        eprintln!("[afl] checkcov: the feature set is unchanged: {same}");
+        if !same {
+            eprintln!(
+                "[afl] checkcov: only without the cutoff: {} fns, {} feats",
+                fns_a.difference(&fns_b).count(),
+                feats_a.difference(&feats_b).count()
+            );
+            eprintln!(
+                "[afl] checkcov: only with the cutoff:    {} fns, {} feats",
+                fns_b.difference(&fns_a).count(),
+                feats_b.difference(&feats_a).count()
+            );
+        }
+        std::process::exit(if same { 0 } else { 1 });
+    }
 
     let table = match SysTable::load(&table_path) {
         Ok(t) => {
@@ -183,21 +294,6 @@ fn main() {
         exec.cfg.seed_image = std::path::PathBuf::from(p);
         eprintln!("[afl] seed image: {}", exec.cfg.seed_image.display());
     }
-    // The output directory and the corpus queue inside it. The queue is what
-    // the nightly pipeline reads: `tools/cmin.py` distils a corpus by
-    // reading `<tag>.feats` files, and the workflow looks for them under
-    // `$WORKDIR/out/queue`. The engine wrote its artifacts flat into `out/`
-    // and never created the queue, so every nightly step that wanted it
-    // found nothing and the distill/promote/inherit chain was a no-op that
-    // still looked green.
-    let queue_dir = std::path::Path::new(&out_dir).join("queue");
-    if let Err(e) = std::fs::create_dir_all(&queue_dir) {
-        eprintln!(
-            "[afl] FATAL: cannot create the corpus queue {}: {e}",
-            queue_dir.display()
-        );
-        std::process::exit(2);
-    }
     let mut oracle = Oracle::new(&oracle_script, &out_dir);
     oracle.set_post_image(exec.cfg.target_image.clone());
     let mut dedup = Dedup::default();
@@ -221,14 +317,8 @@ fn main() {
     // repopulates this directory -- so parallel runs (or a repro booting
     // alongside a campaign) need their own copy or they race on the files.
     let fixdir = std::path::PathBuf::from(
-        std::env::var("ASTERFUZZ_FIXDIR").unwrap_or_else(|_| {
-            // $HOME rather than a named account: the engine has to work on a
-            // box that is not the one these paths were written on.
-            format!(
-                "{}/asterfuzz/fixtures",
-                std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".to_string())
-            )
-        }),
+        std::env::var("ASTERFUZZ_FIXDIR")
+            .unwrap_or_else(|_| "/home/ubuntu/asterfuzz/fixtures".to_string()),
     );
     // A pre-minted pool replaces the builder: a calibration phase writes its
     // kept images into the fixdir and starts the run with the builder
@@ -426,6 +516,9 @@ fn main() {
     let mut fs_total: usize = 0;
     let mut baseline_functions: usize = 0;
     let mut baseline_features: usize = 0;
+    // Rounds whose guest died during the auto-baseline phase. That phase
+    // runs before the seed pass, so its deaths are counted nowhere else.
+    let mut baseline_deaths = 0u64;
 
     // Coverage filtering, both optional and both off by default so a run with
     // neither behaves exactly as before.
@@ -485,6 +578,20 @@ fn main() {
     let keep_on_finding = std::env::var("ASTERFUZZ_KEEP_ON_FINDING")
         .map(|s| s != "0")
         .unwrap_or(true);
+    // Whether the mix between the two classes of mutation is settled from
+    // the run's own yield, or pinned at the old hardcoded 0.5. "fixed"
+    // pins it, and is what the measurement compares against; anything else
+    // leaves it adaptive.
+    let adaptive_mix = std::env::var("ASTERFUZZ_MUTATION_MIX")
+        .map(|s| s != "fixed")
+        .unwrap_or(true);
+    // How often a worker takes an input another worker found interesting.
+    // The old value was a hardcoded 5; the measurement needs to be able to
+    // set it, and 0 means "never share".
+    let shared_every: u64 = std::env::var("ASTERFUZZ_SHARED_EVERY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5);
     // Auto-minted baselines. §1b's denoised signal exists only when the
     // harness-shaped boot path is pre-spent, and the switch is an env var
     // that is easy to forget: an un-baselined guided run reports +35,666
@@ -519,7 +626,7 @@ fn main() {
                 let mut total = 0usize;
                 let mut n_blobs = 0usize;
                 for p in paths.split(':').filter(|s| !s.is_empty()) {
-                    let (fns, feats, t, _ids) = parse_profraw_features(
+                    let (fns, feats, t, _) = parse_profraw_features(
                         &profdata_bin,
                         &profdata_ld,
                         std::path::Path::new(p),
@@ -569,6 +676,9 @@ fn main() {
                 let mut feat_union: HashSet<u64> = HashSet::new();
                 let mut n_blobs = 0usize;
                 let mut fails = 0u32;
+                // Rounds whose guest died during the baseline phase are
+                // counted in `baseline_deaths` above, so that the report can
+                // account for every recovery.
                 for fx in &targets {
                     let empty = SysInput::new(prog::Prog::default());
                     let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &empty, *fx) {
@@ -586,8 +696,15 @@ fn main() {
                         }
                     };
                     fails = 0;
+                    if r.dead {
+                        // The guest died during the baseline boot. The next
+                        // round recovers it, but the baseline is then missing
+                        // this fixture's contribution, so it is said out loud.
+                        baseline_deaths += 1;
+                        eprintln!("[afl] baseline boot for fixture {fx}: the guest died");
+                    }
                     if let Some(blob) = &r.minicov_blob {
-                        let (fns, feats, t, _ids) = parse_profraw_features(
+                        let (fns, feats, t, _) = parse_profraw_features(
                             &profdata_bin,
                             &profdata_ld,
                             blob,
@@ -692,6 +809,44 @@ fn run_round(
     let mut pool: Vec<SysInput> = Vec::new();
     let mut launch_failures = 0u32;
     let mut oracle_failures = 0u32;
+    // The background coverage parser. One blob is in flight at a time: the
+    // parse of round N overlaps the guest of round N+1.
+    let mut cov_parser = CoverageParser::new();
+    // The seed whose coverage is still being parsed. The parse runs on a
+    // background thread while the next seed's guest works, so the seed's
+    // own verdict lands one seed later.
+    let mut pending_seed: Option<(usize, usize, SysInput)> = None;
+    // The mix of mutations, settled from what the run has measured. The
+    // weight it starts from is the old hardcoded 0.5; from there it moves
+    // towards whichever class of mutation is actually gaining coverage.
+    let mut tuner = tuner::Tuner::default();
+    // The corpus the workers share. `None` means this run is on its own,
+    // which is the default: a single worker has nobody to share with.
+    let mut shared: Option<shared::SharedCorpus> = if shared_dir.is_empty() {
+        None
+    } else {
+        let tag = format!("{worker_id}-{}", std::process::id());
+        match shared::SharedCorpus::open(std::path::Path::new(&shared_dir), true, &tag) {
+            Ok(sc) => {
+                eprintln!(
+                    "[afl] worker {worker_id}: shared corpus at {}",
+                    sc.dir().display()
+                );
+                Some(sc)
+            }
+            Err(e) => {
+                eprintln!("[afl] FATAL: cannot open the shared corpus {shared_dir}: {e}");
+                std::process::exit(2);
+            }
+        }
+    };
+    let mut shared_published: u64 = 0;
+    let mut shared_taken: u64 = 0;
+    // Rounds whose guest died, in the seed pass. The seed pass is counted
+    // separately because it runs before the mutation loop's counter exists;
+    // a campaign that lost a guest to a panic in the seed pass is not a
+    // clean run and must say so.
+    let mut seed_deaths = 0u64;
     for (si, s) in seeds.into_iter().enumerate() {
         // The seed pass runs against the pristine image unless the run
         // pins a fixture, so the fixture index is 0 or the pinned one.
@@ -713,15 +868,27 @@ fn run_round(
             }
         };
         launch_failures = 0;
-        let mut ids: HashSet<String> = HashSet::new();
-        let (interesting, feedback_disp) = if coverage {
-            let (fns, feats, total, blob_ids) = if let Some(blob) = &r.minicov_blob {
-                parse_profraw_features(&profdata_bin, &profdata_ld, blob, cov_filter.as_deref())
-                    .unwrap_or_default()
+        if r.dead {
+            // The guest died during the seed round. The next round recovers
+            // it; the count is reported so a campaign that died in the seed
+            // pass is not silently reported as a clean run.
+            seed_deaths += 1;
+            eprintln!("[afl] seed{si}: the guest died during the round");
+        }
+        // The previous seed's coverage was parsed on a background thread
+        // while this seed's guest ran, so it is ready now.
+        //
+        // The seed's own verdict lands one seed later, which is the same
+        // arrangement the mutation loop uses: the input is judged, then it
+        // is kept, and the judging happens as soon as the parse is done.
+        if let Some((psi, pops, pseed)) = pending_seed.take() {
+            let (fns, feats, total, ids) = if coverage {
+                cov_parser
+                    .take()
+                    .unwrap_or_else(|| (HashSet::new(), HashSet::new(), 0, HashSet::new()))
             } else {
                 (HashSet::new(), HashSet::new(), 0, HashSet::new())
             };
-            ids = blob_ids;
             if total > 0 {
                 fs_total = total;
             }
@@ -738,18 +905,23 @@ fn run_round(
                 seen_functions.insert(h);
             }
             let is_int = gained > 0 && !cov_measure_only;
-            (
-                is_int,
+            let feedback_disp = if coverage {
                 format!(
                     "+feat={gained} (fns={} feats={}{base_note})",
                     seen_functions.len(),
                     seen_features.len()
-                ),
-            )
-        } else {
-            // Blind run: nothing measured, nothing kept.
-            (false, String::from("+blind"))
-        };
+                )
+            } else {
+                String::from("+blind")
+            };
+            eprintln!("[afl] seed{psi} ops={pops} {feedback_disp} kept={is_int}");
+            if is_int {
+                corpus += 1;
+                // A kept seed goes into the corpus queue with the feature
+                // set it reached, so `tools/cmin.py` can distil it.
+                write_queue_entry(&queue_dir, &format!("{queue_tag}-seed{psi}"), &pseed, &ids);
+            }
+        }
         // Per-seed tags rather than one shared "seed": a shared tag makes each
         // seed's console overwrite the previous one's, after which no claim
         // about an individual seed can be checked against what it printed.
@@ -769,19 +941,53 @@ fn run_round(
                 }
             }
         }
-        eprintln!(
-            "[afl] seed{si} ops={} {} kept={}",
-            s.prog.syscalls.len(),
-            feedback_disp,
-            interesting
-        );
-        if interesting {
-            corpus += 1;
-        }
-        // A kept seed goes into the corpus queue with the feature set it
-        // reached, so `tools/cmin.py` can distil it.
-        write_queue_entry(&queue_dir, &tag, &s, &ids);
+        pending_seed = Some((si, s.prog.syscalls.len(), s.clone()));
         pool.push(s);
+        // Hand this seed's coverage blob to the background parser. It is
+        // parsed while the next seed's guest runs.
+        if coverage {
+            if let Some(blob) = &r.minicov_blob {
+                cov_parser.start(&profdata_bin, &profdata_ld, blob, cov_filter.as_deref());
+            }
+        }
+    }
+    // The last seed's coverage was handed to the parser but no seed
+    // follows to collect it, so it is collected here.
+    if let Some((psi, pops, pseed)) = pending_seed.take() {
+        let (fns, feats, total, ids) = if coverage {
+            cov_parser
+                .take()
+                .unwrap_or_else(|| (HashSet::new(), HashSet::new(), 0, HashSet::new()))
+        } else {
+            (HashSet::new(), HashSet::new(), 0, HashSet::new())
+        };
+        if total > 0 {
+            fs_total = total;
+        }
+        let mut gained = 0;
+        for f in feats {
+            if seen_features.insert(f) {
+                gained += 1;
+            }
+        }
+        for h in fns {
+            seen_functions.insert(h);
+        }
+        let is_int = gained > 0 && !cov_measure_only;
+        let feedback_disp = if coverage {
+            format!(
+                "+feat={gained} (fns={} feats={}{base_note})",
+                seen_functions.len(),
+                seen_features.len()
+            )
+        } else {
+            String::from("+blind")
+        };
+        eprintln!("[afl] seed{psi} ops={pops} {feedback_disp} kept={is_int}");
+        if is_int {
+            corpus += 1;
+            write_queue_entry(&queue_dir, &format!("{queue_tag}-seed{psi}"), &pseed, &ids);
+        }
     }
     if pool.is_empty() {
         eprintln!("[afl] FATAL: nothing to mutate");
@@ -798,6 +1004,10 @@ fn run_round(
 
     let t0 = Instant::now();
     let mut hangs = 0u64;
+    // Rounds whose guest died are counted by the executor, which sees every
+    // phase of the run: the baseline phase, the seed pass and the mutation
+    // loop. A death is not a hang: the guest is gone rather than stuck, and
+    // the engine recovers it.
     let mut keys: HashSet<u64> = HashSet::new();
     // Every seed's key, not just the first: a mutation that rebuilds a byte
     // identical copy of seed #3 passes a one-element prelude and costs a full
@@ -815,6 +1025,10 @@ fn run_round(
     if schedule_random {
         eprintln!("[afl] schedule: random (pre-AFL tail-biased draw)");
     }
+    // The round whose coverage is still being parsed. The parse is the only
+    // expensive step that does not need the guest, so it runs on its own
+    // thread while the next round's guest works.
+    let mut pending: Option<PendingRound> = None;
 
     for i in 0..iters {
         if let Some(d) = deadline {
@@ -824,6 +1038,57 @@ fn run_round(
                     time_budget, i
                 );
                 break;
+            }
+        }
+
+        // Settle the previous round.
+        //
+        // The coverage parse of the previous round's blob has been running
+        // on its own thread while this round's guest was busy, so by now it
+        // is usually done. Waiting for it here is free.
+        //
+        // The bookkeeping is deliberately one round behind the guest: the
+        // input is only kept once its own coverage has been parsed. That is
+        // what the AFL queue does too -- an entry is mutated after it has
+        // been judged, not before -- so nothing about the search changes,
+        // only the order the two halves run in.
+        settle_round(
+            &mut cov_parser,
+            &mut pending,
+            coverage,
+            &mut fs_total,
+            &mut seen_features,
+            &mut seen_functions,
+            cov_measure_only,
+            keep_on_finding,
+            &base_note,
+            &mut corpus,
+            &mut pool,
+            &mut shared,
+            &mut shared_published,
+            &mut tuner,
+            &queue_dir,
+            &queue_tag,
+        );
+        // The mix of mutations is settled from the run's own yield.  The
+        // tuner only moves once its window is full, and then it moves a
+        // little.  It is consulted here, once per round, because a weight
+        // that is only settled at the end of the run settles nothing: the
+        // rounds it would have changed have already been run.
+        if adaptive_mix {
+            if let Some(a) = tuner.adjust(mutator.structural_weight()) {
+                mutator.set_structural_weight(a.weight);
+                eprintln!(
+                    "[afl] mutation mix: structural {:.2} (was {:.2}; structural {} rounds {} gains at {:.3}/round, argument {} rounds {} gains at {:.3}/round)",
+                    a.weight,
+                    a.from,
+                    a.rounds[0],
+                    a.gains[0],
+                    a.rates[0],
+                    a.rounds[1],
+                    a.gains[1],
+                    a.rates[1],
+                );
             }
         }
         // Image first: which filesystem this input runs against is drawn
@@ -838,6 +1103,22 @@ fn run_round(
                 0
             }
         });
+        // Every so often, take an input another worker found interesting and
+        // mutate *that* instead of this worker's own pool. Without this,
+        // each worker explores its own neighbourhood and the run is N
+        // fuzzers side by side rather than one campaign. The input joins
+        // this worker's pool too, so it is not replayed once and forgotten.
+        if let Some(sc) = shared.as_mut() {
+            // A divisor of zero panics, so "never share" is a separate
+            // case rather than a remainder against zero.
+            let take_shared = shared_every > 0 && i % shared_every == 0;
+            if take_shared {
+                if let Some(si) = sc.take() {
+                    shared_taken += 1;
+                    pool.push(si.clone());
+                }
+            }
+        }
         // Image drawn and fixed; then the parent (AFL queue walk).
         let (parent_idx, base) = if schedule_random {
             pick_random(&pool, &mut rng)
@@ -860,13 +1141,34 @@ fn run_round(
             } else {
                 None
             };
-            let res = match donor {
-                Some(j) => mutator.splice_from(&mut rng, &mut inp.prog, &pool[j].prog),
+            // A splice moves a shape between lineages, so it counts as a
+            // structural mutation for the tuner.
+            let (res, class) = match donor {
+                Some(j) => (
+                    mutator.splice_from(&mut rng, &mut inp.prog, &pool[j].prog),
+                    mutator::MutClass::Structural,
+                ),
                 None => mutator.mutate_once(&mut rng, &mut inp.prog),
             };
             if res == libafl::mutators::MutationResult::Mutated {
                 changed = true;
+                // The tuner learns which class of mutation is paying from
+                // the coverage the round that used it produced.
+                tuner.note_class(class);
             }
+        }
+        if adaptive_mix && i % 32 == 31 {
+            // What the tuner has seen so far, so a run that never adjusts can
+            // be told apart from a run whose tuner is not being fed.
+            eprintln!(
+                "[afl] tuner: {} rounds seen (structural {}, argument {}), {} gains (structural {}, argument {})",
+                tuner.seen().0 + tuner.seen().1,
+                tuner.seen().0,
+                tuner.seen().1,
+                tuner.gained().0 + tuner.gained().1,
+                tuner.gained().0,
+                tuner.gained().1,
+            );
         }
         if !changed {
             continue;
@@ -892,43 +1194,16 @@ fn run_round(
         if r.timed_out {
             hangs += 1;
         }
-        let mut ids: HashSet<String> = HashSet::new();
-        let (cov_interesting, mut feedback_disp) = if coverage {
-            let (fns, feats, total, blob_ids) = if let Some(blob) = &r.minicov_blob {
-                parse_profraw_features(&profdata_bin, &profdata_ld, blob, cov_filter.as_deref())
-                    .unwrap_or_default()
-            } else {
-                (HashSet::new(), HashSet::new(), 0, HashSet::new())
-            };
-            ids = blob_ids;
-            if total > 0 {
-                fs_total = total;
-            }
-            // Novelty is counted in features (bucketed counters), not in
-            // functions: a branch taken for the first time inside a function
-            // the run already knew is a new feature and was invisible before.
-            let mut gained = 0;
-            for f in feats {
-                if seen_features.insert(f) {
-                    gained += 1;
-                }
-            }
-            for h in fns {
-                seen_functions.insert(h);
-            }
-            let is_int = gained > 0 && !cov_measure_only;
-            (
-                is_int,
-                format!(
-                    "+feat={gained} (fns={} feats={}{base_note})",
-                    seen_functions.len(),
-                    seen_features.len()
-                ),
-            )
-        } else {
-            // Blind run: nothing measured, nothing kept.
-            (false, String::from("+blind"))
-        };
+        if r.dead {
+            // The guest died during the round: a kernel panic, or QEMU
+            // losing the machine. This is not a hang -- the guest is gone.
+            // The next round recovers it by relaunching QEMU with
+            // `-loadvm`, so the campaign goes on.
+            eprintln!("[afl] it{i}: the guest died during the round");
+        }
+        // The coverage of this round is parsed on a background thread while
+        // the next round's guest works; the bookkeeping that depends on it
+        // happens at the top of the next round.
 
         // Forensics for every executed input, kept or not: the program and the
         // console so a behaviour claim can be checked against what the guest
@@ -996,29 +1271,35 @@ fn run_round(
             )));
         }
 
-        // The keep rule. Feature novelty is the coverage signal's half; a
-        // finding new to this run is the oracle's half, and it is the half
-        // every confirmed bug has actually arrived by (the ledger's own A/Bs
-        // never measured the coverage half moving an outcome). Blind and
-        // measure-only arms are excluded on purpose: their definition is
-        // "nothing is ever kept on novelty", and findings keeping inputs
-        // there would change what the control arms measure.
-        let keep_for_finding = keep_on_finding && coverage && !cov_measure_only && novel > 0;
-        if novel > 0 {
-            feedback_disp.push_str(&format!(" +novel_findings={novel}"));
-        }
-        let interesting = cov_interesting || keep_for_finding;
-        eprintln!(
-            "[afl] it{} parent=pool[{}] steps={} img={} {} kept={}",
-            i, parent_idx, nsteps, fx, feedback_disp, interesting
-        );
+        // The keep rule is applied one round later, when this round's
+        // coverage has been parsed. What is decided here is only the
+        // finding half -- the oracle's verdict is not gated on coverage,
+        // and it is already in hand.
+        //
+        // The keep rule has two halves: feature novelty is the coverage
+        // signal's half; a finding new to this run is the oracle's half,
+        // and it is the half every confirmed bug has actually arrived by
+        // (the ledger's own A/Bs never measured the coverage half moving
+        // an outcome). Blind and measure-only arms are excluded on
+        // purpose: their definition is "nothing is ever kept on novelty",
+        // and findings keeping inputs there would change what the control
+        // arms measure.
+        pending = Some(PendingRound {
+            index: i,
+            parent_idx,
+            nsteps,
+            fixture: fx,
+            input: inp.clone(),
+            novel,
+        });
 
-        if interesting {
-            corpus += 1;
-            pool.push(inp.clone());
-            // A kept input goes into the corpus queue with the feature set
-            // it reached, so `tools/cmin.py` can distil the queue.
-            write_queue_entry(&queue_dir, &tag, &inp, &ids);
+        // Hand this round's coverage blob to the background parser. It is
+        // parsed while the next round's guest runs, and collected at the
+        // top of that round.
+        if coverage {
+            if let Some(blob) = &r.minicov_blob {
+                cov_parser.start(&profdata_bin, &profdata_ld, blob, cov_filter.as_deref());
+            }
         }
 
         if (i + 1) % 5 == 0 || i + 1 == iters {
@@ -1030,7 +1311,7 @@ fn run_round(
                 // the same run reports funcs=N dumps=0, which is obviously
                 // broken to anyone reading the line.
                 eprintln!(
-                    "[afl] [{:>4}/{}] t={:.0}s corpus={} findings={} funcs={} feats={} hangs={} dumps={}/{} {:.1}s/exec",
+                    "[afl] [{:>4}/{}] t={:.0}s corpus={} findings={} funcs={} feats={} hangs={} deaths={} dumps={}/{} {:.1}s/exec",
                     i + 1,
                     total_disp,
                     secs,
@@ -1039,6 +1320,7 @@ fn run_round(
                     seen_functions.len(),
                     seen_features.len(),
                     hangs,
+                    exec.guest_deaths,
                     exec.minicov_dumps,
                     exec.minicov_dumps + exec.minicov_misses,
                     secs / (i + 1) as f64
@@ -1058,6 +1340,29 @@ fn run_round(
         }
     }
 
+    // Settle the last round. Its coverage was handed to the background
+    // parser but there is no next round to collect it, so it is collected
+    // here. Without this the final round's coverage would never be counted
+    // and the run would report one round less coverage than it measured.
+    settle_round(
+        &mut cov_parser,
+        &mut pending,
+        coverage,
+        &mut fs_total,
+        &mut seen_features,
+        &mut seen_functions,
+        cov_measure_only,
+        keep_on_finding,
+        &base_note,
+        &mut corpus,
+        &mut pool,
+        &mut shared,
+        &mut shared_published,
+        &mut tuner,
+        &queue_dir,
+        &queue_tag,
+    );
+
     if coverage {
         // `functions_covered` / `features_covered` are the unions the run saw,
         // baseline included when one was loaded; `fuzzer_added*` is each union
@@ -1070,7 +1375,7 @@ fn run_round(
         eprintln!(
             "\n[afl] done: boots={} corpus={} distinct_findings={} functions_covered={} \
              fuzzer_added={} features_covered={} fuzzer_added_features={} filtered_total={} \
-             baseline={} baseline_features={} coverage_dumps={}/{}",
+             baseline={} baseline_features={} coverage_dumps={}/{} hangs={} deaths={} seed_deaths={} baseline_deaths={} recoveries={}",
             exec.boots,
             corpus,
             dedup.distinct(),
@@ -1082,7 +1387,12 @@ fn run_round(
             baseline_functions,
             baseline_features,
             exec.minicov_dumps,
-            exec.minicov_dumps + exec.minicov_misses
+            exec.minicov_dumps + exec.minicov_misses,
+            hangs,
+            exec.guest_deaths,
+            seed_deaths,
+            baseline_deaths,
+            exec.guest_recoveries
         );
         // A run that produced no coverage at all must not report a coverage
         // figure as if it meant something. Exiting non-zero makes it
@@ -1105,6 +1415,15 @@ fn run_round(
         );
     }
 
+    // What the shared corpus did for this worker. Reported per worker so
+    // the exchange is visible: a worker that published nothing is not
+    // taking part, and a worker that took nothing is not benefiting.
+    if shared.is_some() {
+        eprintln!(
+            "[afl] shared: worker {worker_id} published {shared_published}, took {shared_taken}"
+        );
+    }
+
     // The snapshot guests are still running; stop them before the process
     // goes away, so the next run does not find their disks locked.
     if let Some(p) = snap_pool.as_mut() {
@@ -1115,38 +1434,172 @@ fn run_round(
     }
 }
 
-/// Write one corpus entry: the program and the feature set it reached.
+/// Run N workers and wait for them.
 ///
-/// `tools/cmin.py` distils a corpus by reading the `<tag>.feats` files --
-/// one feature id per line -- and picks the smallest subset that still
-/// covers the union. The feature ids have to be the pre-hash strings
-/// `tools/blobfeatures.py` prints (`eb:` / `rb:`): the engine hashes
-/// features to u64 for its own novelty rule, but `DefaultHasher` is not
-/// stable across Rust versions, so a hashed id written to disk would not
-/// survive a rebuild.
+/// The workers are the same binary with `-worker-id` and `-worker-count`
+/// set, each with its own output directory. The scheduler's job is to
+/// start them, keep them alive, and report what happened.
 ///
-/// The nightly pipeline reads this directory (`$WORKDIR/out/queue`), so
-/// without it the distill/promote/inherit chain finds nothing and keeps
-/// nothing while still looking green.
-fn write_queue_entry(
-    queue_dir: &std::path::Path,
-    tag: &str,
-    input: &SysInput,
-    ids: &HashSet<String>,
-) {
-    let _ = input.to_file(queue_dir.join(format!("{tag}.prog")));
-    if ids.is_empty() {
-        return;
+/// A worker that dies is *restarted*, up to a limit. That is the whole
+/// point of running workers under a scheduler: a worker that hit a guest
+/// panic and exited would otherwise take its share of the campaign with
+/// it. The restarted worker picks the corpus back up from the shared
+/// directory, so nothing it found is lost.
+///
+/// The scheduler does not merge the workers' coverage maps. Each worker
+/// has its own, and the shared corpus is what carries the information
+/// between them -- an input that found something new is in the shared
+/// directory, and the other workers will replay it.
+fn run_scheduler(args: &[String], workers: usize, out_dir: &str) -> i32 {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[afl] FATAL: cannot find my own executable: {e}");
+            return 2;
+        }
+    };
+    // The shared corpus directory. It lives beside the workers' output so
+    // that a run is self-contained: one directory to look at afterwards.
+    let shared = std::path::PathBuf::from(out_dir).join("shared");
+    if let Err(e) = std::fs::create_dir_all(&shared) {
+        eprintln!("[afl] FATAL: cannot create {}: {e}", shared.display());
+        return 2;
     }
-    let mut lines: Vec<&String> = ids.iter().collect();
-    lines.sort();
-    let body: String = lines
-        .iter()
-        .map(|s| s.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let _ = std::fs::write(queue_dir.join(format!("{tag}.feats")), format!("{body}\n"));
+
+    // How many times a worker may be restarted before the scheduler gives
+    // up on it. A worker that dies every time is not going to recover, and
+    // restarting it forever would spin.
+    const MAX_RESTARTS: u32 = 8;
+
+    let mut children: Vec<Option<std::process::Child>> = (0..workers).map(|_| None).collect();
+    let mut restarts: Vec<u32> = vec![0; workers];
+    let mut exits: Vec<Option<i32>> = vec![None; workers];
+    let t0 = Instant::now();
+
+    // The worker's command line is the scheduler's command line with the
+    // scheduler's own flags replaced. `-out` and `-workers` are dropped and
+    // re-added, because the scheduler's `-out` is the run root and each
+    // worker needs its own directory under it: the round artifacts are
+    // named by round number and would collide.
+    let worker_args: Vec<String> = {
+        let mut v: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < args.len() {
+            let k = &args[i];
+            if k == "-out" || k == "-workers" || k == "-worker-id" || k == "-worker-count"
+                || k == "-shared"
+            {
+                i += 2;
+                continue;
+            }
+            v.push(k.clone());
+            i += 1;
+        }
+        v
+    };
+
+    let spawn = |id: usize, children: &mut Vec<Option<std::process::Child>>| -> std::io::Result<()> {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(&worker_args);
+        // The scheduler's own flags are replaced by the worker's identity.
+        cmd.arg("-worker-id");
+        cmd.arg(id.to_string());
+        cmd.arg("-worker-count");
+        cmd.arg(workers.to_string());
+        cmd.arg("-shared");
+        cmd.arg(shared.to_string_lossy().to_string());
+        // Each worker needs its own output directory: the round artifacts
+        // are named by round number and would collide.
+        cmd.arg("-out");
+        cmd.arg(std::path::PathBuf::from(out_dir).join(format!("w{id}")));
+        let child = cmd.spawn()?;
+        children[id] = Some(child);
+        Ok(())
+    };
+
+    for id in 0..workers {
+        if let Err(e) = spawn(id, &mut children) {
+            eprintln!("[afl] FATAL: cannot start worker {id}: {e}");
+            return 2;
+        }
+    }
+    eprintln!(
+        "[afl] scheduler: {workers} workers, shared corpus at {}",
+        shared.display()
+    );
+
+    // Wait for the workers, restarting the ones that die.
+    loop {
+        let mut alive = 0usize;
+        for id in 0..workers {
+            let Some(child) = children[id].as_mut() else {
+                continue;
+            };
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let code = status.code().unwrap_or(-1);
+                    exits[id] = Some(code);
+                    children[id] = None;
+                    if code == 0 {
+                        // The worker finished its budget. Restarting it would
+                        // run the whole budget again, so the campaign would
+                        // do N times the work it was asked for.
+                        eprintln!("[afl] scheduler: worker {id} finished");
+                        continue;
+                    }
+                    // The worker died. Restarting it is the point of the
+                    // scheduler: a worker that hit a guest panic and exited
+                    // would otherwise take its share of the campaign with
+                    // it. The restarted worker picks the corpus back up
+                    // from the shared directory.
+                    if restarts[id] < MAX_RESTARTS {
+                        restarts[id] += 1;
+                        eprintln!(
+                            "[afl] scheduler: worker {id} exited with {code}, restarting ({}/{})",
+                            restarts[id], MAX_RESTARTS
+                        );
+                        match spawn(id, &mut children) {
+                            Ok(()) => alive += 1,
+                            Err(e) => {
+                                eprintln!("[afl] scheduler: cannot restart worker {id}: {e}");
+                            }
+                        }
+                    } else {
+                        eprintln!(
+                            "[afl] scheduler: worker {id} exited with {code}, not restarting ({} restarts already)",
+                            restarts[id]
+                        );
+                    }
+                }
+                Ok(None) => alive += 1,
+                Err(e) => {
+                    eprintln!("[afl] scheduler: cannot wait for worker {id}: {e}");
+                    children[id] = None;
+                }
+            }
+        }
+        if alive == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+
+    let secs = t0.elapsed().as_secs_f64();
+    let failed: Vec<usize> = (0..workers).filter(|&i| exits[i] != Some(0)).collect();
+    eprintln!(
+        "[afl] scheduler: {workers} workers done in {secs:.1}s, {} of them exited non-zero",
+        failed.len()
+    );
+    for &id in &failed {
+        eprintln!("[afl] scheduler: worker {id} last exit code {:?}", exits[id]);
+    }
+    if failed.is_empty() {
+        0
+    } else {
+        1
+    }
 }
+
 /// Pick a parent the way AFL walks its queue: every entry gets a turn, in
 /// order, and new entries are appended.
 ///
@@ -1206,25 +1659,47 @@ fn pick_random(pool: &[SysInput], rng: &mut StdRng) -> (usize, SysInput) {
 /// coverage against every other tool that uses the name set (fsreplay.py
 /// counts names).
 ///
-/// Returned: (functions entered, features, distinct matching names, the
-/// feature ids in their pre-hash form).
-///
-/// The pre-hash form is what `tools/cmin.py` distils a corpus by: the
-/// engine hashes features to u64 for its own novelty rule, but
-/// `DefaultHasher` is not stable across Rust versions, so anything written
-/// down has to be the strings `tools/blobfeatures.py` emits (`eb:` / `rb:`).
+/// Returned: (functions entered, features, distinct matching names).
 fn parse_profraw_features(
     llvm_profdata: &std::path::Path,
     ld_path: &std::path::Path,
     blob: &std::path::Path,
     filter: Option<&str>,
 ) -> Result<(HashSet<u64>, HashSet<u64>, usize, HashSet<String>), String> {
+    parse_profraw_features_cutoff(llvm_profdata, ld_path, blob, filter, 1)
+}
+
+/// The feature parser, with the counter cutoff as a parameter.
+///
+/// `--value-cutoff=N` drops every function whose maximum counter is below
+/// N. A function the round never entered has a zero counter, so a cutoff of
+/// 1 drops exactly those: the profile carries every function the kernel was
+/// *built* with -- 147756 of them -- while a round enters about 900.
+///
+/// Without the cutoff `llvm-profdata` prints all 147756 with their
+/// counters: 38 MB of text per round, which the parser then reads line by
+/// line. With it, 49305 functions survive and the text drops to 12 MB.
+///
+/// The cutoff is on the *counter value*, so it cannot hide a function that
+/// ran: a function with a nonzero counter is kept, and a function with a
+/// zero counter contributes no feature either way. The feature set is
+/// therefore unchanged -- only the text to read is smaller. That is checked
+/// against the real blobs by `tools/check_cov_cutoff.sh`.
+fn parse_profraw_features_cutoff(
+    llvm_profdata: &std::path::Path,
+    ld_path: &std::path::Path,
+    blob: &std::path::Path,
+    filter: Option<&str>,
+    cutoff: u32,
+) -> Result<(HashSet<u64>, HashSet<u64>, usize, HashSet<String>), String> {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     use std::io::BufRead;
 
+    let t0 = std::time::Instant::now();
     let mut cmd = Command::new(llvm_profdata);
     cmd.args(["show", "--all-functions", "--counts"])
+        .arg(format!("--value-cutoff={cutoff}"))
         .arg(blob)
         .env("LD_LIBRARY_PATH", ld_path)
         .stdout(Stdio::piped())
@@ -1294,7 +1769,222 @@ fn parse_profraw_features(
         }
     }
     let _ = child.wait();
+    if std::env::var("ASTERFUZZ_TRACE_ROUND").is_ok() {
+        eprintln!(
+            "[afl] cov: parse={:.3} fns={} feats={}",
+            t0.elapsed().as_secs_f64(),
+            functions.len(),
+            features.len()
+        );
+    }
     Ok((functions, features, matching_names.len(), feature_ids))
+}
+
+/// The coverage parser, run on a background thread.
+///
+/// Parsing a blob is pure computation over a file that is already on disk,
+/// and it does not touch the guest. The guest, on the other hand, is idle
+/// for the whole ~0.3s the parse takes. Running the parse on its own
+/// thread means the next round's guest work starts while the previous
+/// round's blob is still being read, so the parse costs nothing in
+/// wall-clock terms.
+///
+/// The thread is joined at the point where the result is needed, which is
+/// exactly one round later -- so the overlap is a full round.
+pub struct CoverageParser {
+    handle: Option<std::thread::JoinHandle<(HashSet<u64>, HashSet<u64>, usize, HashSet<String>)>>,
+}
+
+impl CoverageParser {
+    /// A parser with nothing in flight.
+    pub fn new() -> Self {
+        CoverageParser { handle: None }
+    }
+
+    /// Start parsing a blob in the background.
+    ///
+    /// The previous parse, if any, is dropped: it is already stale by the
+    /// time a second blob is handed over, and waiting for it would
+    /// serialize the pipeline back into one parse per round.
+    pub fn start(
+        &mut self,
+        llvm_profdata: &std::path::Path,
+        ld_path: &std::path::Path,
+        blob: &std::path::Path,
+        filter: Option<&str>,
+    ) {
+        // Drop the in-flight parse without joining it: the thread owns
+        // its own copy of the blob path and finishes on its own.
+        self.handle = None;
+        let llvm_profdata = llvm_profdata.to_path_buf();
+        let ld_path = ld_path.to_path_buf();
+        let blob_path = blob.to_path_buf();
+        let filter = filter.map(|s| s.to_string());
+        self.handle = Some(std::thread::spawn(move || {
+            parse_profraw_features(&llvm_profdata, &ld_path, &blob_path, filter.as_deref())
+                .unwrap_or_default()
+        }));
+    }
+
+    /// Wait for the parse and take its result.
+    ///
+    /// Returns `None` when there was nothing in flight.
+    pub fn take(&mut self) -> Option<(HashSet<u64>, HashSet<u64>, usize, HashSet<String>)> {
+        let h = self.handle.take()?;
+        let r = h.join().unwrap_or_default();
+        Some(r)
+    }
+}
+
+/// The round whose coverage is still being parsed.
+///
+/// The parse is the only expensive step that does not need the guest, so it
+/// runs on its own thread while the next round's guest works. The round it
+/// belongs to is held here until the parse lands, and its bookkeeping --
+/// novelty, the keep decision -- happens then.
+struct PendingRound {
+    /// The round number, for the log line.
+    index: u64,
+    /// The pool index the round's input came from.
+    parent_idx: usize,
+    /// How many mutation steps produced the input.
+    nsteps: usize,
+    /// Which image the round ran against.
+    fixture: usize,
+    /// The input itself, needed to keep it.
+    input: SysInput,
+    /// How many findings this round's input was the first to produce.
+    novel: usize,
+}
+
+/// Settle one round: apply its coverage and decide whether to keep it.
+///
+/// This is called once per round, one round after the round ran. The delay
+/// is the point: the coverage blob of round N is parsed on a background
+/// thread while round N+1's guest works, and this is where the parse is
+/// collected.
+///
+/// The keep rule has two halves. Feature novelty is the coverage signal's
+/// half; a finding new to this run is the oracle's half, and it is the
+/// half every confirmed bug has actually arrived by (the ledger's own A/Bs
+/// never measured the coverage half moving an outcome). Blind and
+/// measure-only arms are excluded on purpose: their definition is
+/// "nothing is ever kept on novelty", and findings keeping inputs there
+/// would change what the control arms measure.
+#[allow(clippy::too_many_arguments)]
+fn settle_round(
+    cov_parser: &mut CoverageParser,
+    pending: &mut Option<PendingRound>,
+    coverage: bool,
+    fs_total: &mut usize,
+    seen_features: &mut HashSet<u64>,
+    seen_functions: &mut HashSet<u64>,
+    cov_measure_only: bool,
+    keep_on_finding: bool,
+    base_note: &str,
+    corpus: &mut usize,
+    pool: &mut Vec<SysInput>,
+    shared: &mut Option<shared::SharedCorpus>,
+    shared_published: &mut u64,
+    tuner: &mut tuner::Tuner,
+    queue_dir: &std::path::Path,
+    tag: &str,
+) {
+    let Some(p) = pending.take() else {
+        return;
+    };
+    let (fns, feats, total, ids) = if coverage {
+        cov_parser
+            .take()
+            .unwrap_or_else(|| (HashSet::new(), HashSet::new(), 0, HashSet::new()))
+    } else {
+        (HashSet::new(), HashSet::new(), 0, HashSet::new())
+    };
+    if total > 0 {
+        *fs_total = total;
+    }
+    // Novelty is counted in features (bucketed counters), not in
+    // functions: a branch taken for the first time inside a function the
+    // run already knew is a new feature and was invisible before.
+    let mut gained = 0;
+    for f in feats {
+        if seen_features.insert(f) {
+            gained += 1;
+        }
+    }
+    for h in fns {
+        seen_functions.insert(h);
+    }
+    // The tuner learns which class of mutation is paying: a round that
+    // gained coverage is credited to the class that produced it.
+    tuner.note_round(gained > 0);
+    let cov_interesting = gained > 0 && !cov_measure_only;
+    let mut feedback_disp = if coverage {
+        format!(
+            "+feat={gained} (fns={} feats={}{base_note})",
+            seen_functions.len(),
+            seen_features.len()
+        )
+    } else {
+        String::from("+blind")
+    };
+    let keep_for_finding = keep_on_finding && coverage && !cov_measure_only && p.novel > 0;
+    if p.novel > 0 {
+        feedback_disp.push_str(&format!(" +novel_findings={}", p.novel));
+    }
+    let interesting = cov_interesting || keep_for_finding;
+    eprintln!(
+        "[afl] it{} parent=pool[{}] steps={} img={} {} kept={}",
+        p.index, p.parent_idx, p.nsteps, p.fixture, feedback_disp, interesting
+    );
+    if interesting {
+        *corpus += 1;
+        pool.push(p.input.clone());
+        // A kept input goes into the corpus queue with the feature set it
+        // reached, so `tools/cmin.py` can distil the queue.
+        write_queue_entry(queue_dir, &format!("{tag}-{}", p.index), &p.input, &ids);
+        // Publish it to the other workers. A mutation this worker found
+        // interesting is only worth something if the others get to replay
+        // it, and the shared directory is how they do.
+        if let Some(sc) = shared.as_mut() {
+            if sc.publish(&p.input) {
+                *shared_published += 1;
+            }
+        }
+    }
+}
+
+/// Write one corpus entry: the program and the feature set it reached.
+///
+/// `tools/cmin.py` distils a corpus by reading the `<tag>.feats` files --
+/// one feature id per line -- and picks the smallest subset that still
+/// covers the union. The feature ids have to be the pre-hash strings
+/// `tools/blobfeatures.py` prints (`eb:` / `rb:`): the engine hashes
+/// features to u64 for its own novelty rule, but `DefaultHasher` is not
+/// stable across Rust versions, so a hashed id written to disk would not
+/// survive a rebuild.
+///
+/// The nightly pipeline reads this directory (`$WORKDIR/out/queue`), so
+/// without it the distill/promote/inherit chain finds nothing and keeps
+/// nothing while still looking green.
+fn write_queue_entry(
+    queue_dir: &std::path::Path,
+    tag: &str,
+    input: &SysInput,
+    ids: &HashSet<String>,
+) {
+    let _ = input.to_file(queue_dir.join(format!("{tag}.prog")));
+    if ids.is_empty() {
+        return;
+    }
+    let mut lines: Vec<&String> = ids.iter().collect();
+    lines.sort();
+    let body: String = lines
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = std::fs::write(queue_dir.join(format!("{tag}.feats")), format!("{body}\n"));
 }
 
 /// One coverage feature: which counter of which function, in which bucket.
@@ -1322,6 +2012,48 @@ fn count_class(c: u64) -> u8 {
         16..=31 => 6,
         32..=127 => 7,
         _ => 8,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A corpus queue entry has to carry the feature set it reached.
+    ///
+    /// `tools/cmin.py` distils a corpus by reading the `<tag>.feats` files.
+    /// Without them the distill/promote/inherit chain finds nothing and
+    /// keeps nothing while still looking green -- so the file has to be
+    /// written, and it has to carry the ids `tools/blobfeatures.py` prints
+    /// rather than the engine's own hashed ones.
+    #[test]
+    fn a_queue_entry_carries_the_feature_set_it_reached() {
+        let dir = std::env::temp_dir()
+            .join(format!("asterfuzz-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut ids: HashSet<String> = HashSet::new();
+        ids.insert("eb:some_fn:8".to_string());
+        ids.insert("rb:some_fn#3:4".to_string());
+
+        let input = SysInput::new(prog::Prog::default());
+        write_queue_entry(&dir, "a", &input, &ids);
+
+        let feats = std::fs::read_to_string(dir.join("a.feats")).unwrap();
+        let mut lines: Vec<&str> = feats.lines().collect();
+        lines.sort();
+        assert_eq!(lines, vec!["eb:some_fn:8", "rb:some_fn#3:4"]);
+        assert!(dir.join("a.prog").exists(), "the program was not written");
+
+        // An entry with no features still carries its program: the queue is
+        // what `cmin.py` reads, and a program with no feature set is still
+        // a program the run kept.
+        write_queue_entry(&dir, "b", &input, &HashSet::new());
+        assert!(dir.join("b.prog").exists());
+        assert!(!dir.join("b.feats").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -90,13 +90,19 @@ aborts after three consecutive ones.
 | `src/syscalls.rs` | the syscall template table, loaded from `syscalls.txt` |
 | `src/operators.rs` | the reviewed argument values, loaded from `operators.txt` |
 | `src/mutator.rs` | `SysMutator` — the two mutation classes |
+| `src/tuner.rs` | the mix between the two classes, settled from the run's yield |
 | `src/executor.rs` | QEMU boot, workload staging, bitmap readback |
 | `src/oracle.rs` | bridge to the Python oracle, plus finding dedup |
+| `src/snapshot.rs` | the snapshot guest: QMP/HMP, `savevm`/`loadvm`, recovery |
+| `src/pool.rs` | one snapshot guest per filesystem fixture |
+| `src/shared.rs` | the corpus the workers share, with lease-based claims |
 | `src/main.rs` | the loop |
 
 ## Mutation
 
-Two classes, separately weighted, chosen at random per step:
+Two classes, separately weighted, chosen at random per step. The weight
+between them is not a constant: it starts at 0.5 and is settled from what
+the run measures — see *The mix* below.
 
 **Structural** — add a syscall, delete one, split one, duplicate one, move one.
 Splitting is a distinct operator rather than two inserts because the interesting
@@ -128,6 +134,49 @@ The table is generated from `syscalls.py` by `tools/dumpsys.py`, not retyped in
 Rust, so the generator and the mutator cannot disagree about which argument
 positions are pinned. A copy is committed at `engine/syscalls.txt`, and
 `tests/test_syscalls_table.py` fails if it stops matching the generator.
+
+## The mix: the weight between the two classes is measured, not guessed
+
+The two classes above reach different code. A structural edit changes the
+*shape* of the program — which calls it makes, in what order — while an
+argument edit changes a value inside a call. A filesystem's answers usually
+turn on the shape; a parser's turn on the bytes. Which one is worth more
+depends on the kernel, and the mix used to be a hardcoded 0.5 on the
+reasoning that "an argument tweak and a sequence edit get comparable
+numbers of attempts". That is a guess about a kernel, and it has to be
+wrong for some of them.
+
+The run can measure it. Every round reports how many features it gained,
+and the mutator reports which class produced the round. The class that
+keeps producing coverage earns more of the next rounds; the class that
+keeps producing nothing loses. `src/tuner.rs` is that.
+
+Three things keep it from being noise:
+
+- **It reacts to a rate, not to a round.** Most rounds gain nothing at
+  all, whichever class they came from, so a single round that gained
+  nothing says very little. The tuner compares the two classes' *rates*
+  over a window of 64 rounds.
+
+- **A class with too little of the window behind it is not compared.** One
+  lucky round out of one is not a rate, so a class needs a quarter of the
+  rounds its current weight says it should be getting before its rate
+  means anything. The floor follows the weight rather than being a fixed
+  share of the window: a fixed quarter is self-defeating, because the
+  structural class is the majority at the starting weight of 0.5 -- the
+  splice operator counts as structural -- so the argument class never
+  reaches a quarter of the window and the tuner never moves. And once the
+  weight *had* moved, a fixed floor would want a quarter of the window
+  from the class the weight was starving.
+
+- **It moves a little.** The step is at most 0.05, and the weight stays
+  inside the range a probability can take. A run that is halfway through
+  finding a new corner of the kernel should not have its mix rewritten
+  underneath it.
+
+The window is counted in rounds rather than in gains because the gains are
+too rare to be a clock: a run may go a thousand rounds without gaining
+anything and still be about to.
 
 ## The path pool: following Hydra
 
@@ -482,13 +531,8 @@ The gap is not in the restore — that part is already won (0.83 s versus a
    their own corpus; they do not share one, and they do not feed each other
    new inputs the way syzkaller's workers do.
 
-### When the guest dies
-
-A kernel panic ends the guest, and an in-place `loadvm` cannot bring it
-back: QEMU's own reset path leaves the machine in a state a restored snapshot
-does not match. The engine's recovery is to relaunch QEMU with `-loadvm`,
-which restores the snapshot into a fresh process and was measured at ~1.21 s
-to a running program.
+Both of those are addressed now; see "The coverage channel", "Workers and
+the shared corpus" and "Crash recovery" below.
 
 ### The cost that is not paid back
 
@@ -498,6 +542,93 @@ guests were measured to push the host into memory pressure. The pool is
 therefore per filesystem fixture, not per program: a snapshot pins one
 filesystem, so a campaign that rotates fixtures keeps one resident guest per
 fixture.
+
+### The coverage channel
+
+Three costs, handled separately.
+
+**Reading the blob back.** `memsave` used to be followed by two fixed sleeps,
+and the sleeps cost more than the transfer: the dump itself is ~0.02 s and the
+sleeps were 0.55 s. The monitor commands now wait for the HMP prompt and then
+poll the output file until it reaches the requested length.
+
+```
+[afl] cov: dump=0.019 bytes=14201032
+```
+
+**Parsing it.** `llvm-profdata show` gets `--value-cutoff=1`, which drops the
+functions whose counters are all zero. The cutoff is on the counter *value*,
+so it cannot hide a function that ran, and the feature set is unchanged --
+measured, not assumed:
+
+```
+[afl] checkcov: no cutoff: 36252 fns, 49503 feats, 0.447s
+[afl] checkcov: cutoff=1: 36252 fns, 49503 feats, 0.335s
+[afl] checkcov: the feature set is unchanged: true
+```
+
+**Not waiting for it.** The parse touches nothing the guest needs, so it runs
+on its own thread while the next round's guest works. The corpus bookkeeping
+is therefore one round behind the guest, which is what the AFL queue walk
+does anyway: an entry is mutated after it has been judged.
+
+### Workers and the shared corpus
+
+`-workers N` runs N worker processes. `-shared <dir>` names the directory they
+exchange inputs through; without it each worker keeps its own corpus and the
+run is N independent fuzzers.
+
+The exchange unit is the `.prog` file, named after the input's key. A worker
+takes an input by renaming it to a name only it uses, so two workers never
+mutate the same program. The claim carries a lease, so a worker that dies
+does not take its input with it -- a crash must not lose what the campaign
+already found.
+
+The coverage map is *not* shared. Each worker keeps its own `seen_features`,
+so a feature another worker already has is still novel to this one and the
+input is kept. That can only keep more, never fewer.
+
+A worker that dies is restarted by the scheduler, up to eight times; the
+restarted worker picks the corpus back up from the shared directory.
+
+### Crash recovery
+
+A kernel panic ends the guest, and an in-place `loadvm` cannot bring it back:
+QEMU's own reset path leaves the machine in a state a restored snapshot does
+not match. The engine's recovery is to relaunch QEMU with `-loadvm`, which
+restores the snapshot into a fresh process and was measured at ~1.21 s to a
+running program.
+
+The engine now does this by itself. Every round asks whether the guest is
+still alive, so a panic is noticed at once rather than waited out as a
+150-second hang -- a hang and a death are different bug classes. When the
+guest is gone, QEMU is relaunched with `-loadvm` and the campaign continues.
+
+```
+[afl] guest died: qemu exited with 0
+[afl] recovering the guest: relaunching with -loadvm
+[afl] it11: the guest died during the round
+```
+
+The final report carries `deaths=` and `recoveries=` so the two can be
+compared: a death that was not recovered is a hole in the campaign.
+
+`deaths` is the total across every phase of the run -- the baseline phase,
+the seed pass and the mutation loop -- because the counter lives on the
+executor and all three phases go through it. `seed_deaths` and
+`baseline_deaths` break the total down by phase. Counting only the seed
+pass and the mutation loop would report a death in the baseline phase as
+`deaths=0 recoveries=1`, which is self-contradictory.
+
+The guest can also die *between* rounds, after the last round finished.
+No round observes that death, so it is counted at the recovery site: a
+recovery point that finds the guest gone knows the guest died since the
+last round. A flag recording whether the last round already reported a
+death keeps the same death from being counted twice.
+
+`seed_deaths` and `baseline_deaths` count the deaths a round observed.
+`deaths` is the total, so the difference between it and the two phase
+counters is the number of deaths that happened between rounds.
 
 ## Judgement stays in Python
 
@@ -522,4 +653,3 @@ usually absent entirely, so every path reads as missing. Gating L3 on the hang
 flag alone left that door open — a crashed round produced a real L1 crash
 finding *and* eleven phantom integrity findings. `oracle.py` now treats a
 crash and a hang alike for L3 and for the kernel-view preservation check.
-
