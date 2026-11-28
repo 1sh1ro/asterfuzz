@@ -71,7 +71,7 @@ W_ROLE = 12
 # Bounds on program length. The executor maps buffers per pointer-typed
 # variable, so a program with hundreds of distinct path variables costs real
 # guest memory; and the wire format is read into a 256 KB buffer.
-MAX_SYSCALLS = 96
+MAX_SYSCALLS = 48
 MIN_SYSCALLS = 4
 
 # How often a program that already holds a descriptor opens another one, and
