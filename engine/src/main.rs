@@ -557,20 +557,6 @@ fn main() {
     let keep_on_finding = std::env::var("ASTERFUZZ_KEEP_ON_FINDING")
         .map(|s| s != "0")
         .unwrap_or(true);
-    // Whether the mix between the two classes of mutation is settled from
-    // the run's own yield, or pinned at the old hardcoded 0.5. "fixed"
-    // pins it, and is what the measurement compares against; anything else
-    // leaves it adaptive.
-    let adaptive_mix = std::env::var("ASTERFUZZ_MUTATION_MIX")
-        .map(|s| s != "fixed")
-        .unwrap_or(true);
-    // How often a worker takes an input another worker found interesting.
-    // The old value was a hardcoded 5; the measurement needs to be able to
-    // set it, and 0 means "never share".
-    let shared_every: u64 = std::env::var("ASTERFUZZ_SHARED_EVERY")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(5);
     // Auto-minted baselines. §1b's denoised signal exists only when the
     // harness-shaped boot path is pre-spent, and the switch is an env var
     // that is easy to forget: an un-baselined guided run reports +35,666
@@ -1035,7 +1021,7 @@ fn run_round(
         // fuzzers side by side rather than one campaign. The input joins
         // this worker's pool too, so it is not replayed once and forgotten.
         if let Some(sc) = shared.as_mut() {
-            if i % shared_every == 0 {
+            if i % 5 == 0 {
                 if let Some(si) = sc.take() {
                     shared_taken += 1;
                     pool.push(si.clone());
@@ -1265,18 +1251,16 @@ fn run_round(
 
     // The mix of mutations is settled from the run's own yield. The tuner
     // only moves once its window is full, and then it moves a little.
-    if adaptive_mix {
-        if let Some(next) = tuner.adjust(mutator.structural_weight()) {
+    if let Some(next) = tuner.adjust(mutator.structural_weight()) {
         mutator.set_structural_weight(next);
-            eprintln!(
-                "[afl] mutation mix: structural {:.2} (structural {} rounds {} gains, argument {} rounds {} gains)",
-                next,
-                tuner.seen().0,
-                tuner.gained().0,
-                tuner.seen().1,
-                tuner.gained().1,
-            );
-        }
+        eprintln!(
+            "[afl] mutation mix: structural {:.2} (structural {} rounds {} gains, argument {} rounds {} gains)",
+            next,
+            tuner.seen().0,
+            tuner.gained().0,
+            tuner.seen().1,
+            tuner.gained().1,
+        );
     }
 
     if coverage {
