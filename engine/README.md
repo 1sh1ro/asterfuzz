@@ -611,6 +611,29 @@ So the four workers were finding the same features over and over, keeping a
 program each time, and ending with a corpus 43-47% larger than the feature
 set needed. The shared map removes exactly that redundancy.
 
+Measured live on the KVM host, the shared map does what the replay
+predicted. The corpus the workers hand to each other:
+
+```
+    the shared corpus, four workers
+      without the shared map:   380 programs
+      with the shared map:      289 programs      -24%
+```
+
+and the replay over the live run's own recorded feature sets gives the same
+answer it gave offline:
+
+```
+    the map_off run:  462 inputs kept per-worker maps -> 239 with a shared map
+    the map_on  run:  455 inputs kept per-worker maps -> 240 with a shared map
+    features lost in both:  0
+```
+
+The run's own coverage does not change: `functions_covered` and
+`features_covered` are counted from the per-worker map, which absorbs every
+feature the worker saw whether or not it was new. What the shared map
+changes is how much the workers duplicate each other's work.
+
 The map is a set of *shards* in the shared directory: one file per worker,
 each holding that worker's own features. A shard is only ever rewritten by
 its owner, so two workers cannot clobber each other's features -- the
