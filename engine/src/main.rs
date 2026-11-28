@@ -1023,15 +1023,18 @@ fn run_round(
         // that is only settled at the end of the run settles nothing: the
         // rounds it would have changed have already been run.
         if adaptive_mix {
-            if let Some(next) = tuner.adjust(mutator.structural_weight()) {
-                mutator.set_structural_weight(next);
+            if let Some(a) = tuner.adjust(mutator.structural_weight()) {
+                mutator.set_structural_weight(a.weight);
                 eprintln!(
-                    "[afl] mutation mix: structural {:.2} (structural {} rounds {} gains, argument {} rounds {} gains)",
-                    next,
-                    tuner.seen().0,
-                    tuner.gained().0,
-                    tuner.seen().1,
-                    tuner.gained().1,
+                    "[afl] mutation mix: structural {:.2} (was {:.2}; structural {} rounds {} gains at {:.3}/round, argument {} rounds {} gains at {:.3}/round)",
+                    a.weight,
+                    a.from,
+                    a.rounds[0],
+                    a.gains[0],
+                    a.rates[0],
+                    a.rounds[1],
+                    a.gains[1],
+                    a.rates[1],
                 );
             }
         }
