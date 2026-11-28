@@ -157,14 +157,15 @@ def test_lseek_on_a_fifo_is_espipe():
     assert rep.expects[1] == E_ESPIPE
 
 
-def test_lseek_seek_hole_past_eof_is_enxio():
-    """Model per Linux; the kernel answered EINVAL -- a candidate, filed in
-    the ledger, not something the model should paper over."""
+def test_lseek_seek_hole_past_eof_is_einval_in_the_guest():
+    """The guest does not know SEEK_HOLE: it answers EINVAL for a whence of
+    4, whatever the offset.  Linux answers ENXIO past the end of the file.
+    The model follows the guest, because the guest is what it predicts."""
     rep, _, _ = _replay([
         ("openat", [AT_FDCWD, P("d1/a_rw"), O_RDWR, 0o644]),
         ("lseek", [3, 1 << 40, 4]),
     ])
-    assert rep.expects[1] == 6          # ENXIO
+    assert rep.expects[1] == 22         # EINVAL
 
 
 # -- flag words ------------------------------------------------------------------

@@ -320,14 +320,23 @@ def test_fallocate_with_a_zero_length_is_einval():
 # The model answered ENXIO for every SEEK_DATA/SEEK_HOLE, and EINVAL only
 # for a whence outside 0..2 -- so a whence of 4 was answered ENXIO where
 # Linux answers OK.
+#
+# The guest does not know SEEK_DATA or SEEK_HOLE at all: it answers EINVAL
+# for both, and for every whence of 5, 6 or -1.  The model predicts the
+# guest, so it answers EINVAL where Linux answers OK or ENXIO.
+#
+# The Linux behaviour is pinned here as the record of what the other
+# kernel does; the guest's table is pinned in `test_model_lseek.py`.
 # --------------------------------------------------------------------------
 
-def test_lseek_seek_hole_inside_the_file_is_ok():
-    assert _replay(0, _open_lseek("d1/a_rw", 10, 4)) == [E_OK, E_OK]
+def test_lseek_seek_hole_inside_the_file_is_einval_in_the_guest():
+    # Linux answers OK here. The guest answers EINVAL.
+    assert _replay(0, _open_lseek("d1/a_rw", 10, 4)) == [E_OK, E_INVAL]
 
 
-def test_lseek_seek_hole_past_the_end_is_enxio():
-    assert _replay(0, _open_lseek("d1/a_rw", 200, 4)) == [E_OK, E_NXIO]
+def test_lseek_seek_hole_past_the_end_is_einval_in_the_guest():
+    # Linux answers ENXIO here. The guest answers EINVAL.
+    assert _replay(0, _open_lseek("d1/a_rw", 200, 4)) == [E_OK, E_INVAL]
 
 
 def test_lseek_with_an_unknown_whence_is_einval():

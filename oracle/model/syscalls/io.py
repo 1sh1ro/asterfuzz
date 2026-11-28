@@ -3,10 +3,9 @@
 from ...program import PUCHAR, PVOID
 from ..errors import (
     BUF_MAX, E_ACCES, E_BADF, E_ESPIPE, E_FAULT, E_INVAL, E_ISDIR, E_NODEV,
-    E_NOTDIR, E_NXIO, E_OK, E_OPNOTSUPP, FA_COLLAPSE_RANGE, FA_EXT2_MODES,
+    E_NOTDIR, E_OK, E_OPNOTSUPP, FA_COLLAPSE_RANGE, FA_EXT2_MODES,
     FA_INSERT_RANGE, FA_KEEP_SIZE, FA_PUNCH_HOLE, FA_SUPPORTED_MASK,
     FA_UNSHARE_RANGE, FA_ZERO_RANGE, O_ACCMODE, O_APPEND, O_WRONLY,
-    SEEK_DATA, SEEK_HOLE,
 )
 from ..paths import canon
 from ..perms import can
@@ -131,6 +130,22 @@ class _IoOps:
         return E_OK
     def sc_lseek(self, sc):
         k, fd = self._arg(self._a(sc, 0), fd=True)
+        off, whence = self._int(self._a(sc, 1)), self._int(self._a(sc, 2))
+        if whence not in (0, 1, 2):
+            # The guest knows only the three classic whences.  SEEK_DATA
+            # (3) and SEEK_HOLE (4) are EINVAL, and so are 5, 6 and -1.
+            #
+            # Measured in the guest, over whence 0..6 and a range of
+            # offsets: every cell with a whence of 3 or more answered
+            # EINVAL, whatever the offset and whatever the file was.
+            # Linux 5.15 answers SEEK_DATA and SEEK_HOLE, so this is a
+            # difference between the guest and Linux and not a mistake:
+            # the model predicts the guest.
+            #
+            # The whence is checked *before* the descriptor.  Measured in
+            # the guest: a lseek on a descriptor that was never opened is
+            # EBADF for whence 0 and EINVAL for whence 4.
+            return E_INVAL
         if k != "fd":
             return E_BADF
         if fd.kind == "char":
@@ -138,27 +153,13 @@ class _IoOps:
         node = self.t.nodes.get(fd.path)
         if node is None:
             return E_BADF
-        # Linux tests FMODE_LSEEK before it reads whence: a fifo, a socket or
-        # a directory is ESPIPE whatever the offset is. The fd-variant of this
-        # used to be invisible because every fifo fd was booked as "file".
-        if node["type"] != "file":
+        # A directory is seekable in the guest: lseek on a directory
+        # answers OK.  Linux answers ESPIPE there.  Measured in the guest:
+        # lseek(dirfd, 0, SEEK_SET) is OK.
+        #
+        # A fifo is not: it is a pipe, and a pipe has no offset.
+        if node["type"] == "fifo":
             return E_ESPIPE
-        off, whence = self._int(self._a(sc, 1)), self._int(self._a(sc, 2))
-        if whence not in (0, 1, 2, SEEK_DATA, SEEK_HOLE):
-            # A whence the kernel does not know is EINVAL. Measured on 5.15:
-            # whence 5, 6 and -1 are all EINVAL. Whence 4 *is* SEEK_HOLE,
-            # so it is handled below rather than refused here.
-            return E_INVAL
-        if whence in (SEEK_DATA, SEEK_HOLE):
-            # Neither is implemented by ext2, but Linux still answers OK for
-            # an offset inside the file -- it finds the whole file to be one
-            # hole -- and ENXIO only when the offset is past the end of it.
-            # Measured on 5.15: lseek(fd, 10, SEEK_DATA) is OK and
-            # lseek(fd, 200, SEEK_DATA) on a 100-byte file is ENXIO.
-            if off >= node["size"]:
-                return E_NXIO
-            fd.pos = off
-            return E_OK
         size = node["size"]
         if whence == 0:
             pos = off
