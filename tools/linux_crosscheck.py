@@ -312,9 +312,13 @@ class Replayer:
     against that table the way the guest's executor resolves them.
     """
 
-    def __init__(self, prog, root):
+    def __init__(self, prog, root, seed=None):
         self.prog = prog
         self.root = root
+        # The image the tree was built from.  The replay runs against a
+        # copy of it, and the calls the program makes change that copy the
+        # way they changed the guest's filesystem.
+        self.seed = seed
         # A variable's initial value comes off the wire, not from a call that
         # has not happened yet: the guest's executor seeds the table from the
         # program before it issues anything. A variable left at None here
@@ -328,11 +332,20 @@ class Replayer:
             elif v.value:
                 self.vals[i] = bytes(v.value)
         self.keepalive = []
-        # The ids the replay is running under. The guest's program starts as
-        # root and drops privileges during the run; the replay mirrors that
-        # so that a permission check is answered for the same user on both
-        # sides.
-        self.ids = (os.geteuid(), os.geteuid(), os.geteuid())
+        # The credentials the replay is running under.  The guest's program
+        # starts as root and drops privileges during the run; the replay
+        # mirrors that so that a permission check is answered for the same
+        # user on both sides.
+        #
+        # The real, effective and saved ids are three different fields, and
+        # a `setresuid` sets all three at once -- so they are kept apart
+        # rather than packed into one tuple.
+        self.ruid = os.getuid()
+        self.euid = os.geteuid()
+        self.suid = os.geteuid()
+        self.rgid = os.getgid()
+        self.egid = os.getegid()
+        self.sgid = os.getegid()
         # The guest runs the program with its working directory at the mount
         # point, so the replay does the same: a relative path in a program
         # then means what it meant in the guest.
@@ -502,7 +515,15 @@ class Replayer:
             # file the caller owns came back EACCES from Linux and EACCES
             # from the model for two different reasons.
             self.apply_credentials(name, args, r)
-        os.chdir(self.cwd)
+        # The working directory is restored, but the privileges may have
+        # been dropped since, and the directory the replay started in may
+        # not be writable by the dropped user any more. Leaving the process
+        # where it is would make the *next* replay's path resolution start
+        # from the wrong place, so the restore is allowed to fail.
+        try:
+            os.chdir(self.cwd)
+        except OSError:
+            pass
         return out
 
     def apply_credentials(self, name, args, ret):
@@ -511,37 +532,78 @@ class Replayer:
         Only the calls that actually change the ids are acted on, and only
         when the replay is running as root: without CAP_SETUID the drop
         itself fails, and the guest's answer for the call that follows is
-        then the answer for root, which is what the replay would have
-        given anyway.
+        then the answer for root, which is what the replay would have given
+        anyway.
+
+        `setresuid` takes (ruid, euid, suid) and `setresgid` takes (rgid,
+        egid, sgid).  The three ids are not the same thing as the process's
+        three credential slots -- the real uid, the effective uid and the
+        saved uid are three *different* fields -- so they are kept apart.
+        The group is a separate call and a separate set of fields, and a
+        `setresuid` does not touch it.
         """
-        if name not in ("setresuid", "setreuid", "setuid"):
-            return
         if ret < 0:
             return
         if os.geteuid() != 0:
             return
-        if name == "setuid":
-            want = args[0] if args else 0
-            ids = (want, want, want)
-        elif name == "setreuid":
-            r, e = (args[0] if args else -1), (args[1] if len(args) > 1 else -1)
-            ids = (r, e, -1)
-        else:
-            ids = tuple(args[:3]) if len(args) >= 3 else (-1, -1, -1)
-        ids = tuple(-1 if (not isinstance(v, int) or v < 0) else v
-                    for v in ids)
-        cur = self.ids
-        want = tuple(cur[i] if ids[i] == -1 else ids[i] for i in range(3))
-        try:
-            os.setgroups([want[2]])
-        except OSError:
-            pass
-        try:
-            os.setresuid(want[0], want[1], want[2])
-        except OSError:
-            # The drop refused. Keep the ids the kernel has.
+        if name == "setresuid":
+            ruid, euid, suid = (self._as_id(args, i) for i in range(3))
+            try:
+                os.setresuid(ruid, euid, suid)
+            except OSError:
+                return
+            self.ruid, self.euid, self.suid = ruid, euid, suid
             return
-        self.ids = want
+        if name == "setresgid":
+            rgid, egid, sgid = (self._as_id(args, i) for i in range(3))
+            try:
+                os.setgroups([egid])
+            except OSError:
+                pass
+            try:
+                os.setresgid(rgid, egid, sgid)
+            except OSError:
+                return
+            self.rgid, self.egid, self.sgid = rgid, egid, sgid
+            return
+        if name == "setuid":
+            uid = self._as_id(args, 0)
+            try:
+                os.setuid(uid)
+            except OSError:
+                return
+            self.ruid = self.euid = self.suid = uid
+            return
+        if name == "setreuid":
+            ruid, euid = self._as_id(args, 0), self._as_id(args, 1)
+            suid = self.suid
+            try:
+                os.setresuid(ruid, euid, suid)
+            except OSError:
+                return
+            self.ruid, self.euid = ruid, euid
+            return
+        if name == "setgid":
+            gid = self._as_id(args, 0)
+            try:
+                os.setgid(gid)
+                os.setgroups([gid])
+            except OSError:
+                return
+            self.rgid = self.egid = self.sgid = gid
+            return
+
+    @staticmethod
+    def _as_id(args, i):
+        """One id argument, with -1 meaning "leave it alone"."""
+        if i >= len(args):
+            return -1
+        v = args[i]
+        if not isinstance(v, int):
+            return -1
+        if v < 0 or v > 0xFFFFFFFF:
+            return -1
+        return v
 
 
 def main():
@@ -598,7 +660,7 @@ def main():
             skipped += 1
             continue
         try:
-            res = Replayer(prog, root).run()
+            res = Replayer(prog, root, seed).run()
         except Exception as e:
             print("    -> replay failed: %s" % e)
             skipped += 1
