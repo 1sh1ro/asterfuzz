@@ -584,9 +584,53 @@ mutate the same program. The claim carries a lease, so a worker that dies
 does not take its input with it -- a crash must not lose what the campaign
 already found.
 
-The coverage map is *not* shared. Each worker keeps its own `seen_features`,
-so a feature another worker already has is still novel to this one and the
-input is kept. That can only keep more, never fewer.
+The coverage map *was* not shared: each worker kept its own `seen_features`,
+so a feature another worker already had was still novel to this one, and
+this worker kept the input that reached it. `ASTERFUZZ_SHARED_MAP=1` shares
+it. See "The shared coverage map" below for what that changes and what it
+was measured to be worth.
+
+### The shared coverage map
+
+The corpus has always been one shared directory. The *coverage map* was not,
+and the difference was measured rather than assumed.
+
+Replaying the keep rule over the recorded runs -- every kept input's feature
+set is written to the corpus queue, so the rule can be re-run offline --
+gave this, over four runs of four workers:
+
+    the discovered features (the ones above the baseline)
+      known to more than one worker:        82-87%
+      known to exactly one worker:          13-18%
+
+    the corpus with one shared map instead of four per-worker maps
+      smaller by:                           43-47%
+      features lost:                        0
+
+So the four workers were finding the same features over and over, keeping a
+program each time, and ending with a corpus 43-47% larger than the feature
+set needed. The shared map removes exactly that redundancy.
+
+The map is a set of *shards* in the shared directory: one file per worker,
+each holding that worker's own features. A shard is only ever rewritten by
+its owner, so two workers cannot clobber each other's features -- the
+failure mode of a single shared file, where the last rename wins and the
+other worker's features are lost until it flushes again. A worker re-reads
+only the shards whose modification time moved, so the steady-state cost is
+a directory listing and a few stat calls.
+
+The baseline -- what the guest reaches on an empty program -- is seeded into
+the map, because every worker has it from the first second. Without that
+the first round of every worker would be credited with discovering the
+whole baseline.
+
+The per-worker map still absorbs every feature the worker saw, so the run's
+own totals (`functions_covered`, `features_covered`) do not change. What
+changes is which inputs are kept: an input that reached nothing new *to the
+campaign* is not kept a second time.
+
+    ASTERFUZZ_SHARED_MAP=0     # the old behaviour: a map per worker (default)
+    ASTERFUZZ_SHARED_MAP=1     # one map for the campaign
 
 How often a worker takes an input another worker found is
 `ASTERFUZZ_SHARED_EVERY`: every N rounds, with 0 meaning never. It was

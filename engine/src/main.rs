@@ -864,6 +864,13 @@ fn run_round(
     } else {
         None
     };
+    // The baseline is pre-spent: every worker has it from the first
+    // second, so it goes into the shared map too. Without this the first
+    // round of every worker would be told it discovered the whole baseline
+    // and the input carrying it would be kept once per worker.
+    if let Some(sf) = shared_features.as_mut() {
+        sf.seed(&seen_features);
+    }
     let mut shared_published: u64 = 0;
     let mut shared_taken: u64 = 0;
     // Rounds whose guest died, in the seed pass. The seed pass is counted

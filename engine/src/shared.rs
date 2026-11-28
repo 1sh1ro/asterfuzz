@@ -293,6 +293,16 @@ impl SharedFeatures {
         }
     }
 
+    /// Pre-load the features the run already had before it started.
+    ///
+    /// The baseline -- what the guest reaches on an empty program -- is
+    /// known to every worker from the first second. Without seeding it, the
+    /// first round of every worker would be told it discovered all of it,
+    /// and the input that carried it would be kept once per worker.
+    pub fn seed(&mut self, feats: &HashSet<u64>) {
+        self.mine.extend(feats.iter().copied());
+    }
+
     /// This worker's own features.
     pub fn mine(&self) -> &HashSet<u64> {
         &self.mine
@@ -661,6 +671,25 @@ mod tests {
         let mut c = SharedFeatures::open(&dir, "c");
         let u = c.union();
         assert!(u.contains(&10) && u.contains(&11) && u.contains(&20));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The baseline is pre-spent: it is not discovered by the first round.
+    ///
+    /// Without seeding, the first round of every worker would be told it
+    /// discovered the whole baseline, and the input carrying it would be
+    /// kept once per worker.
+    #[test]
+    fn the_seeded_baseline_is_not_discovered() {
+        let dir = tmpdir("sharedmap5");
+        let mut a = SharedFeatures::open(&dir, "a");
+        a.seed(&feats(&[100, 101, 102]));
+        assert_eq!(
+            a.insert_all(&feats(&[100, 101, 102])),
+            0,
+            "the baseline must be pre-spent"
+        );
+        assert_eq!(a.insert_all(&feats(&[103])), 1, "a real feature is still new");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
