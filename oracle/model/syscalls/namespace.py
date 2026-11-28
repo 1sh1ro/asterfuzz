@@ -171,7 +171,7 @@ class _NamespaceOps:
             if sticky_blocks(self.uid, dparent, dnode):
                 return E_PERM
             del self.t.nodes[new]
-        elif snode["type"] == "dir" and not can(self.uid, dparent, "w"):
+        elif snode["type"] == "dir" and not self.can(dparent, "w"):
             return E_ACCES
         if sticky_blocks(self.uid, sparent, snode):
             return E_PERM
@@ -196,7 +196,7 @@ class _NamespaceOps:
         if snode["type"] == "dir":
             return E_PERM
         if self.uid != 0 and self.uid != snode["uid"]:
-            if not (can(self.uid, snode, "r") and can(self.uid, snode, "w")):
+            if not (self.can(snode, "r") and self.can(snode, "w")):
                 return E_PERM
             if snode["mode"] & 0o4000 or (snode["mode"] & 0o2000
                                           and snode["mode"] & 0o100):

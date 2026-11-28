@@ -215,10 +215,19 @@ def materialise_seed(seed_img, root):
 
 
 def materialise_tree(tree, root):
-    """Recreate `tree` under `root`, with its types.
+    """Recreate `tree` under `root`, with its types, modes and owners.
 
     The directories come first, shallowest first, so that a child never has
     to create a parent that is already there as a file.
+
+    The modes and owners have to be restored too, and the first version did
+    not: every name was created with the process umask and owned by whoever
+    ran the tool. The guest's filesystem has 1000-owned files in 0755
+    directories, 1001-owned files, a sticky directory and setgid directories,
+    so the replay was asking Linux about a filesystem that does not exist.
+    A permission check then answers for the wrong tree -- `unlinkat` of a
+    file in a directory the model says the caller owns came back EACCES from
+    Linux because the replay's directory was root-owned and not writable.
     """
     made = 0
     nodes = tree.nodes
@@ -254,6 +263,10 @@ def materialise_tree(tree, root):
                 os.symlink(tgt, target)
                 made += 1
                 continue
+            if nodes[rel].get("type") == "fifo":
+                os.mkfifo(target)
+                made += 1
+                continue
             # The content does not matter for an errno comparison; what
             # matters is that the name resolves to something.
             with open(target, "wb") as fh:
@@ -264,6 +277,30 @@ def materialise_tree(tree, root):
             # directory, or the other way round. That is a property of the
             # image, not a reason to abort the whole comparison.
             continue
+
+    # The modes and owners come last, deepest first: setting a directory's
+    # mode before its children are created would let the umask or a
+    # read-only directory get in the way, and chown on a directory whose
+    # parent is not yet owned by the right user is refused.
+    for rel in sorted(nodes, key=lambda p: -p.count("/")):
+        node = nodes[rel]
+        target = os.path.join(root, rel) if rel else root
+        if not os.path.lexists(target):
+            continue
+        if node.get("type") == "symlink":
+            # A symlink's own mode is not settable on Linux, and its owner
+            # is not what the permission check consults.
+            continue
+        try:
+            os.chmod(target, node.get("mode", 0o644) & 0o7777)
+        except OSError:
+            pass
+        try:
+            os.chown(target, node.get("uid", 0), node.get("gid", 0))
+        except (OSError, AttributeError):
+            # Not running as root: the owner stays whoever created it, and
+            # the comparison for that entry is not meaningful.
+            pass
     return made
 
 
@@ -275,9 +312,13 @@ class Replayer:
     against that table the way the guest's executor resolves them.
     """
 
-    def __init__(self, prog, root):
+    def __init__(self, prog, root, seed=None):
         self.prog = prog
         self.root = root
+        # The image the tree was built from.  The replay runs against a
+        # copy of it, and the calls the program makes change that copy the
+        # way they changed the guest's filesystem.
+        self.seed = seed
         # A variable's initial value comes off the wire, not from a call that
         # has not happened yet: the guest's executor seeds the table from the
         # program before it issues anything. A variable left at None here
@@ -291,11 +332,35 @@ class Replayer:
             elif v.value:
                 self.vals[i] = bytes(v.value)
         self.keepalive = []
+        # The credentials the replay is running under.  The guest's program
+        # starts as root and drops privileges during the run; the replay
+        # mirrors that so that a permission check is answered for the same
+        # user on both sides.
+        #
+        # The real, effective and saved ids are three different fields, and
+        # a `setresuid` sets all three at once -- so they are kept apart
+        # rather than packed into one tuple.
+        self.ruid = os.getuid()
+        self.euid = os.geteuid()
+        self.suid = os.geteuid()
+        self.rgid = os.getgid()
+        self.egid = os.getegid()
+        self.sgid = os.getegid()
         # The guest runs the program with its working directory at the mount
         # point, so the replay does the same: a relative path in a program
         # then means what it meant in the guest.
+        #
+        # The path to the scratch root has to stay traversable after the
+        # privileges drop, or every later call answers EACCES for a path
+        # that is perfectly good. The replay chdir'd into the root, but the
+        # kernel still resolves the name against the real path.
         self.cwd = os.getcwd()
         os.chdir(self.root)
+        parent = os.path.dirname(self.root.rstrip("/")) or "/"
+        try:
+            os.chmod(parent, 0o755)
+        except OSError:
+            pass
 
     def resolve(self, arg):
         """The argument's value, plus the variable it came from (if any)."""
@@ -417,8 +482,8 @@ class Replayer:
             #     The kernel then reads the path from an address that is not
             #     one and answers EFAULT.
             #   * padding to a fixed six registers makes the seventh
-            #     argument land in a register the kernel reads as part of
-            #     the sixth.
+            #     argument land in a register the kernel reads as part of the
+            #     sixth.
             #
             # So the number is fixed and the arguments are declared as
             # pointers or longs per their kind.
@@ -442,8 +507,103 @@ class Replayer:
                 idx = sc.ret_index
                 if idx is not None and 0 <= idx < len(self.vals):
                     self.vals[idx] = int(r)
-        os.chdir(self.cwd)
+            # A credential change in the program has to happen in the replay
+            # too. The guest's program starts as root and drops privileges
+            # with setresuid; the replay left the process as root, so every
+            # later permission check was answered for root while the guest
+            # was running as somebody else. That is how a `unlinkat` of a
+            # file the caller owns came back EACCES from Linux and EACCES
+            # from the model for two different reasons.
+            self.apply_credentials(name, args, r)
+        # The working directory is restored, but the privileges may have
+        # been dropped since, and the directory the replay started in may
+        # not be writable by the dropped user any more. Leaving the process
+        # where it is would make the *next* replay's path resolution start
+        # from the wrong place, so the restore is allowed to fail.
+        try:
+            os.chdir(self.cwd)
+        except OSError:
+            pass
         return out
+
+    def apply_credentials(self, name, args, ret):
+        """Mirror the program's credential changes onto this process.
+
+        Only the calls that actually change the ids are acted on, and only
+        when the replay is running as root: without CAP_SETUID the drop
+        itself fails, and the guest's answer for the call that follows is
+        then the answer for root, which is what the replay would have given
+        anyway.
+
+        `setresuid` takes (ruid, euid, suid) and `setresgid` takes (rgid,
+        egid, sgid).  The three ids are not the same thing as the process's
+        three credential slots -- the real uid, the effective uid and the
+        saved uid are three *different* fields -- so they are kept apart.
+        The group is a separate call and a separate set of fields, and a
+        `setresuid` does not touch it.
+        """
+        if ret < 0:
+            return
+        if os.geteuid() != 0:
+            return
+        if name == "setresuid":
+            ruid, euid, suid = (self._as_id(args, i) for i in range(3))
+            try:
+                os.setresuid(ruid, euid, suid)
+            except OSError:
+                return
+            self.ruid, self.euid, self.suid = ruid, euid, suid
+            return
+        if name == "setresgid":
+            rgid, egid, sgid = (self._as_id(args, i) for i in range(3))
+            try:
+                os.setgroups([egid])
+            except OSError:
+                pass
+            try:
+                os.setresgid(rgid, egid, sgid)
+            except OSError:
+                return
+            self.rgid, self.egid, self.sgid = rgid, egid, sgid
+            return
+        if name == "setuid":
+            uid = self._as_id(args, 0)
+            try:
+                os.setuid(uid)
+            except OSError:
+                return
+            self.ruid = self.euid = self.suid = uid
+            return
+        if name == "setreuid":
+            ruid, euid = self._as_id(args, 0), self._as_id(args, 1)
+            suid = self.suid
+            try:
+                os.setresuid(ruid, euid, suid)
+            except OSError:
+                return
+            self.ruid, self.euid = ruid, euid
+            return
+        if name == "setgid":
+            gid = self._as_id(args, 0)
+            try:
+                os.setgid(gid)
+                os.setgroups([gid])
+            except OSError:
+                return
+            self.rgid = self.egid = self.sgid = gid
+            return
+
+    @staticmethod
+    def _as_id(args, i):
+        """One id argument, with -1 meaning "leave it alone"."""
+        if i >= len(args):
+            return -1
+        v = args[i]
+        if not isinstance(v, int):
+            return -1
+        if v < 0 or v > 0xFFFFFFFF:
+            return -1
+        return v
 
 
 def main():
@@ -500,7 +660,7 @@ def main():
             skipped += 1
             continue
         try:
-            res = Replayer(prog, root).run()
+            res = Replayer(prog, root, seed).run()
         except Exception as e:
             print("    -> replay failed: %s" % e)
             skipped += 1

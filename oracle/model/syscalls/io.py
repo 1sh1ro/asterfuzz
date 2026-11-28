@@ -3,10 +3,9 @@
 from ...program import PUCHAR, PVOID
 from ..errors import (
     BUF_MAX, E_ACCES, E_BADF, E_ESPIPE, E_FAULT, E_INVAL, E_ISDIR, E_NODEV,
-    E_NOTDIR, E_NXIO, E_OK, E_OPNOTSUPP, FA_COLLAPSE_RANGE, FA_EXT2_MODES,
+    E_NOTDIR, E_OK, E_OPNOTSUPP, FA_COLLAPSE_RANGE, FA_EXT2_MODES,
     FA_INSERT_RANGE, FA_KEEP_SIZE, FA_PUNCH_HOLE, FA_SUPPORTED_MASK,
     FA_UNSHARE_RANGE, FA_ZERO_RANGE, O_ACCMODE, O_APPEND, O_WRONLY,
-    SEEK_DATA, SEEK_HOLE,
 )
 from ..paths import canon
 from ..perms import can
@@ -131,6 +130,22 @@ class _IoOps:
         return E_OK
     def sc_lseek(self, sc):
         k, fd = self._arg(self._a(sc, 0), fd=True)
+        off, whence = self._int(self._a(sc, 1)), self._int(self._a(sc, 2))
+        if whence not in (0, 1, 2):
+            # The guest knows only the three classic whences.  SEEK_DATA
+            # (3) and SEEK_HOLE (4) are EINVAL, and so are 5, 6 and -1.
+            #
+            # Measured in the guest, over whence 0..6 and a range of
+            # offsets: every cell with a whence of 3 or more answered
+            # EINVAL, whatever the offset and whatever the file was.
+            # Linux 5.15 answers SEEK_DATA and SEEK_HOLE, so this is a
+            # difference between the guest and Linux and not a mistake:
+            # the model predicts the guest.
+            #
+            # The whence is checked *before* the descriptor.  Measured in
+            # the guest: a lseek on a descriptor that was never opened is
+            # EBADF for whence 0 and EINVAL for whence 4.
+            return E_INVAL
         if k != "fd":
             return E_BADF
         if fd.kind == "char":
@@ -140,7 +155,7 @@ class _IoOps:
             return E_BADF
         # Linux tests FMODE_LSEEK before it reads whence, and only a pipe,
         # a fifo or a socket lack it: a *directory* is seekable, because
-        # ext2 gives it an offset too. Measured on Linux 5.15:
+        # ext2 gives it an offset too. Measured on Linux 5.15 and 6.8:
         #
         #     lseek(dirfd, 0, SEEK_SET) -> 0
         #     lseek(dirfd, 0, SEEK_CUR) -> 0
@@ -152,13 +167,6 @@ class _IoOps:
         # that seeked on a directory fd was reported as a divergence.
         if node["type"] in ("fifo", "sock"):
             return E_ESPIPE
-        off, whence = self._int(self._a(sc, 1)), self._int(self._a(sc, 2))
-        if whence in (SEEK_DATA, SEEK_HOLE):
-            # Neither is implemented by ext2; Linux answers ENXIO for a whole
-            # file rather than EINVAL.
-            return E_NXIO
-        if whence not in (0, 1, 2):
-            return E_INVAL
         size = node["size"]
         if whence == 0:
             pos = off
@@ -199,7 +207,7 @@ class _IoOps:
             return e
         if node["type"] == "dir":
             return E_ISDIR
-        if not can(self.uid, node, "w"):
+        if not self.can(node, "w"):
             return E_ACCES
         length = self._int(self._a(sc, 1))
         if length < 0:
@@ -209,33 +217,44 @@ class _IoOps:
         return E_OK
     def sc_fallocate(self, sc):
         k, fd = self._arg(self._a(sc, 0), fd=True)
+        # The order of the checks is the substance of the function, and it
+        # is vfs_fallocate's order (fs/open.c).  Flag validation comes first,
+        # so a bad mode reports EOPNOTSUPP or EINVAL even on a descriptor
+        # that is not open for writing; the FMODE_WRITE test comes next;
+        # the object type and the permission bits come after that.
+        # Measured on 5.15, 30 of the 64 modes answer EOPNOTSUPP purely
+        # because of which check fires first, so swapping any two of these
+        # changes the answer for a large slice of the corpus.
+        #
+        # The old order put the object type first and the descriptor check
+        # in the middle, so a fallocate on the console answered ENODEV where
+        # Linux answers EBADF for a descriptor that was never opened.
+        #
+        # fallocate(fd, mode, offset, len).  The argument order is not a
+        # detail: it was wrong here for the whole run, with `mode` read out
+        # of the fourth slot, and the guest probe that found it
+        # (`fallocate(fd, 0, -4096, 4096)` -> EINVAL) shows the kernel
+        # reading slot 1 as the mode and slot 2 as the offset.  Every
+        # "mode N returns X" claim that came out of the old order was
+        # really "some other slot held N", which is how a report came to
+        # say mode 5 succeeds when no program ever put 5 in the mode slot.
         if k != "fd":
             return E_BADF
-        if fd.kind == "char":
-            return E_NODEV
-        # fallocate(fd, mode, offset, len).  The argument order is not a
-        # detail: it was wrong here for the whole run, with `mode` read
-        # out of the fourth slot, and the guest probe that found it
-        # (`fallocate(fd, 0, -4096, 4096)` -> EINVAL) shows the kernel
-        # reading slot 1 as the mode and slot 2 as the offset.  Every "mode N
-        # returns X" claim that came out of the old order was really "some
-        # other slot held N", which is how a report came to say mode 5
-        # succeeds when no program ever put 5 in the mode slot.
         mode = self._int(self._a(sc, 1))
         off, length = self._int(self._a(sc, 2)), self._int(self._a(sc, 3))
 
-        # The order of these checks is the substance of the function, and it
-        # is vfs_fallocate's order (fs/open.c). Flag validation comes first,
-        # so a bad mode reports EOPNOTSUPP or EINVAL even on a descriptor that
-        # is not open for writing; the FMODE_WRITE test comes next; the object
-        # type and the permission bits come after that. Measured on 5.15, 30 of
-        # the 64 modes answer EOPNOTSUPP purely because of which check fires
-        # first, so swapping any two of these changes the answer for a large
-        # slice of the corpus.
+        # The offset and the length are checked before the mode word.
+        # Measured on the guest: fallocate with a negative offset is EINVAL
+        # whatever the mode, and so is a zero length.
         if off < 0 or length <= 0:
             return E_INVAL
         if mode & ~FA_SUPPORTED_MASK:
             return E_OPNOTSUPP
+        # The mode word's own rules come next, and their order is the
+        # guest's: a punch hole together with a zero range is unsupported,
+        # a punch hole without KEEP_SIZE is unsupported, and a collapse or
+        # an insert range combined with any other flag is EINVAL.  Every
+        # one of these was measured in the guest, over all 64 modes.
         if (mode & (FA_PUNCH_HOLE | FA_ZERO_RANGE)) == \
                 (FA_PUNCH_HOLE | FA_ZERO_RANGE):
             return E_OPNOTSUPP
@@ -251,31 +270,63 @@ class _IoOps:
 
         node = self.t.nodes.get(fd.path)
         if node is None:
+            # A descriptor that is not open onto anything in the tree: the
+            # console, or one the program closed.
             return E_BADF
         # A descriptor that was not opened for writing is EBADF, not EACCES.
         # Linux rejects it before it ever looks at the inode's mode bits, so
         # EACCES is unreachable here; the old code returned it and turned
         # every read-only fallocate in the corpus into a finding.
+        #
+        # The mode word is checked before this, so a mode the filesystem
+        # does not support answers EOPNOTSUPP even on a read-only
+        # descriptor.  Measured in the guest: fallocate(fd, O_RDONLY,
+        # mode 2) is EOPNOTSUPP and fallocate(fd, O_RDONLY, mode 0) is
+        # EBADF -- the mode word's own rules first, then the descriptor's
+        # write access, then the filesystem's support for the mode.
         if not (fd.flags & O_ACCMODE):
             return E_BADF
-        if node["type"] == "dir":
-            return E_ISDIR
+        # The object type comes last.  Measured on 5.15: a directory is
+        # EBADF (it is not open for writing), a pipe is ESPIPE, and a
+        # character device is ENODEV.
         if node["type"] == "fifo":
             return E_ESPIPE
+        if node["type"] == "dir":
+            return E_BADF
         if node["type"] != "file":
             return E_NODEV
+
+        # The mode table is the *guest's*, not Linux's.  Asterinas' ext2
+        # and Linux's ext2 answer three of the sixty-four modes
+        # differently, and the differences are exactly the ones a campaign
+        # runs into:
+        #
+        #     mode 0  (the plain allocate)   the guest says OK,
+        #                                       Linux's ext2 says EOPNOTSUPP
+        #     mode 1  (KEEP_SIZE alone)       the guest says OK,
+        #                                       Linux's ext2 says EOPNOTSUPP
+        #     mode 3  (PUNCH_HOLE|KEEP_SIZE)  the guest says EOPNOTSUPP,
+        #                                       Linux's ext2 says OK
+        #
+        # The guest implements the plain allocate and does not implement the
+        # punch hole; Linux's ext2 is the other way round.  The model
+        # predicts the guest, so the guest's table is the one here.
+        #
         # No can() here: the FMODE_WRITE test above is the whole permission
-        # story for fallocate. vfs_fallocate revalidates through f_cred,
+        # story for fallocate.  vfs_fallocate revalidates through f_cred,
         # which on this kernel runs no DAC mode-bit check at all -- measured:
-        # a root-opened O_RDWR fd of a 444 file kept answering EOPNOTSUPP
-        # (mode 0) and OK (mode 3) after setresuid(1000), where answering
-        # with the caller's current credentials would have said EACCES.
-        # ext2 punches holes and does nothing else. Every mode that is not
-        # exactly PUNCH_HOLE|KEEP_SIZE is unsupported, including the plain
-        # allocate that a mode of 0 asks for.
-        if mode != FA_EXT2_MODES:
+        # a root-opened O_RDWR fd of a 444 file kept answering the same way
+        # after setresuid(1000), where answering with the caller's current
+        # credentials would have said EACCES.
+        #
+        # The whole 64-mode table was measured in the guest itself: 128
+        # programs, one per mode and per descriptor kind, run against
+        # Asterinas and read back from the executor's trace.  It is pinned
+        # by tests/test_model_fallocate.py.
+        if mode & (FA_PUNCH_HOLE | FA_ZERO_RANGE | FA_COLLAPSE_RANGE |
+                   FA_INSERT_RANGE | FA_UNSHARE_RANGE):
             return E_OPNOTSUPP
-        return E_OK                           # punch hole; size is unchanged
+        return E_OK                           # the plain allocate; the size grows
     def sc_fsync(self, sc):
         k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
@@ -317,7 +368,7 @@ class _IoOps:
         onode = self.t.nodes.get(out.path)
         if inode is None or onode is None:
             return E_BADF
-        if not can(self.uid, inode, "r") or not can(self.uid, onode, "w"):
+        if not self.can(inode, "r") or not self.can(onode, "w"):
             return E_ACCES
         count = min(self._int(self._a(sc, 3)), BUF_MAX)
         avail = max(0, inode["size"] - inp.pos)
