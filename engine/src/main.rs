@@ -1017,6 +1017,24 @@ fn run_round(
             &mut shared_published,
             &mut tuner,
         );
+        // The mix of mutations is settled from the run's own yield.  The
+        // tuner only moves once its window is full, and then it moves a
+        // little.  It is consulted here, once per round, because a weight
+        // that is only settled at the end of the run settles nothing: the
+        // rounds it would have changed have already been run.
+        if adaptive_mix {
+            if let Some(next) = tuner.adjust(mutator.structural_weight()) {
+                mutator.set_structural_weight(next);
+                eprintln!(
+                    "[afl] mutation mix: structural {:.2} (structural {} rounds {} gains, argument {} rounds {} gains)",
+                    next,
+                    tuner.seen().0,
+                    tuner.gained().0,
+                    tuner.seen().1,
+                    tuner.gained().1,
+                );
+            }
+        }
         // Image first: which filesystem this input runs against is drawn
         // before the program is mutated, and it stays fixed while the
         // program's mutation steps run. Zero means the pristine seed; anything
@@ -1275,22 +1293,6 @@ fn run_round(
         &mut shared_published,
         &mut tuner,
     );
-
-    // The mix of mutations is settled from the run's own yield. The tuner
-    // only moves once its window is full, and then it moves a little.
-    if adaptive_mix {
-        if let Some(next) = tuner.adjust(mutator.structural_weight()) {
-        mutator.set_structural_weight(next);
-            eprintln!(
-                "[afl] mutation mix: structural {:.2} (structural {} rounds {} gains, argument {} rounds {} gains)",
-                next,
-                tuner.seen().0,
-                tuner.gained().0,
-                tuner.seen().1,
-                tuner.gained().1,
-            );
-        }
-    }
 
     if coverage {
         // `functions_covered` / `features_covered` are the unions the run saw,
