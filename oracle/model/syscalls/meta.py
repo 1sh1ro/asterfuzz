@@ -267,7 +267,7 @@ class _MetaOps:
         if e:
             return e
         for bit, letter in ((4, "r"), (2, "w"), (1, "x")):
-            if mode & bit and not can(self.uid, node, letter):
+            if mode & bit and not self.can(node, letter):
                 return E_ACCES
         return E_OK
     def sc_access(self, sc):
@@ -285,7 +285,7 @@ class _MetaOps:
         if e:
             return e
         for bit, letter in ((4, "r"), (2, "w"), (1, "x")):
-            if mode & bit and not can(self.uid, node, letter):
+            if mode & bit and not self.can(node, letter):
                 return E_ACCES
         return E_OK
     def sc_chmod(self, sc):

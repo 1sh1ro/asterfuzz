@@ -144,12 +144,21 @@ class _IoOps:
         if node["type"] != "file":
             return E_ESPIPE
         off, whence = self._int(self._a(sc, 1)), self._int(self._a(sc, 2))
-        if whence in (SEEK_DATA, SEEK_HOLE):
-            # Neither is implemented by ext2; Linux answers ENXIO for a whole
-            # file rather than EINVAL.
-            return E_NXIO
-        if whence not in (0, 1, 2):
+        if whence not in (0, 1, 2, SEEK_DATA, SEEK_HOLE):
+            # A whence the kernel does not know is EINVAL. Measured on 5.15:
+            # whence 5, 6 and -1 are all EINVAL. Whence 4 *is* SEEK_HOLE,
+            # so it is handled below rather than refused here.
             return E_INVAL
+        if whence in (SEEK_DATA, SEEK_HOLE):
+            # Neither is implemented by ext2, but Linux still answers OK for
+            # an offset inside the file -- it finds the whole file to be one
+            # hole -- and ENXIO only when the offset is past the end of it.
+            # Measured on 5.15: lseek(fd, 10, SEEK_DATA) is OK and
+            # lseek(fd, 200, SEEK_DATA) on a 100-byte file is ENXIO.
+            if off >= node["size"]:
+                return E_NXIO
+            fd.pos = off
+            return E_OK
         size = node["size"]
         if whence == 0:
             pos = off
@@ -190,7 +199,7 @@ class _IoOps:
             return e
         if node["type"] == "dir":
             return E_ISDIR
-        if not can(self.uid, node, "w"):
+        if not self.can(node, "w"):
             return E_ACCES
         length = self._int(self._a(sc, 1))
         if length < 0:
@@ -200,10 +209,21 @@ class _IoOps:
         return E_OK
     def sc_fallocate(self, sc):
         k, fd = self._arg(self._a(sc, 0), fd=True)
-        if k != "fd":
-            return E_BADF
-        if fd.kind == "char":
-            return E_NODEV
+        # The order of the checks is the substance of the function, and it
+        # is the kernel's order, not the model's. Measured on 5.15:
+        #
+        #   1. the descriptor has to be live         -> EBADF
+        #   2. the offset and the length have to be sane -> EINVAL
+        #   3. the mode word has to be one the kernel supports -> EOPNOTSUPP
+        #   4. the descriptor has to be open for writing -> EBADF
+        #   5. the object type                        -> ENODEV / ESPIPE / EBADF
+        #
+        # Swapping any two of these changes the answer for a large slice of
+        # the corpus. The old order put the object type first and the
+        # descriptor check in the middle, so a fallocate on a character
+        # device answered ENODEV where Linux answers EBADF for a descriptor
+        # that was never opened, and EOPNOTSUPP where Linux answers ENODEV.
+        #
         # fallocate(fd, mode, offset, len).  The argument order is not a
         # detail: it was wrong here for the whole run, with `mode` read
         # out of the fourth slot, and the guest probe that found it
@@ -212,9 +232,19 @@ class _IoOps:
         # returns X" claim that came out of the old order was really "some
         # other slot held N", which is how a report came to say mode 5
         # succeeds when no program ever put 5 in the mode slot.
+        if k != "fd":
+            return E_BADF
         mode = self._int(self._a(sc, 1))
         off, length = self._int(self._a(sc, 2)), self._int(self._a(sc, 3))
 
+        # The mode word is validated before the descriptor's write access is
+        # looked at, and before the object type.  Measured on 5.15 against
+        # the seed image loop-mounted as ext2, for every one of the 64
+        # modes: a read-only descriptor with mode 0 is EBADF, but with
+        # mode 4 it is EOPNOTSUPP, because mode 4 is outside the mask the
+        # kernel supports and the kernel refuses the word before it looks
+        # at the descriptor at all.
+        #
         # The order of these checks is the substance of the function, and it
         # is vfs_fallocate's order (fs/open.c). Flag validation comes first,
         # so a bad mode reports EOPNOTSUPP or EINVAL even on a descriptor that
@@ -242,28 +272,36 @@ class _IoOps:
 
         node = self.t.nodes.get(fd.path)
         if node is None:
+            # A descriptor that is not open onto anything in the tree: the
+            # console, or one the program closed.
             return E_BADF
         # A descriptor that was not opened for writing is EBADF, not EACCES.
         # Linux rejects it before it ever looks at the inode's mode bits, so
         # EACCES is unreachable here; the old code returned it and turned
         # every read-only fallocate in the corpus into a finding.
+        #
+        # The mode word is checked before this, so a mode the kernel does
+        # not support answers EOPNOTSUPP even on a read-only descriptor.
+        # Measured on 5.15: fallocate(fd, O_RDONLY, mode 4) is EOPNOTSUPP
+        # and fallocate(fd, O_RDONLY, mode 0) is EBADF.
         if not (fd.flags & O_ACCMODE):
             return E_BADF
-        if node["type"] == "dir":
-            return E_ISDIR
+        # The object type comes last. Measured on 5.15: a directory is
+        # EBADF (it is not open for writing), a pipe is ESPIPE, and a
+        # character device is ENODEV.
         if node["type"] == "fifo":
             return E_ESPIPE
+        if node["type"] == "dir":
+            return E_BADF
         if node["type"] != "file":
             return E_NODEV
-        # No can() here: the FMODE_WRITE test above is the whole permission
-        # story for fallocate. vfs_fallocate revalidates through f_cred,
-        # which on this kernel runs no DAC mode-bit check at all -- measured:
-        # a root-opened O_RDWR fd of a 444 file kept answering EOPNOTSUPP
-        # (mode 0) and OK (mode 3) after setresuid(1000), where answering
-        # with the caller's current credentials would have said EACCES.
-        # ext2 punches holes and does nothing else. Every mode that is not
+        # ext2 punches holes and does nothing else.  Every mode that is not
         # exactly PUNCH_HOLE|KEEP_SIZE is unsupported, including the plain
         # allocate that a mode of 0 asks for.
+        #
+        # The whole 64-mode table is pinned by tests/test_model_fallocate.py
+        # against the kernel's own measurements, so the rules above are the
+        # specification rather than a summary of it.
         if mode != FA_EXT2_MODES:
             return E_OPNOTSUPP
         return E_OK                           # punch hole; size is unchanged
@@ -308,7 +346,7 @@ class _IoOps:
         onode = self.t.nodes.get(out.path)
         if inode is None or onode is None:
             return E_BADF
-        if not can(self.uid, inode, "r") or not can(self.uid, onode, "w"):
+        if not self.can(inode, "r") or not self.can(onode, "w"):
             return E_ACCES
         count = min(self._int(self._a(sc, 3)), BUF_MAX)
         avail = max(0, inode["size"] - inp.pos)

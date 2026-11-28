@@ -84,7 +84,7 @@ class _XattrOps:
         # not-in-xattrs branch and answered ENODATA.
         if name.startswith(("system.", "trusted.")) and self.euid != 0:
             return E_ACCES
-        if not can(self.uid, node, "w"):
+        if not self.can(node, "w"):
             return E_ACCES
         xa = node.setdefault("xattrs", {})
         # XATTR_CREATE fails if present, XATTR_REPLACE fails if absent.
