@@ -840,6 +840,30 @@ fn run_round(
             }
         }
     };
+    // The coverage map the workers share.
+    //
+    // The corpus above is one shared directory already, but the coverage
+    // map was per worker: a feature another worker had reached was still
+    // novel to this one, so this worker kept an input that reached it, and
+    // the corpus grew to 43-47% more programs than the run needed for the
+    // same feature set. The shared map is the union of what every worker
+    // has seen, so an input that reached nothing new *to the campaign* is
+    // not kept again.
+    //
+    // It is off by default and turned on with ASTERFUZZ_SHARED_MAP=1, so
+    // the old behaviour stays the default and the two can be compared.
+    let shared_map = std::env::var("ASTERFUZZ_SHARED_MAP")
+        .map(|s| s != "0")
+        .unwrap_or(false);
+    let mut shared_features: Option<shared::SharedFeatures> = if shared_map && !shared_dir.is_empty() {
+        let tag = format!("{worker_id}-{}", std::process::id());
+        Some(shared::SharedFeatures::open(
+            std::path::Path::new(&shared_dir),
+            &tag,
+        ))
+    } else {
+        None
+    };
     let mut shared_published: u64 = 0;
     let mut shared_taken: u64 = 0;
     // Rounds whose guest died, in the seed pass. The seed pass is counted
@@ -1069,6 +1093,7 @@ fn run_round(
             &mut tuner,
             &queue_dir,
             &queue_tag,
+            &mut shared_features,
         );
         // The mix of mutations is settled from the run's own yield.  The
         // tuner only moves once its window is full, and then it moves a
@@ -1302,6 +1327,17 @@ fn run_round(
             }
         }
 
+        // Publish this worker's features to the shared map. Every round
+        // would be a rewrite of a file that grows to thousands of ids, and
+        // the other workers only need the map to be roughly current: they
+        // use it to decide whether an input reached something *new*, and a
+        // round or two of lag costs one duplicate keep at worst.
+        if let Some(sf) = shared_features.as_ref() {
+            if (i + 1) % 5 == 0 {
+                sf.flush();
+            }
+        }
+
         if (i + 1) % 5 == 0 || i + 1 == iters {
             let secs = t0.elapsed().as_secs_f64();
             if coverage {
@@ -1361,7 +1397,14 @@ fn run_round(
         &mut tuner,
         &queue_dir,
         &queue_tag,
+        &mut shared_features,
     );
+    // The last flush: the worker has to publish the features it found in
+    // its final rounds, or the other workers never learn about them.
+    if let Some(sf) = shared_features.as_ref() {
+        sf.flush();
+    }
+
 
     if coverage {
         // `functions_covered` / `features_covered` are the unions the run saw,
@@ -1889,6 +1932,7 @@ fn settle_round(
     tuner: &mut tuner::Tuner,
     queue_dir: &std::path::Path,
     tag: &str,
+    shared_features: &mut Option<shared::SharedFeatures>,
 ) {
     let Some(p) = pending.take() else {
         return;
@@ -1906,10 +1950,24 @@ fn settle_round(
     // Novelty is counted in features (bucketed counters), not in
     // functions: a branch taken for the first time inside a function the
     // run already knew is a new feature and was invisible before.
+    //
+    // With the shared map on, novelty is judged against what *everybody*
+    // has seen: a feature another worker already reached is not new to this
+    // one, so the input that reached it is not kept a second time. The
+    // per-worker map still absorbs the features, so the run's own totals
+    // stay the same -- what changes is which inputs are kept.
     let mut gained = 0;
-    for f in feats {
-        if seen_features.insert(f) {
-            gained += 1;
+    match shared_features.as_mut() {
+        Some(sf) => {
+            gained = sf.insert_all(&feats);
+            seen_features.extend(feats.iter().copied());
+        }
+        None => {
+            for f in feats {
+                if seen_features.insert(f) {
+                    gained += 1;
+                }
+            }
         }
     }
     for h in fns {
