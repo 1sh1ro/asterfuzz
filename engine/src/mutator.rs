@@ -861,6 +861,59 @@ mod tests {
     use rand::{rngs::StdRng, SeedableRng};
 
     #[test]
+    fn the_weight_decides_which_class_an_edit_comes_from() {
+        // The tuner's whole job is to move this weight, so the weight has
+        // to actually decide the class.  At 0.05 nearly every edit is an
+        // argument one; at 0.95 nearly every edit is a structural one.
+        let table = SysTable::load("syscalls.txt").expect("table");
+        let kb = OpKb::load("operators.txt").expect("knowledge base");
+        let mut rng = StdRng::seed_from_u64(5);
+
+        for (weight, want, other) in [
+            (0.05f64, MutClass::Argument, MutClass::Structural),
+            (0.95f64, MutClass::Structural, MutClass::Argument),
+        ] {
+            let mut m = SysMutator::new(table.clone(), 96, None, kb.clone());
+            m.set_structural_weight(weight);
+            assert_eq!(m.structural_weight(), weight);
+            let mut counts = [0usize, 2];
+            for _ in 0..400 {
+                let mut p = Prog::default();
+                p.syscalls.push(crate::prog::Sc::new(0, vec![]));
+                let (_, class) = m.mutate_once(&mut rng, &mut p);
+                let i = match class {
+                    MutClass::Structural => 0,
+                    MutClass::Argument => 1,
+                };
+                counts[i] += 1;
+            }
+            let want_i = match want {
+                MutClass::Structural => 0,
+                MutClass::Argument => 1,
+            };
+            let other_i = match other {
+                MutClass::Structural => 0,
+                MutClass::Argument => 1,
+            };
+            assert!(
+                counts[want_i] > counts[other_i] * 3,
+                "at a weight of {weight} the class {want:?} should dominate: {counts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_weight_stays_inside_the_range_a_probability_can_take() {
+        let table = SysTable::load("syscalls.txt").expect("table");
+        let kb = OpKb::load("operators.txt").expect("knowledge base");
+        let mut m = SysMutator::new(table, 96, None, kb);
+        m.set_structural_weight(2.0);
+        assert_eq!(m.structural_weight(), 0.95);
+        m.set_structural_weight(-1.0);
+        assert_eq!(m.structural_weight(), 0.05);
+    }
+
+    #[test]
     fn insertion_draws_the_reviewed_fallocate_modes() {
         let table = SysTable::load("syscalls.txt").expect("table");
         let kb = OpKb::load("operators.txt").expect("knowledge base");
