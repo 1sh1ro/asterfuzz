@@ -132,8 +132,25 @@ class _FdOps:
         self._drop_fd(v)
         return E_OK
     def sc_close_range(self, sc):
-        first = self._int(self._a(sc, 0))
-        last = self._int(self._a(sc, 1))
+        # The bounds are unsigned 32-bit ints (close_range(2): "unsigned int
+        # first, unsigned int last"). The kernel truncates both to 32 bits
+        # and compares them as unsigned, so the "close everything" spelling
+        # -- close_range(0, ~0U), which a program writes as close_range(0, -1)
+        # -- is the largest range, not an empty one.
+        #
+        # Measured on Linux 5.15:
+        #
+        #     close_range(0, -1)             -> 0
+        #     close_range(0, 4294967295)     -> 0
+        #     close_range(-1, -1)            -> 0
+        #     close_range(5, 3)              -> EINVAL
+        #     close_range(4294967301, 4294967299) -> EINVAL   (truncates to 5, 3)
+        #     close_range(4294967297, 4294967296) -> EINVAL   (truncates to 1, 0)
+        #
+        # The old comparison was signed, so close_range(0, -1) drew EINVAL
+        # here and 0 there: a divergence invented by the model.
+        first = self._int(self._a(sc, 0)) & 0xFFFFFFFF
+        last = self._int(self._a(sc, 1)) & 0xFFFFFFFF
         flags = self._int(self._a(sc, 2))
         # CLOSE_RANGE_UNSHARE (0x2) and CLOSE_RANGE_CLOEXEC (0x4) are the
         # only bits. With CLOEXEC the range is marked, not closed, so the
