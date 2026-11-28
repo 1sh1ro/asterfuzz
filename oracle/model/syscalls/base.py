@@ -2,11 +2,11 @@
 
 from ...program import PUCHAR, PVOID, STRING
 from ..errors import (
-    AT_FDCWD, E_ACCES, E_BADF, E_FAULT, E_INVAL, E_NAMETOOLONG, E_NOENT,
-    E_NOTDIR, E_OK, NAME_MAX, _s64,
+    AT_FDCWD, E_ACCES, E_BADF, E_FAULT, E_INVAL, E_LOOP, E_NAMETOOLONG,
+    E_NOENT, E_NOTDIR, E_OK, MAX_SYMLINK_HOPS, NAME_MAX, _s64,
 )
 from ..image import Arg_lit
-from ..paths import canon, norm
+from ..paths import canon, join, norm
 from ..perms import can
 from ..state import CrashState, Replay, _FdFault
 from ..tree import Fd, Tree
@@ -238,13 +238,13 @@ class _BaseOps:
         if path.startswith("/"):
             # An absolute path is resolved from the mount root and the dirfd
             # is never consulted -- not even for validity.
-            return canon(path)
+            return join(base="", path=path)
         base, err = self._dirfd_path(dirfd_arg)
         if err:
             raise _FdFault(err)
         if base is None:
-            return canon(path)
-        return canon(base + "/" + path)
+            return join(base="", path=path)
+        return join(base=base, path=path)
     def _dotdot_errno(self, path: str) -> int:
         """The errno a left-to-right walk of `path` produces at its '..'.
 
@@ -255,25 +255,60 @@ class _BaseOps:
         collapse created d1/b. A component that exists but is not a
         directory is ENOTDIR, the same answer the walk itself would give.
         Paths without '..' -- the common case -- are E_OK.
+
+        A symlink in the middle of the walk is followed, as the kernel
+        follows it: the `..` applies to the directory the link named, not
+        to the link. Measured on Linux 5.15, with `d1/link -> d2/sub`:
+
+            mkdirat(rfd, "d1/link/../b") -> 0, creates d2/b
+
+        The walk stopped at the link and called it ENOTDIR, which is what
+        the old code answered.
         """
         if ".." not in path.split("/"):
             return E_OK
-        parts: list[str] = []
-        for part in norm(path).split("/"):
-            if part in ("", "."):
-                continue
+        # The components still to walk, and the directory they hang off.
+        # A symlink's target goes back on the front of the list, so the walk
+        # that follows it is the same walk.
+        #
+        # A component has to exist only when something follows it: the name
+        # being created is allowed to be absent, which is the whole point of
+        # mkdirat.
+        pending = [c for c in norm(path).split("/") if c and c != "."]
+        base = ""
+        seen, hops = set(), 0
+        while pending:
+            part = pending.pop(0)
+            is_last = not pending
             if part == "..":
-                if not parts:
+                if not base:
                     continue          # '..' at the mount root stays at the root
-                cur = "/".join(parts)
-                node = self.t.nodes.get(cur)
+                node = self.t.nodes.get(base)
                 if node is None:
                     return E_NOENT
                 if node["type"] != "dir":
                     return E_NOTDIR
-                parts.pop()
-            else:
-                parts.append(part)
+                base = self.t.parent_of(base)
+                continue
+            cur = f"{base}/{part}" if base else part
+            node = self.t.nodes.get(cur)
+            if node is None:
+                if is_last:
+                    break             # the name being created need not exist
+                return E_NOENT
+            if node["type"] != "symlink":
+                base = cur
+                continue
+            if cur in seen or hops >= MAX_SYMLINK_HOPS:
+                return E_LOOP
+            seen.add(cur)
+            hops += 1
+            target = node.get("target") or ""
+            if target.startswith("/"):
+                base = ""
+            tparts = [c for c in norm(target).split("/") if c]
+            # The target replaces the components that were pending.
+            pending = tparts + pending
         return E_OK
     def _path_of(self, arg) -> str:
         """The path a non-`*at` syscall names, as an absolute tree key."""
@@ -329,7 +364,7 @@ class _BaseOps:
         return E_OK
     def _lookup(self, path, follow_final=True):
         """Resolve like the kernel: (errno, node, final path)."""
-        p = self.t.final_path(canon(path), follow_final)
+        p = self.t.final_path(join(base="", path=path), follow_final)
         e = self._searchable(p)
         if e:
             return e, None, p
