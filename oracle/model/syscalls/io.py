@@ -238,16 +238,32 @@ class _IoOps:
         # "mode N returns X" claim that came out of the old order was
         # really "some other slot held N", which is how a report came to
         # say mode 5 succeeds when no program ever put 5 in the mode slot.
-        if k != "fd":
-            return E_BADF
         mode = self._int(self._a(sc, 1))
         off, length = self._int(self._a(sc, 2)), self._int(self._a(sc, 3))
 
-        # The offset and the length are checked before the mode word.
+        # The offset and the length are checked before the descriptor.
         # Measured on the guest: fallocate with a negative offset is EINVAL
-        # whatever the mode, and so is a zero length.
+        # whatever the mode, and so is a zero length.  And the descriptor is
+        # checked after the offset, not before it: with a descriptor that was
+        # never opened, a negative offset is still EINVAL, and only an
+        # offset that is fine and a length that is fine reach the
+        # descriptor at all.
+        #
+        #     fd 6, mode 0, offset -1   -> EINVAL   (the offset wins)
+        #     fd 6, mode 0, offset  0   -> EBADF   (the descriptor)
+        #     fd 6, mode 2, offset  0   -> EBADF   (the descriptor beats
+        #                                         the mode word)
+        #
+        # So the guest's order is: the offset and the length, then the
+        # descriptor, then the mode word, then the write access.  The
+        # descriptor check used to come first, and that turned every
+        # fallocate on a descriptor the program never opened into an EBADF
+        # the guest did not give -- the finding "fallocate:9:22" was the
+        # model answering EBADF where the guest answered EINVAL.
         if off < 0 or length <= 0:
             return E_INVAL
+        if k != "fd":
+            return E_BADF
         if mode & ~FA_SUPPORTED_MASK:
             return E_OPNOTSUPP
         # The mode word's own rules come next, and their order is the
