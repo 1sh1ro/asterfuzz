@@ -564,6 +564,13 @@ fn main() {
     let adaptive_mix = std::env::var("ASTERFUZZ_MUTATION_MIX")
         .map(|s| s != "fixed")
         .unwrap_or(true);
+    // How often a worker takes an input another worker found interesting.
+    // The old value was a hardcoded 5; the measurement needs to be able to
+    // set it, and 0 means "never share".
+    let shared_every: u64 = std::env::var("ASTERFUZZ_SHARED_EVERY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5);
     // Auto-minted baselines. §1b's denoised signal exists only when the
     // harness-shaped boot path is pre-spent, and the switch is an env var
     // that is easy to forget: an un-baselined guided run reports +35,666
@@ -1028,7 +1035,7 @@ fn run_round(
         // fuzzers side by side rather than one campaign. The input joins
         // this worker's pool too, so it is not replayed once and forgotten.
         if let Some(sc) = shared.as_mut() {
-            if i % 5 == 0 {
+            if i % shared_every == 0 {
                 if let Some(si) = sc.take() {
                     shared_taken += 1;
                     pool.push(si.clone());
