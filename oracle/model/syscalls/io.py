@@ -153,12 +153,19 @@ class _IoOps:
         node = self.t.nodes.get(fd.path)
         if node is None:
             return E_BADF
-        # A directory is seekable in the guest: lseek on a directory
-        # answers OK.  Linux answers ESPIPE there.  Measured in the guest:
-        # lseek(dirfd, 0, SEEK_SET) is OK.
+        # Linux tests FMODE_LSEEK before it reads whence, and only a pipe,
+        # a fifo or a socket lack it: a *directory* is seekable, because
+        # ext2 gives it an offset too. Measured on Linux 5.15 and 6.8:
         #
-        # A fifo is not: it is a pipe, and a pipe has no offset.
-        if node["type"] == "fifo":
+        #     lseek(dirfd, 0, SEEK_SET) -> 0
+        #     lseek(dirfd, 0, SEEK_CUR) -> 0
+        #     lseek(dirfd, 0, SEEK_END) -> LLONG_MAX
+        #     lseek(fifo, 0, SEEK_SET)  -> ESPIPE
+        #     lseek(socket, 0, SEEK_SET) -> ESPIPE
+        #
+        # The old rule made a directory ESPIPE as well, so every program
+        # that seeked on a directory fd was reported as a divergence.
+        if node["type"] in ("fifo", "sock"):
             return E_ESPIPE
         size = node["size"]
         if whence == 0:
