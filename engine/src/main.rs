@@ -1080,6 +1080,19 @@ fn run_round(
                 tuner.note_class(class);
             }
         }
+        if adaptive_mix && i % 32 == 31 {
+            // What the tuner has seen so far, so a run that never adjusts can
+            // be told apart from a run whose tuner is not being fed.
+            eprintln!(
+                "[afl] tuner: {} rounds seen (structural {}, argument {}), {} gains (structural {}, argument {})",
+                tuner.seen().0 + tuner.seen().1,
+                tuner.seen().0,
+                tuner.seen().1,
+                tuner.gained().0 + tuner.gained().1,
+                tuner.gained().0,
+                tuner.gained().1,
+            );
+        }
         if !changed {
             continue;
         }
