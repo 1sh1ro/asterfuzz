@@ -20,6 +20,18 @@ use crate::operators::OpKb;
 use crate::prog::{Arg, Prog, Sc, Var};
 use crate::syscalls::{ArgKind, Excl, SysTable};
 
+/// Which class of mutation an edit came from.
+///
+/// The two classes reach different code: a structural edit changes the
+/// *shape* of the program -- which calls it makes, and in what order --
+/// while an argument edit changes a value inside a call.  A kernel's
+/// answers usually turn on the shape, but not always, and the run measures
+/// which one is paying rather than assuming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MutClass {
+    Structural,
+    Argument,
+}
 pub struct SysMutator {
     table: SysTable,
     inserts: Vec<usize>,
@@ -27,10 +39,17 @@ pub struct SysMutator {
     /// `None` only when the seed could not be parsed, in which case the
     /// mutator falls back to inventing names and says so.
     pool: Option<PathPool>,
-    /// Structural mutations are the rarer, higher-leverage ones; weighting
-    /// them at ~50% means an argument tweak and a sequence edit get comparable
-    /// numbers of attempts, which matches how often each is what changes the
-    /// kernel's answer.
+    /// How often a mutation is a structural one (an edit to the *shape* of
+    /// the program -- inserting, deleting, splitting, duplicating or moving
+    /// a call) rather than an argument one (an edit to a value inside a
+    /// call).
+    ///
+    /// The weight was a hardcoded 0.5, on the reasoning that "an argument
+    /// tweak and a sequence edit get comparable numbers of attempts".  That
+    /// is a guess about a kernel, not a measurement of one, and it is the
+    /// knob the run's own yield can settle: the caller counts how often
+    /// each class produced new coverage and moves the weight towards
+    /// whichever class is paying.  `set_structural_weight` is how.
     p_structural: f64,
     max_ops: usize,
     /// Values reviewed for specific (syscall, argument) pairs. Empty when the
@@ -49,6 +68,21 @@ impl SysMutator {
             max_ops,
             kb,
         }
+    }
+
+    /// Set the weight of the structural class.
+    ///
+    /// The weight is a probability, so it is clamped to the range a
+    /// probability can take.  A weight of zero would mean "never mutate the
+    /// shape", which would leave the run able to change values but not the
+    /// program -- so the floor is a small positive number rather than zero.
+    pub fn set_structural_weight(&mut self, p: f64) {
+        self.p_structural = p.clamp(0.05, 0.95);
+    }
+
+    /// The current weight of the structural class.
+    pub fn structural_weight(&self) -> f64 {
+        self.p_structural
     }
 
 
@@ -448,12 +482,26 @@ impl SysMutator {
         }
     }
 
-    pub fn mutate_once(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
+    /// One mutation, and which class it came from.
+    ///
+    /// The class is reported so that the caller can measure what each class
+    /// is worth: the run knows how often a structural edit produced new
+    /// coverage and how often an argument edit did, and that is what the
+    /// weight should be set from.
+    pub fn mutate_once_classed(
+        &mut self,
+        rng: &mut impl Rng,
+        p: &mut Prog,
+    ) -> (MutationResult, MutClass) {
         if rng.random::<f64>() < self.p_structural {
-            self.structural(rng, p)
+            (self.structural(rng, p), MutClass::Structural)
         } else {
-            self.argument(rng, p)
+            (self.argument(rng, p), MutClass::Argument)
         }
+    }
+
+    pub fn mutate_once(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
+        self.mutate_once_classed(rng, p).0
     }
 
     /// AFL's splice, expressed in the discrete program space: re-issue a call

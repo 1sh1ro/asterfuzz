@@ -28,6 +28,7 @@ mod oracle;
 mod pool;
 mod prog;
 mod shared;
+mod tuner;
 mod snapshot;
 
 mod syscalls;
@@ -770,6 +771,10 @@ fn run_round(
     // background thread while the next seed's guest works, so the seed's
     // own verdict lands one seed later.
     let mut pending_seed: Option<(usize, usize)> = None;
+    // The mix of mutations, settled from what the run has measured. The
+    // weight it starts from is the old hardcoded 0.5; from there it moves
+    // towards whichever class of mutation is actually gaining coverage.
+    let mut tuner = tuner::Tuner::default();
     // The corpus the workers share. `None` means this run is on its own,
     // which is the default: a single worker has nobody to share with.
     let mut shared: Option<shared::SharedCorpus> = if shared_dir.is_empty() {
@@ -996,6 +1001,7 @@ fn run_round(
             &mut pool,
             &mut shared,
             &mut shared_published,
+            &mut tuner,
         );
         // Image first: which filesystem this input runs against is drawn
         // before the program is mutated, and it stays fixed while the
@@ -1044,12 +1050,20 @@ fn run_round(
             } else {
                 None
             };
-            let res = match donor {
-                Some(j) => mutator.splice_from(&mut rng, &mut inp.prog, &pool[j].prog),
-                None => mutator.mutate_once(&mut rng, &mut inp.prog),
+            // A splice moves a shape between lineages, so it counts as a
+            // structural mutation for the tuner.
+            let (res, class) = match donor {
+                Some(j) => (
+                    mutator.splice_from(&mut rng, &mut inp.prog, &pool[j].prog),
+                    mutator::MutClass::Structural,
+                ),
+                None => mutator.mutate_once_classed(&mut rng, &mut inp.prog),
             };
             if res == libafl::mutators::MutationResult::Mutated {
                 changed = true;
+                // The tuner learns which class of mutation is paying from
+                // the coverage the round that used it produced.
+                tuner.note_class(class);
             }
         }
         if !changed {
@@ -1232,7 +1246,22 @@ fn run_round(
         &mut pool,
         &mut shared,
         &mut shared_published,
+        &mut tuner,
     );
+
+    // The mix of mutations is settled from the run's own yield. The tuner
+    // only moves once its window is full, and then it moves a little.
+    if let Some(next) = tuner.adjust(mutator.structural_weight()) {
+        mutator.set_structural_weight(next);
+        eprintln!(
+            "[afl] mutation mix: structural {:.2} (structural {} rounds {} gains, argument {} rounds {} gains)",
+            next,
+            tuner.seen().0,
+            tuner.gained().0,
+            tuner.seen().1,
+            tuner.gained().1,
+        );
+    }
 
     if coverage {
         // `functions_covered` / `features_covered` are the unions the run saw,
@@ -1744,6 +1773,7 @@ fn settle_round(
     pool: &mut Vec<SysInput>,
     shared: &mut Option<shared::SharedCorpus>,
     shared_published: &mut u64,
+    tuner: &mut tuner::Tuner,
 ) {
     let Some(p) = pending.take() else {
         return;
@@ -1770,6 +1800,9 @@ fn settle_round(
     for h in fns {
         seen_functions.insert(h);
     }
+    // The tuner learns which class of mutation is paying: a round that
+    // gained coverage is credited to the class that produced it.
+    tuner.note_round(gained > 0);
     let cov_interesting = gained > 0 && !cov_measure_only;
     let mut feedback_disp = if coverage {
         format!(
