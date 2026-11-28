@@ -183,6 +183,20 @@ impl QemuCfg {
         if let Ok(s) = std::env::var("ASTERFUZZ_MINICOV") {
             cfg.minicov = Some(PathBuf::from(s));
         }
+        // The same overrides the Python driver takes (oracle/config.py), so
+        // one set of environment variables configures both drivers. Without
+        // these the engine silently booted a different ISO than the Python
+        // side, which is the kind of difference that makes a finding
+        // irreproducible from the other driver.
+        if let Ok(s) = std::env::var("ASTERFUZZ_ISO") {
+            cfg.iso = PathBuf::from(s);
+        }
+        if let Ok(s) = std::env::var("ASTERFUZZ_OVMF") {
+            cfg.ovmf = PathBuf::from(s);
+        }
+        if let Ok(s) = std::env::var("ASTERFUZZ_SEED_IMAGE") {
+            cfg.seed_image = PathBuf::from(s);
+        }
         cfg
     }
 }

@@ -164,6 +164,21 @@ fn main() {
         exec.cfg.seed_image = std::path::PathBuf::from(p);
         eprintln!("[afl] seed image: {}", exec.cfg.seed_image.display());
     }
+    // The output directory and the corpus queue inside it. The queue is what
+    // the nightly pipeline reads: `tools/cmin.py` distils a corpus by
+    // reading `<tag>.feats` files, and the workflow looks for them under
+    // `$WORKDIR/out/queue`. The engine wrote its artifacts flat into `out/`
+    // and never created the queue, so every nightly step that wanted it
+    // found nothing and the distill/promote/inherit chain was a no-op that
+    // still looked green.
+    let queue_dir = std::path::Path::new(&out_dir).join("queue");
+    if let Err(e) = std::fs::create_dir_all(&queue_dir) {
+        eprintln!(
+            "[afl] FATAL: cannot create the corpus queue {}: {e}",
+            queue_dir.display()
+        );
+        std::process::exit(2);
+    }
     let mut oracle = Oracle::new(&oracle_script, &out_dir);
     oracle.set_post_image(exec.cfg.target_image.clone());
     let mut dedup = Dedup::default();
@@ -457,7 +472,7 @@ fn main() {
                 let mut total = 0usize;
                 let mut n_blobs = 0usize;
                 for p in paths.split(':').filter(|s| !s.is_empty()) {
-                    let (fns, feats, t) = parse_profraw_features(
+                    let (fns, feats, t, _ids) = parse_profraw_features(
                         &profdata_bin,
                         &profdata_ld,
                         std::path::Path::new(p),
@@ -529,7 +544,7 @@ fn main() {
                     };
                     fails = 0;
                     if let Some(blob) = &r.minicov_blob {
-                        let (fns, feats, t) = parse_profraw_features(
+                        let (fns, feats, t, _ids) = parse_profraw_features(
                             &profdata_bin,
                             &profdata_ld,
                             blob,
@@ -620,13 +635,15 @@ fn main() {
             }
         };
         launch_failures = 0;
+        let mut ids: HashSet<String> = HashSet::new();
         let (interesting, feedback_disp) = if coverage {
-            let (fns, feats, total) = if let Some(blob) = &r.minicov_blob {
+            let (fns, feats, total, blob_ids) = if let Some(blob) = &r.minicov_blob {
                 parse_profraw_features(&profdata_bin, &profdata_ld, blob, cov_filter.as_deref())
                     .unwrap_or_default()
             } else {
-                (HashSet::new(), HashSet::new(), 0)
+                (HashSet::new(), HashSet::new(), 0, HashSet::new())
             };
+            ids = blob_ids;
             if total > 0 {
                 fs_total = total;
             }
@@ -683,6 +700,9 @@ fn main() {
         if interesting {
             corpus += 1;
         }
+        // A kept seed goes into the corpus queue with the feature set it
+        // reached, so `tools/cmin.py` can distil it.
+        write_queue_entry(&queue_dir, &tag, &s, &ids);
         pool.push(s);
     }
     if pool.is_empty() {
@@ -798,13 +818,15 @@ fn main() {
         if r.timed_out {
             hangs += 1;
         }
+        let mut ids: HashSet<String> = HashSet::new();
         let (cov_interesting, mut feedback_disp) = if coverage {
-            let (fns, feats, total) = if let Some(blob) = &r.minicov_blob {
+            let (fns, feats, total, blob_ids) = if let Some(blob) = &r.minicov_blob {
                 parse_profraw_features(&profdata_bin, &profdata_ld, blob, cov_filter.as_deref())
                     .unwrap_or_default()
             } else {
-                (HashSet::new(), HashSet::new(), 0)
+                (HashSet::new(), HashSet::new(), 0, HashSet::new())
             };
+            ids = blob_ids;
             if total > 0 {
                 fs_total = total;
             }
@@ -920,6 +942,9 @@ fn main() {
         if interesting {
             corpus += 1;
             pool.push(inp.clone());
+            // A kept input goes into the corpus queue with the feature set
+            // it reached, so `tools/cmin.py` can distil the queue.
+            write_queue_entry(&queue_dir, &tag, &inp, &ids);
         }
 
         if (i + 1) % 5 == 0 || i + 1 == iters {
@@ -1010,6 +1035,38 @@ fn main() {
     }
 }
 
+/// Write one corpus entry: the program and the feature set it reached.
+///
+/// `tools/cmin.py` distils a corpus by reading the `<tag>.feats` files --
+/// one feature id per line -- and picks the smallest subset that still
+/// covers the union. The feature ids have to be the pre-hash strings
+/// `tools/blobfeatures.py` prints (`eb:` / `rb:`): the engine hashes
+/// features to u64 for its own novelty rule, but `DefaultHasher` is not
+/// stable across Rust versions, so a hashed id written to disk would not
+/// survive a rebuild.
+///
+/// The nightly pipeline reads this directory (`$WORKDIR/out/queue`), so
+/// without it the distill/promote/inherit chain finds nothing and keeps
+/// nothing while still looking green.
+fn write_queue_entry(
+    queue_dir: &std::path::Path,
+    tag: &str,
+    input: &SysInput,
+    ids: &HashSet<String>,
+) {
+    let _ = input.to_file(queue_dir.join(format!("{tag}.prog")));
+    if ids.is_empty() {
+        return;
+    }
+    let mut lines: Vec<&String> = ids.iter().collect();
+    lines.sort();
+    let body: String = lines
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = std::fs::write(queue_dir.join(format!("{tag}.feats")), format!("{body}\n"));
+}
 /// Pick a parent the way AFL walks its queue: every entry gets a turn, in
 /// order, and new entries are appended.
 ///
@@ -1069,13 +1126,19 @@ fn pick_random(pool: &[SysInput], rng: &mut StdRng) -> (usize, SysInput) {
 /// coverage against every other tool that uses the name set (fsreplay.py
 /// counts names).
 ///
-/// Returned: (functions entered, features, distinct matching names).
+/// Returned: (functions entered, features, distinct matching names, the
+/// feature ids in their pre-hash form).
+///
+/// The pre-hash form is what `tools/cmin.py` distils a corpus by: the
+/// engine hashes features to u64 for its own novelty rule, but
+/// `DefaultHasher` is not stable across Rust versions, so anything written
+/// down has to be the strings `tools/blobfeatures.py` emits (`eb:` / `rb:`).
 fn parse_profraw_features(
     llvm_profdata: &std::path::Path,
     ld_path: &std::path::Path,
     blob: &std::path::Path,
     filter: Option<&str>,
-) -> Result<(HashSet<u64>, HashSet<u64>, usize), String> {
+) -> Result<(HashSet<u64>, HashSet<u64>, usize, HashSet<String>), String> {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     use std::io::BufRead;
@@ -1094,7 +1157,10 @@ fn parse_profraw_features(
     let mut functions: HashSet<u64> = HashSet::new();
     let mut features: HashSet<u64> = HashSet::new();
     let mut matching_names: HashSet<u64> = HashSet::new();
-    let mut current_fn: Option<(u64, bool)> = None;
+    // The same features in their pre-hash form, for the corpus files that
+    // `tools/cmin.py` reads.
+    let mut feature_ids: HashSet<String> = HashSet::new();
+    let mut current_fn: Option<(u64, bool, String)> = None;
 
     for line in reader.lines() {
         let line = match line {
@@ -1114,8 +1180,8 @@ fn parse_profraw_features(
             if kept {
                 matching_names.insert(hash);
             }
-            current_fn = Some((hash, kept));
-        } else if let Some((hash, true)) = current_fn {
+            current_fn = Some((hash, kept, fn_name.to_string()));
+        } else if let Some((hash, true, ref fn_name)) = current_fn {
             // Both counter lines below belong to the function whose name was
             // read last; a function the filter dropped contributes nothing.
             if line.contains("Function count:") {
@@ -1124,6 +1190,9 @@ fn parse_profraw_features(
                         if cnt > 0 {
                             functions.insert(hash);
                             features.insert(feature(hash, 0, count_class(cnt)));
+                            // The same id `tools/blobfeatures.py` prints.
+                            feature_ids.insert(format!(
+                                "eb:{fn_name}:{}", count_class(cnt)));
                         }
                     }
                 }
@@ -1137,13 +1206,15 @@ fn parse_profraw_features(
                     };
                     if cnt > 0 {
                         features.insert(feature(hash, i + 1, count_class(cnt)));
+                        feature_ids.insert(format!(
+                            "rb:{fn_name}#{i}:{}", count_class(cnt)));
                     }
                 }
             }
         }
     }
     let _ = child.wait();
-    Ok((functions, features, matching_names.len()))
+    Ok((functions, features, matching_names.len(), feature_ids))
 }
 
 /// One coverage feature: which counter of which function, in which bucket.
