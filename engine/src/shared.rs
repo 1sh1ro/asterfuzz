@@ -303,7 +303,6 @@ impl SharedFeatures {
         self.mine.extend(feats.iter().copied());
     }
 
-
     /// The features every worker has seen, this one included.
     pub fn union(&mut self) -> HashSet<u64> {
         self.refresh();
