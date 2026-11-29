@@ -873,6 +873,22 @@ fn run_round(
     }
     let mut shared_published: u64 = 0;
     let mut shared_taken: u64 = 0;
+    // The publication policy: what is worth handing to the other workers.
+    //
+    // This is a separate question from what the shared map knows. The map
+    // answers "has this feature been covered"; the policy answers "is this
+    // input worth another worker's boot". The default is the old rule --
+    // publish what reached something nobody had reached -- and the other
+    // two policies exist so the question can be measured instead of
+    // argued about.
+    let publish_policy = shared::PublishPolicy::from_env();
+    let diversity_percent = shared::publish_diversity_percent();
+    // Every round this worker has judged. The diversity policy uses it as
+    // the denominator, so the share it publishes is a share of the rounds
+    // and not a share of the corpus.
+    let mut diversity_counter: u64 = 0;
+    // What came of mutating the inputs the workers handed to each other.
+    let mut yield_stats = YieldStats::default();
     // Rounds whose guest died, in the seed pass. The seed pass is counted
     // separately because it runs before the mutation loop's counter exists;
     // a campaign that lost a guest to a panic in the seed pass is not a
@@ -1101,6 +1117,10 @@ fn run_round(
             &queue_dir,
             &queue_tag,
             &mut shared_features,
+            publish_policy,
+            diversity_percent,
+            &mut diversity_counter,
+            &mut yield_stats,
         );
         // The mix of mutations is settled from the run's own yield.  The
         // tuner only moves once its window is full, and then it moves a
@@ -1140,13 +1160,30 @@ fn run_round(
         // each worker explores its own neighbourhood and the run is N
         // fuzzers side by side rather than one campaign. The input joins
         // this worker's pool too, so it is not replayed once and forgotten.
+        // A flag for whether the parent of this round came from the shared
+        // corpus. It is what the mutation-yield metric is about: the
+        // question is not how many inputs the workers handed over, but
+        // what came of mutating them.
+        let mut parent_from_shared = false;
         if let Some(sc) = shared.as_mut() {
             // A divisor of zero panics, so "never share" is a separate
             // case rather than a remainder against zero.
             let take_shared = shared_every > 0 && i % shared_every == 0;
             if take_shared {
-                if let Some(si) = sc.take() {
+                // The shared map is consulted here, for *scheduling*: the
+                // candidates are scored by how rare the code they reached
+                // is in the campaign, and the rarest is taken. This is the
+                // map doing what it is good at -- telling the campaign
+                // where the unexplored code is -- without being asked to
+                // decide what is worth publishing.
+                //
+                // With no map the counts are absent and the oldest
+                // candidate is taken, which is the queue walk the engine
+                // has always done.
+                let counts = shared_features.as_mut().map(|sf| sf.counts().clone());
+                if let Some((si, _feats)) = sc.take_rarest(counts.as_ref()) {
                     shared_taken += 1;
+                    parent_from_shared = true;
                     pool.push(si.clone());
                 }
             }
@@ -1323,6 +1360,7 @@ fn run_round(
             fixture: fx,
             input: inp.clone(),
             novel,
+            parent_from_shared,
         });
 
         // Hand this round's coverage blob to the background parser. It is
@@ -1405,6 +1443,10 @@ fn run_round(
         &queue_dir,
         &queue_tag,
         &mut shared_features,
+        publish_policy,
+        diversity_percent,
+        &mut diversity_counter,
+        &mut yield_stats,
     );
     // The last flush: the worker has to publish the features it found in
     // its final rounds, or the other workers never learn about them.
@@ -1414,6 +1456,24 @@ fn run_round(
 
 
     if coverage {
+        // The wall clock and the rates that depend on it.
+        //
+        // Coverage per second is the metric that says whether a change
+        // helped: a run that covers more in the same time is better, and a
+        // run that covers the same in less time is better. The counts
+        // alone cannot tell the two apart, because a slower host produces
+        // the same counts from fewer executions.
+        let wall_s = t0.elapsed().as_secs_f64();
+        let exec_per_s = if wall_s > 0.0 {
+            exec.boots as f64 / wall_s
+        } else {
+            0.0
+        };
+        let fuzzer_added_features_per_s = if wall_s > 0.0 {
+            seen_features.len().saturating_sub(baseline_features) as f64 / wall_s
+        } else {
+            0.0
+        };
         // `functions_covered` / `features_covered` are the unions the run saw,
         // baseline included when one was loaded; `fuzzer_added*` is each union
         // minus its baseline, i.e. what the testcases reached that the harness
@@ -1425,7 +1485,8 @@ fn run_round(
         eprintln!(
             "\n[afl] done: boots={} corpus={} distinct_findings={} functions_covered={} \
              fuzzer_added={} features_covered={} fuzzer_added_features={} filtered_total={} \
-             baseline={} baseline_features={} coverage_dumps={}/{} hangs={} deaths={} seed_deaths={} baseline_deaths={} recoveries={}",
+             baseline={} baseline_features={} coverage_dumps={}/{} hangs={} deaths={} seed_deaths={} baseline_deaths={} recoveries={} \
+             wall_s={:.1} exec_per_s={:.2} fuzzer_added_features_per_s={:.1}",
             exec.boots,
             corpus,
             dedup.distinct(),
@@ -1442,7 +1503,10 @@ fn run_round(
             exec.guest_deaths,
             seed_deaths,
             baseline_deaths,
-            exec.guest_recoveries
+            exec.guest_recoveries,
+            wall_s,
+            exec_per_s,
+            fuzzer_added_features_per_s,
         );
         // A run that produced no coverage at all must not report a coverage
         // figure as if it meant something. Exiting non-zero makes it
@@ -1468,9 +1532,43 @@ fn run_round(
     // What the shared corpus did for this worker. Reported per worker so
     // the exchange is visible: a worker that published nothing is not
     // taking part, and a worker that took nothing is not benefiting.
-    if shared.is_some() {
+    //
+    // The two rates answer the questions the corpus numbers cannot. The
+    // retake rate is the share of the draws that were a re-run of an input
+    // this worker had already executed -- a high rate means the shared
+    // corpus is small and being drawn over, not explored. The contention
+    // rate is the share of the draws that were inputs another worker was
+    // running at the same time -- two workers spending the same boot on
+    // the same program.
+    if let Some(sc) = shared.as_ref() {
+        let stats = sc.stats();
         eprintln!(
-            "[afl] shared: worker {worker_id} published {shared_published}, took {shared_taken}"
+            "[afl] shared: worker {worker_id} published {shared_published}, took {shared_taken} \
+             retakes={} ({:.1}%) contended={} ({:.1}%)",
+            stats.retaken,
+            stats.retake_rate() * 100.0,
+            stats.contended,
+            stats.contention_rate() * 100.0,
+        );
+    }
+    // What came of mutating the shared inputs, against what came of
+    // mutating the worker's own.
+    //
+    // The two yields are the answer to "was the shared corpus worth it". A
+    // shared input that leads to new coverage as often as a local one is
+    // pulling its weight; one that never leads anywhere is a boot spent on
+    // a program the worker has already seen.
+    if shared_taken > 0 || yield_stats.local_parent_rounds > 0 {
+        eprintln!(
+            "[afl] yield: shared_parent_rounds={} shared_parent_novel={} shared_parent_campaign_novel={} \
+             shared_yield={:.1}% local_parent_rounds={} local_parent_novel={} local_yield={:.1}%",
+            yield_stats.shared_parent_rounds,
+            yield_stats.shared_parent_novel,
+            yield_stats.shared_parent_campaign_novel,
+            yield_stats.shared_yield() * 100.0,
+            yield_stats.local_parent_rounds,
+            yield_stats.local_parent_novel,
+            yield_stats.local_yield() * 100.0,
         );
     }
 
@@ -1905,6 +2003,12 @@ struct PendingRound {
     input: SysInput,
     /// How many findings this round's input was the first to produce.
     novel: usize,
+    /// Whether this round's parent came from the shared corpus.
+    ///
+    /// The mutation-yield metric: an input the workers handed over is only
+    /// worth something if mutating it finds something. Without this the
+    /// shared corpus's size says nothing about what came of it.
+    parent_from_shared: bool,
 }
 
 /// Settle one round: apply its coverage and decide whether to keep it.
@@ -1921,6 +2025,45 @@ struct PendingRound {
 /// measure-only arms are excluded on purpose: their definition is
 /// "nothing is ever kept on novelty", and findings keeping inputs there
 /// would change what the control arms measure.
+///
+/// What came of mutating the inputs the workers handed to each other.
+///
+/// The shared corpus's size says nothing about what came of it. An input
+/// another worker published can be worth running -- or it can be a program
+/// that finds the same features for the fourth time. The only way to tell
+/// the two apart is to count what the mutations of those inputs reached.
+#[derive(Debug, Default, Clone, Copy)]
+struct YieldStats {
+    /// How many rounds mutated an input that came from the shared corpus.
+    shared_parent_rounds: u64,
+    /// How many of those rounds reached something this worker had not seen.
+    shared_parent_novel: u64,
+    /// How many of those rounds reached something nobody had seen.
+    shared_parent_campaign_novel: u64,
+    /// How many rounds mutated an input from this worker's own pool.
+    local_parent_rounds: u64,
+    /// How many of those rounds reached something this worker had not seen.
+    local_parent_novel: u64,
+}
+
+impl YieldStats {
+    /// The share of the shared-parent rounds that found something new.
+    fn shared_yield(&self) -> f64 {
+        if self.shared_parent_rounds == 0 {
+            return 0.0;
+        }
+        self.shared_parent_novel as f64 / self.shared_parent_rounds as f64
+    }
+
+    /// The same, for the worker's own pool.
+    fn local_yield(&self) -> f64 {
+        if self.local_parent_rounds == 0 {
+            return 0.0;
+        }
+        self.local_parent_novel as f64 / self.local_parent_rounds as f64
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn settle_round(
     cov_parser: &mut CoverageParser,
@@ -1940,6 +2083,10 @@ fn settle_round(
     queue_dir: &std::path::Path,
     tag: &str,
     shared_features: &mut Option<shared::SharedFeatures>,
+    policy: shared::PublishPolicy,
+    diversity_percent: u64,
+    diversity_counter: &mut u64,
+    yield_stats: &mut YieldStats,
 ) {
     let Some(p) = pending.take() else {
         return;
@@ -1987,6 +2134,23 @@ fn settle_round(
     // the feature was new: a feature is never novel twice to the same
     // worker. This is what the run's own totals are counted from.
     seen_features.extend(feats.iter().copied());
+    // What came of this round's parent. An input another worker published
+    // is only worth the boot it cost if mutating it finds something; this
+    // is what says whether it did.
+    if p.parent_from_shared {
+        yield_stats.shared_parent_rounds += 1;
+        if worker_new > 0 {
+            yield_stats.shared_parent_novel += 1;
+        }
+        if campaign_new > 0 {
+            yield_stats.shared_parent_campaign_novel += 1;
+        }
+    } else {
+        yield_stats.local_parent_rounds += 1;
+        if worker_new > 0 {
+            yield_stats.local_parent_novel += 1;
+        }
+    }
     for h in fns {
         seen_functions.insert(h);
     }
@@ -2003,12 +2167,19 @@ fn settle_round(
     // workers, because they would find the same features again. That is
 // where the 43-47% of duplicate programs go.
     let keep_for_finding = keep_on_finding && coverage && !cov_measure_only && p.novel > 0;
+    // The diversity counter is every round the worker has judged, so the
+    // share of withheld inputs that is published anyway is a share of the
+    // rounds and not of the corpus.
+    *diversity_counter += 1;
     let verdict = decide(
         worker_new,
         campaign_new,
         shared_features.is_some(),
         cov_measure_only,
         keep_for_finding,
+        policy,
+        diversity_percent,
+        *diversity_counter,
     );
     let mut feedback_disp = if coverage {
         format!(
@@ -2042,14 +2213,13 @@ fn settle_round(
         // interesting is only worth something if the others get to replay
         // it, and the shared directory is how they do.
         //
-        // With the shared map on, the publish is gated on the campaign-wide
-        // novelty: an input that reached nothing the campaign had not
-        // reached yet is not handed over, because the other workers would
-        // find the same features again. That is where the duplicate
-        // programs go.
+        // What is published is the policy's business, not the coverage
+        // map's: `verdict.publish` was decided by the policy above, and
+        // the features travel with the program so the workers can score
+        // what they take.
         if verdict.publish {
             if let Some(sc) = shared.as_mut() {
-                if sc.publish(&p.input) {
+                if sc.publish(&p.input, &feats) {
                     *shared_published += 1;
                 }
             }
@@ -2081,29 +2251,74 @@ struct RoundVerdict {
 /// shared corpus would starve and the workers would have nothing to
 /// exchange.
 ///
-/// *Publish* is the campaign-wide novelty. An input that reached nothing
-/// the campaign had not reached yet is not worth handing over: the other
-/// workers would find the same features again. That is where the duplicate
-/// programs go.
+/// *Publish* is a policy question, and the policy is named rather than
+/// implied. Under `CampaignNovelty` it is the campaign-wide novelty: an
+/// input that reached nothing the campaign had not reached yet is not worth
+/// handing over, because the other workers would find the same features
+/// again. Under `Always` nothing is withheld on the strength of a coverage
+/// judgement. Under `CampaignNoveltyPlusDiversity` a fixed share of the
+/// withheld inputs is handed over anyway.
+///
+/// The reason the policy is a parameter and not a rule: the shared map
+/// answers "has this feature been covered", and that is one input to the
+/// value of an input, not the whole answer. An input that reached nothing
+/// new can still be worth running -- a different sequence, a different
+/// argument, a different filesystem state -- and whether it is worth
+/// *sharing* is a different question from whether it is worth *keeping*.
 fn decide(
     worker_new: usize,
     campaign_new: usize,
     shared_map: bool,
     cov_measure_only: bool,
     keep_for_finding: bool,
+    policy: shared::PublishPolicy,
+    diversity_percent: u64,
+    diversity_counter: u64,
 ) -> RoundVerdict {
     let keep = (worker_new > 0 && !cov_measure_only) || keep_for_finding;
     // A finding is worth handing over whatever the coverage said: a bug the
     // coverage map has already seen is still a bug, and the other workers
     // should get the chance to reproduce it.
     let publish = keep
-        && (keep_for_finding || !shared_map || campaign_new > 0);
+        && match policy {
+            shared::PublishPolicy::Always => true,
+            shared::PublishPolicy::CampaignNovelty => {
+                keep_for_finding || !shared_map || campaign_new > 0
+            }
+            shared::PublishPolicy::CampaignNoveltyPlusDiversity => {
+                keep_for_finding
+                    || !shared_map
+                    || campaign_new > 0
+                    || diversity_due(diversity_percent, diversity_counter)
+            }
+        };
     RoundVerdict {
         keep,
         publish,
         worker_new,
         campaign_new,
     }
+}
+
+/// Whether this round is one of the ones the diversity policy publishes
+/// anyway.
+///
+/// The share is a rate, not a remainder. A remainder against a hundred
+/// would publish the first fifty rounds and then never again, which is not
+/// what a share means. The accumulator is the standard one: the round is
+/// published when the running share crosses a whole percent, so a share of
+/// fifty publishes every other round and a share of thirty-three every
+/// third.
+fn diversity_due(percent: u64, counter: u64) -> bool {
+    if percent == 0 {
+        return false;
+    }
+    if percent >= 100 {
+        return true;
+    }
+    let before = (counter.saturating_sub(1) * percent) / 100;
+    let after = (counter * percent) / 100;
+    after > before
 }
 
 /// Write one corpus entry: the program and the feature set it reached.
@@ -2217,7 +2432,7 @@ mod tests {
     /// workers had nothing to exchange.
     #[test]
     fn a_worker_keeps_what_it_found_even_if_another_worker_got_there_first() {
-        let v = decide(5, 0, true, false, false);
+        let v = decide(5, 0, true, false, false, shared::PublishPolicy::CampaignNovelty, 0, 0);
         assert!(v.keep, "the worker must keep what it found");
         assert!(
             !v.publish,
@@ -2228,7 +2443,7 @@ mod tests {
     /// An input that reached something nobody had seen is published.
     #[test]
     fn an_input_that_reached_something_new_is_published() {
-        let v = decide(5, 3, true, false, false);
+        let v = decide(5, 3, true, false, false, shared::PublishPolicy::CampaignNovelty, 0, 0);
         assert!(v.keep);
         assert!(v.publish, "the campaign had not seen it, so it is handed over");
     }
@@ -2238,7 +2453,7 @@ mod tests {
     /// This is the old behaviour, unchanged: the map is off by default.
     #[test]
     fn without_the_shared_map_everything_kept_is_published() {
-        let v = decide(5, 0, false, false, false);
+        let v = decide(5, 0, false, false, false, shared::PublishPolicy::CampaignNovelty, 0, 0);
         assert!(v.keep);
         assert!(v.publish, "the old behaviour publishes everything it keeps");
     }
@@ -2246,7 +2461,7 @@ mod tests {
     /// A measure-only arm keeps nothing, whatever the map says.
     #[test]
     fn a_measure_only_arm_keeps_nothing() {
-        let v = decide(5, 5, true, true, false);
+        let v = decide(5, 5, true, true, false, shared::PublishPolicy::CampaignNovelty, 0, 0);
         assert!(!v.keep);
         assert!(!v.publish);
     }
@@ -2257,9 +2472,56 @@ mod tests {
     /// coverage map has already seen is still a bug.
     #[test]
     fn an_input_with_a_new_finding_is_kept_and_published() {
-        let v = decide(0, 0, true, false, true);
+        let v = decide(0, 0, true, false, true, shared::PublishPolicy::CampaignNovelty, 0, 0);
         assert!(v.keep, "a new finding is kept whatever the coverage said");
         assert!(v.publish, "and it is handed to the other workers");
+    }
+
+    /// The `always` policy hands over everything the worker kept.
+    ///
+    /// This is the arm that separates "the shared map is worth having" from
+    /// "the rule that uses it to withhold inputs is worth having". The map
+    /// is still on -- it still tells the workers what the campaign has
+    /// reached -- but it no longer decides what is published.
+    #[test]
+    fn the_always_policy_publishes_what_the_campaign_has_already_seen() {
+        let v = decide(5, 0, true, false, false, shared::PublishPolicy::Always, 0, 0);
+        assert!(v.keep);
+        assert!(
+            v.publish,
+            "the policy is what decides publication, not the coverage map"
+        );
+    }
+
+    /// The diversity policy hands over a fixed share of what the campaign
+    /// has already seen.
+    ///
+    /// With a share of zero it behaves like the novelty policy; with a
+    /// share of a hundred it behaves like `always`. In between it is the
+    /// middle ground: the shared corpus keeps most of its shape, and a
+    /// fixed share of the inputs that reached nothing new is handed over
+    /// anyway.
+    #[test]
+    fn the_diversity_policy_publishes_a_fixed_share() {
+        // A share of zero: nothing extra is published.
+        let v = decide(5, 0, true, false, false, shared::PublishPolicy::CampaignNoveltyPlusDiversity, 0, 1);
+        assert!(!v.publish);
+        // A share of a hundred: everything is published.
+        let v = decide(5, 0, true, false, false, shared::PublishPolicy::CampaignNoveltyPlusDiversity, 100, 1);
+        assert!(v.publish);
+        // A share of fifty: the rounds alternate, and both halves are
+        // published -- which is the point of the policy.
+        let mut published = 0;
+        for round in 1..=10 {
+            let v = decide(5, 0, true, false, false, shared::PublishPolicy::CampaignNoveltyPlusDiversity, 50, round);
+            if v.publish {
+                published += 1;
+            }
+        }
+        assert!(
+            published > 0 && published < 10,
+            "a share of fifty publishes some and withholds some, not {published}"
+        );
     }
 }
 
