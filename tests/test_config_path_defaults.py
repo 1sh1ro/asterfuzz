@@ -56,6 +56,14 @@ def test_the_firmware_is_found_wherever_it_is_installed():
         "/usr/share/ovmf/OVMF.fd",
         "/usr/share/edk2/ovmf/OVMF.fd",
     ]
+    present = [c for c in candidates if os.path.exists(c)]
+    if not present:
+        # No firmware on this box at all -- the CI runner, for one, which
+        # never boots a guest. There is nothing to find, so the default
+        # cannot point at anything real and is not claimed to: the caller
+        # has to say where the firmware is.
+        assert str(config.OVMF) in candidates, config.OVMF
+        return
     if str(config.OVMF) not in candidates:
         # Overridden by the environment, which is always allowed.
         assert os.environ.get("ASTERFUZZ_OVMF"), config.OVMF
