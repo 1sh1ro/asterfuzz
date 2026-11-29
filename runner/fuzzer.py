@@ -486,8 +486,16 @@ class Corpus:
         """
         entry["crashes"] = entry.get("crashes", 0) + 1
 
+    # A program longer than this buys fewer new features per boot than a
+    # short one, costs the same boot, and is harder to read a finding out of.
+    # syzkaller bounds calls at 40 (prog/rand.go MaxCalls); this is the same
+    # idea enforced at the admission boundary, where it is cheap.
+    MAX_PROGRAM_CALLS = 48
+
     def add(self, prog, new_features, generation):
         if new_features <= 0:
+            return False
+        if len(prog.syscalls) > self.MAX_PROGRAM_CALLS:
             return False
         # Identity is the program alone. The image is a per-round fixture, not
         # part of what evolves, so keying on it admitted the same program
@@ -506,7 +514,12 @@ class Corpus:
         if len(self.entries) > 60:
             # 60 entries is ample for a syscall-program corpus and keeps a 3 GB
             # box clear of the OOM killer alongside the 1 GB guest.
-            self.entries.sort(key=lambda e: -e.get("total_new_features", 0))
+            # Rank by benefit per call, not absolute novelty: a 90-call
+            # program that found 40 features is worth less per boot than a
+            # 20-call program that found 30.
+            self.entries.sort(
+                key=lambda e: -(e.get("total_new_features", 0)
+                                / max(1, len(e["prog"].syscalls))))
             del self.entries[45:]
         return True
 

@@ -76,7 +76,7 @@ W_ROLE = 12
 # Bounds on program length. The executor maps buffers per pointer-typed
 # variable, so a program with hundreds of distinct path variables costs real
 # guest memory; and the wire format is read into a 256 KB buffer.
-MAX_SYSCALLS = 96
+MAX_SYSCALLS = 48
 # Share of the program one delete removes (#74). 0.15 with W_DELETE == W_ADD
 # and add batches of 1-6 gives an equilibrium near 27 calls.
 DELETE_FRACTION = 0.15

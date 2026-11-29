@@ -469,7 +469,7 @@ fn main() {
             exec.cfg.seed_image.display()
         ),
     }
-    let mut mutator = SysMutator::new(table, 96, pool, kb);
+    let mut mutator = SysMutator::new(table, 48, pool, kb);
 
     // The queue of inputs the run kept. This used to be libAFL's `StdState` +
     // `InMemoryCorpus`; with the plugin feedback gone there is nothing for the
