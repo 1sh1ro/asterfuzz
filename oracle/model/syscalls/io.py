@@ -2,10 +2,11 @@
 
 from ...program import PUCHAR, PVOID
 from ..errors import (
-    BUF_MAX, E_ACCES, E_BADF, E_ESPIPE, E_FAULT, E_INVAL, E_ISDIR, E_NODEV,
-    E_NOTDIR, E_OK, E_OPNOTSUPP, FA_COLLAPSE_RANGE, FA_EXT2_MODES,
+    BUF_MAX, E_ACCES, E_AGAIN, E_BADF, E_ESPIPE, E_FAULT, E_INVAL, E_ISDIR,
+    E_NODEV, E_NOTDIR, E_OK, E_OPNOTSUPP, FA_COLLAPSE_RANGE, FA_EXT2_MODES,
     FA_INSERT_RANGE, FA_KEEP_SIZE, FA_PUNCH_HOLE, FA_SUPPORTED_MASK,
-    FA_UNSHARE_RANGE, FA_ZERO_RANGE, O_ACCMODE, O_APPEND, O_WRONLY,
+    FA_UNSHARE_RANGE, FA_ZERO_RANGE, O_ACCMODE, O_APPEND, O_NONBLOCK,
+    O_WRONLY, _s64,
 )
 from ..paths import canon
 from ..perms import can
@@ -75,10 +76,19 @@ class _IoOps:
         node = self.t.nodes.get(fd.path)
         if node is None:
             return E_BADF, fd, 0
-        if mapped is not None and count > mapped:
+        if node["type"] == "fifo":
+            # Nothing ever writes into the model's fifo, so a non-blocking
+            # read finds it empty: EAGAIN, not EOF. A blocking one cannot be
+            # judged -- the guest would hang and the round has no verdict.
+            return (E_AGAIN if fd.flags & O_NONBLOCK else E_OK), fd, 0
+        # Only the bytes that actually move are copied. A read at EOF moves
+        # none, so count past the buffer is not a fault; checking `count`
+        # alone demanded EFAULT for every 12288-byte read of a 0-byte file,
+        # which the kernel correctly answered 0.
+        eff = min(eff, max(0, node["size"] - fd.pos))
+        if mapped is not None and eff > mapped:
             return E_FAULT, fd, 0
         # Same rule as the write side above: read access was settled at open.
-        eff = min(eff, max(0, node["size"] - fd.pos))
         fd.pos += eff
         return E_OK, fd, eff
     def sc_read(self, sc):
@@ -372,6 +382,14 @@ class _IoOps:
             self.crash.sync_inode(self.t, canon(fd.path), data_only=True)
         return E_OK
     def sc_sendfile(self, sc):
+        off = self._a(sc, 2)
+        # The offset is a user pointer. A literal is never a mapped address
+        # here -- buffers are variables -- while NULL means "use the input
+        # descriptor's position". The model ignored the argument, expected
+        # success, and reported the kernel's correct EFAULT as a divergence
+        # (offset=0xffffffff was in every such program).
+        if not off.is_variable and _s64(off.value) != 0:
+            return E_FAULT
         ko, out = self._arg(self._a(sc, 0), fd=True)
         ki, inp = self._arg(self._a(sc, 1), fd=True)
         if ko != "fd" or ki != "fd":

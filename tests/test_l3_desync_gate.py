@@ -47,3 +47,20 @@ def test_perturbed_image_never_reports():
 def test_clean_round_with_mismatches_reports():
     assert _integrity_finding_due(False, False, -1, True, ["size /a: 1 != 2"])
     assert not _integrity_finding_due(False, False, -1, True, [])
+
+
+def test_a_failed_umount_silences_the_tree_comparison():
+    """umount ENOSPC leaves the image without the program's writes; the
+    remount lists a filesystem the guest never produced (measured: 7 unique
+    integrity cases, all with "can't unmount /mnt: No space left on device")."""
+    from oracle.checks.l3_integrity import IntegrityOracle
+
+    class R:
+        model = object()
+        strict_image = True
+        umount_failed = False
+
+    r = R()
+    assert IntegrityOracle().applies(r)
+    r.umount_failed = True
+    assert not IntegrityOracle().applies(r)

@@ -23,8 +23,9 @@ class CrashConsistencyOracle(Oracle):
 
     def applies(self, r):
         return (r.crash_state is not None and not r.hung and not r.crashed
-                and r.strict_image and r.post_image is not None
-                and r.model is not None)
+                and not getattr(r, "umount_failed", False)
+                and r.strict_image
+                and r.post_image is not None and r.model is not None)
 
     def check(self, r):
         from ..crashcase import classify

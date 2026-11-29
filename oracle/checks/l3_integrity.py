@@ -188,7 +188,13 @@ class IntegrityOracle(Oracle):
     gate = "strict image + model"
 
     def applies(self, r):
-        return r.model is not None and r.strict_image
+        # A failed umount leaves the post image without the program's writes,
+        # while the remount lists a filesystem the guest never flushed. The
+        # tree comparison then reports names the kernel had created as
+        # missing. Measured: 7 unique integrity cases, every one carrying
+        # "can't unmount /mnt: No space left on device" on the console.
+        return (r.model is not None and r.strict_image
+                and not getattr(r, "umount_failed", False))
 
     def check(self, r):
         mism, _want, shadowed = tree_mismatches(r)

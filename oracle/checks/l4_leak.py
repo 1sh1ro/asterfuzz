@@ -51,8 +51,14 @@ class LeakOracle(Oracle):
     gate = "boot finished + strict image + both images"
 
     def applies(self, r):
-        return (not r.hung and not r.crashed and r.strict_image
-                and r.base_image is not None and r.post_image is not None)
+        # The superblock counters and the bitmap walk are read from two
+        # images; a failed umount leaves the post image short of the
+        # program's writes, so the two disagree for a reason that is not a
+        # leak.
+        return (not r.hung and not r.crashed
+                and not getattr(r, "umount_failed", False)
+                and r.strict_image and r.base_image is not None
+                and r.post_image is not None)
 
     def check(self, r):
         return leak_findings(r.base_image, r.post_image)
