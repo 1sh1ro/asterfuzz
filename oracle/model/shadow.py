@@ -1,7 +1,8 @@
 """Rebuilding the tree from the kernel's own answers after a divergence."""
 
 from ..program import Arg, STRING
-from .errors import AT_FDCWD, O_APPEND, O_CREAT, O_NOFOLLOW, _s64
+from .errors import (AT_FDCWD, AT_SYMLINK_FOLLOW, O_APPEND, O_CREAT,
+                     O_NOFOLLOW, O_TRUNC, _s64)
 from .paths import canon
 
 
@@ -129,11 +130,14 @@ class ShadowReplay:
                 if ent is None:
                     return False
                 ent[2] = ret if ret >= 0 else ent[2]
-            elif name in ("read", "readv", "pread64", "preadv"):
+            elif name in ("read", "readv"):
                 ent = self._fd(self._a(sc, 0))
                 if ent is None:
                     return False
                 ent[2] += max(0, ret)
+            # pread64/preadv read at an explicit offset and leave the file
+            # position alone; advancing it here made every later write land at
+            # the wrong offset and grow the expected size past the disk's.
             return True
         if name == "openat":
             path = self._abs(self._a(sc, 0), self._a(sc, 1))
@@ -154,6 +158,12 @@ class ShadowReplay:
                 self.t.nodes[path] = self.t._node("file", size=0)
                 node = self.t.nodes[path]
             kind = "dir" if node["type"] == "dir" else "file"
+            # O_TRUNC empties the file at open. Without this the expected
+            # size stayed at the seed's and L3 reported a size mismatch for
+            # a truncation the kernel performed correctly (the 2h run's
+            # /d1/sub/deep: 0 != 800 and /d1/x: 8192 != 64 family).
+            if node["type"] == "file" and (flags & O_TRUNC):
+                node["size"] = 0
             if sc.ret_index >= 0:
                 self.fds[sc.ret_index] = [path, flags, 0, kind]
             return True
@@ -166,14 +176,26 @@ class ShadowReplay:
             node = self.t.nodes.get(ent[0])
             if node is None:
                 return False
-            if ent[1] & O_APPEND:
-                ent[2] = node["size"]
-            node["size"] = max(node["size"], ent[2] + max(0, ret))
-            ent[2] += max(0, ret)
+            if name in ("pwrite64", "pwritev"):
+                # pwrite writes at an explicit offset and leaves the file
+                # position alone. Crediting the position instead made every
+                # later write land at the wrong offset.
+                base = self._n(self._a(sc, 3))
+                if base is None:
+                    return False
+            else:
+                if ent[1] & O_APPEND:
+                    ent[2] = node["size"]
+                base = ent[2]
+            node["size"] = max(node["size"], base + max(0, ret))
+            if name not in ("pwrite64", "pwritev"):
+                ent[2] += max(0, ret)
             return True
         if name in ("readv", "pread64", "preadv"):
             ent = self._fd(self._a(sc, 0))
-            if ent is not None:
+            # A pread reads at an explicit offset and leaves the position
+            # alone; only readv moves it.
+            if ent is not None and name == "readv":
                 ent[2] += max(0, ret)
             return True
         if name == "ftruncate":
@@ -250,6 +272,14 @@ class ShadowReplay:
             new = self._abs(self._a(sc, 2), self._a(sc, 3))
             if old is None or new is None or old not in self.t.nodes:
                 return False
+            # AT_SYMLINK_FOLLOW links the target, not the link. Measured on
+            # 122: linkat("d1/link", "d1/f2", AT_SYMLINK_FOLLOW) made a hard
+            # link to f1 and the shadow recorded a symlink, so the correct
+            # file was reported as "type /d1/f2: file != symlink".
+            if (self._n(self._a(sc, 4)) or 0) & AT_SYMLINK_FOLLOW:
+                old = self._follow(old)
+                if old is None or old not in self.t.nodes:
+                    return False
             self.t.nodes[new] = self.t.nodes[old]
             return True
         if name == "symlinkat":
@@ -260,9 +290,21 @@ class ShadowReplay:
             return True
         if name == "mknodat":
             path = self._abs(self._a(sc, 0), self._a(sc, 1))
-            if path is None:
+            mode = self._n(self._a(sc, 2))
+            if path is None or mode is None:
                 return False
-            self.t.nodes[path] = self.t._node("file")
+            # The type comes from S_IFMT, not from "whatever mknodat usually
+            # creates". Recording every node as a file reported the guest's
+            # own fifo/sock/char node as a type mismatch -- the largest
+            # integrity class of the 2h run.
+            # mode 0 means S_IFMT unspecified, which mknodat creates as a
+            # regular file.
+            kind = {0: "file", 0o010000: "fifo", 0o020000: "chr",
+                    0o060000: "blk", 0o100000: "file",
+                    0o140000: "sock"}.get(mode & 0o170000)
+            if kind is None:
+                return False
+            self.t.nodes[path] = self.t._node(kind)
             return True
         # Anything else in the vocabulary is a query with no effect on what
         # L3 compares (stat/meta/xattr calls, role switches); treating it as

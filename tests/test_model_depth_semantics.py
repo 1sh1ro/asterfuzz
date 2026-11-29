@@ -24,8 +24,8 @@ Each test pins one errno family from the live run and arm E (2026-10-12):
 """
 from oracle import syscalls as S  # noqa: F401  (registers the vocabulary)
 from oracle.model import (SysReplay, Tree, shadow_tree, E_OK, E_INVAL,
-                          E_ACCES, E_FAULT, E_ESPIPE, E_ISDIR, E_NOENT,
-                          E_XATTR_E2BIG)
+                          E_ACCES, E_AGAIN, E_BADF, E_FAULT, E_ESPIPE,
+                          E_ISDIR, E_NOENT, E_XATTR_E2BIG)
 from oracle.program import Program, Arg, Syscall
 
 AT_FDCWD = (1 << 64) - 100
@@ -39,6 +39,7 @@ def _tree():
     t.nodes["d1/a_rw"] = t._node("file", mode=0o644, uid=1000, size=100)
     t.nodes["d1/priv"] = t._node("file", mode=0o000, uid=0, size=10)
     t.nodes["d1/fifo"] = t._node("fifo", mode=0o644, uid=1000)
+    t.nodes["empty"] = t._node("file", mode=0o644, uid=1000)
     t.nodes["many"] = t._node("dir", mode=0o755, uid=1000, nlink=2)
     return t
 
@@ -310,3 +311,53 @@ def test_shadow_replay_needs_a_full_trace():
     tr = _trace(("openat", 0, 3), ("write", 0, 100))
     tr.append(None)
     assert shadow_tree(p, _tree(), tr) is None
+
+
+# -- the 2h run's errno false positives --------------------------------------
+
+def test_read_at_eof_with_a_count_past_the_buffer_is_not_efault():
+    """Only the bytes that move are copied; at EOF none move, so count is
+    never looked at. The model inspected the whole count and demanded
+    EFAULT for every 12288-byte read of an empty file (read:14:0)."""
+    rep, _, _ = _open_then("read", [3, B(8), 12288], path="empty")
+    assert rep.expects == [E_OK, E_OK]
+
+def test_nonblocking_read_of_an_empty_fifo_is_eagain():
+    """Flags carry O_NONBLOCK and nothing ever writes the fifo; the kernel
+    answered EAGAIN where a size-0 regular file model answered 0."""
+    rep, _, _ = _open_then("read", [3, B(8), 8], path="d1/fifo",
+                           flags=O_RDWR | O_NONBLOCK)
+    assert rep.expects == [E_OK, E_AGAIN]
+
+def test_o_excl_without_o_creat_is_ignored_on_a_regular_path():
+    """Linux only rejects an existing name when both bits are set; O_EXCL
+    alone is undefined and ignored for a non-block-device path."""
+    rep, _, _ = _replay([
+        ("openat", [AT_FDCWD, P("d1/a_rw"), 0o200, 0o644]),
+    ])
+    assert rep.expects == [E_OK]
+
+def test_fchownat_rejects_a_flag_bit_linux_does_not_allow():
+    """AT_SYMLINK_FOLLOW (0x400) is not in fchownat's mask; the kernel's
+    EINVAL is correct (fchownat:0:22 and fchownat:1:22)."""
+    rep, _, _ = _replay([
+        ("fchownat", [AT_FDCWD, P("d1/a_rw"), 1000, 1000, 0x1500]),
+    ])
+    assert rep.expects == [E_INVAL]
+
+def test_sendfile_with_an_invalid_offset_pointer_faults():
+    """A literal offset is never a mapped address; NULL alone means "use the
+    descriptor's position". The model ignored the argument and expected
+    success (sendfile:0:14)."""
+    rep, _, _ = _replay([
+        ("openat", [AT_FDCWD, P("d1/a_rw"), O_RDWR, 0o644]),
+        ("sendfile", [3, 3, 0xFFFFFFFF, 3]),
+    ])
+    assert rep.expects == [E_OK, E_FAULT]
+
+def test_fallocate_on_the_read_only_console_is_ebadf_first():
+    """vfs_fallocate tests FMODE_WRITE before the object type; fd 0 is the
+    executor's read-only console, so EBADF -- not the ENODEV the old early
+    char check returned."""
+    rep, _, _ = _replay([("fallocate", [0, 0, 4096, 12288])])
+    assert rep.expects == [E_BADF]

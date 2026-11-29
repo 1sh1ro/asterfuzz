@@ -78,11 +78,13 @@ class _FdOps:
             # vulnerable kernel returned a descriptor and let fchmod/fchown
             # rewrite the socket's metadata.
             return E_NXIO
-        # Only O_EXCL makes an existing name a failure. O_CREAT on a name that
-        # is already there is an ordinary open -- that is its whole point, and
-        # the generator puts it on most opens by design. Failing here turns
-        # every successful open in the run into an EEXIST finding.
-        if flags & O_EXCL:
+        # Only O_EXCL|O_CREAT makes an existing name a failure. O_CREAT on a
+        # name that is already there is an ordinary open -- that is its whole
+        # point, and the generator puts it on most opens by design. O_EXCL
+        # without O_CREAT is ignored for a non-block-device path; the model
+        # answered EEXIST and reported the kernel's success as a divergence
+        # (openat:17:0).
+        if (flags & (O_EXCL | O_CREAT)) == (O_EXCL | O_CREAT):
             return E_EXIST
         if node["type"] == "symlink":
             return self._open_ret(sc, Fd("file", p, flags, 0))
