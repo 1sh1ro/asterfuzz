@@ -10,7 +10,7 @@
 //!     that produced no bitmap inherits the previous run's coverage and looks
 //!     like it found something new.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -52,6 +52,7 @@ use std::time::Instant;
 
 use crate::input::SysInput;
 
+use crate::snapshot::SnapshotExec;
 /// `#### Coverage: 0xffff800026000000 14207272` -- the one line the coverage
 /// build prints on its way out. The guest pointer and the byte count are the
 /// only two things the dump needs, and the last occurrence wins: a line that
@@ -104,39 +105,11 @@ pub struct QemuCfg {
     pub boot_timeout_s: u64,
 }
 
-
-/// The firmware, looked for in the places it is actually installed.
-///
-/// The historical path is the one the runs were measured on, but the
-/// firmware also ships with the distro, and every box that has it has it
-/// in one of these places. `oracle/config.py` searches the same list, so
-/// the two drivers pick the same firmware.
-fn ovmf_path() -> PathBuf {
-    for p in [
-        "/root/ovmf/release/OVMF.fd",
-        "/usr/share/OVMF/OVMF.fd",
-        "/usr/share/ovmf/OVMF.fd",
-        "/usr/share/edk2/ovmf/OVMF.fd",
-    ] {
-        if Path::new(p).exists() {
-            return PathBuf::from(p);
-        }
-    }
-    PathBuf::from("/root/ovmf/release/OVMF.fd")
-}
 impl Default for QemuCfg {
     fn default() -> Self {
-        // The defaults follow $HOME rather than naming one account, so the
-        // engine works on a box that is not the one the paths were written
-        // on. Every one of them is still overridable: `ASTERFUZZ_WORKDIR`
-        // moves the workdir, `ASTERFUZZ_ASTERINAS` the kernel checkout,
-        // `ASTERFUZZ_OVMF` the firmware. A hardcoded path that silently
-        // points at the wrong image is the failure this avoids -- the same
-        // reason `oracle/config.py` reads every path from the environment.
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".to_string());
-        let w = PathBuf::from(&home).join("asterfuzz");
+        let w = PathBuf::from("/home/ubuntu/asterfuzz");
         QemuCfg {
-            asterinas: PathBuf::from(&home).join("asterinas"),
+            asterinas: PathBuf::from("/home/ubuntu/asterinas"),
             accel: "kvm".to_string(),
             mon_sock: w.join("mon.sock"),
             minicov: None,
@@ -145,7 +118,7 @@ impl Default for QemuCfg {
             target_image: w.join("disk.img"),
             workload_image: w.join("ops.img"),
             console: w.join("console.log"),
-            ovmf: ovmf_path(),
+            ovmf: PathBuf::from("/root/ovmf/release/OVMF.fd"),
             boot_timeout_s: 150,
         }
     }
@@ -183,20 +156,6 @@ impl QemuCfg {
         if let Ok(s) = std::env::var("ASTERFUZZ_MINICOV") {
             cfg.minicov = Some(PathBuf::from(s));
         }
-        // The same overrides the Python driver takes (oracle/config.py), so
-        // one set of environment variables configures both drivers. Without
-        // these the engine silently booted a different ISO than the Python
-        // side, which is the kind of difference that makes a finding
-        // irreproducible from the other driver.
-        if let Ok(s) = std::env::var("ASTERFUZZ_ISO") {
-            cfg.iso = PathBuf::from(s);
-        }
-        if let Ok(s) = std::env::var("ASTERFUZZ_OVMF") {
-            cfg.ovmf = PathBuf::from(s);
-        }
-        if let Ok(s) = std::env::var("ASTERFUZZ_SEED_IMAGE") {
-            cfg.seed_image = PathBuf::from(s);
-        }
         cfg
     }
 }
@@ -216,6 +175,14 @@ pub struct RunResult {
     /// hang signal for the case where the exit code was lost, and it is what
     /// `check`'s `dur`/`timeout_s` comparison reads.
     pub dur: f64,
+    /// The guest died during the round.
+    ///
+    /// A kernel panic takes the whole guest with it, so the round produced
+    /// no `[FDONE]` and no post-image. This is a different thing from a
+    /// hang: a hang is the guest alive and not finishing, a death is the
+    /// guest gone. The oracle wants to tell them apart -- a hang is an
+    /// L1 finding, a panic is an L0 one -- and so does the log.
+    pub dead: bool,
 }
 
 pub struct QemuExec {
@@ -231,6 +198,27 @@ pub struct QemuExec {
     /// is what separates them after the fact.
     pub minicov_dumps: u64,
     pub minicov_misses: u64,
+    /// How many times a dead guest was brought back.
+    ///
+    /// A kernel panic takes the guest with it, and the run has to go on.
+    /// Each recovery relaunches QEMU with `-loadvm`, so the counter is the
+    /// number of times the campaign paid a restart.
+    pub guest_recoveries: u64,
+    /// How many rounds ended with the guest gone.
+    ///
+    /// Counted here rather than in the caller because every phase of a run
+    /// goes through this executor: the baseline phase, the seed pass and
+    /// the mutation loop. A death in the baseline phase is recovered by the
+    /// next round, so without this counter the report could say
+    /// `deaths=0 recoveries=1`, which is self-contradictory.
+    pub guest_deaths: u64,
+    /// Whether the previous round ended with the guest gone.
+    ///
+    /// The guest can also die *between* rounds, after the last round
+    /// finished. That death is not observed by any round, so the recovery
+    /// site counts it. This flag is what tells the recovery site that the
+    /// death has already been counted by the round that reported it.
+    last_round_dead: bool,
 }
 
 impl QemuExec {
@@ -276,7 +264,15 @@ impl QemuExec {
                 std::process::exit(2);
             }
         }
-        QemuExec { cfg, boots: 0, minicov_dumps: 0, minicov_misses: 0 }
+        QemuExec {
+            cfg,
+            boots: 0,
+            minicov_dumps: 0,
+            minicov_misses: 0,
+            guest_recoveries: 0,
+            guest_deaths: 0,
+            last_round_dead: false,
+        }
     }
 
     /// Stage a specific image as the run's filesystem: the pristine seed, one
@@ -414,7 +410,118 @@ impl QemuExec {
         // Coverage stays `None` -- there is no blob, and a crash before system
         // exit has none -- so the round earns no novelty and cannot dilute the
         // corpus. The oracle judges the console and L1 does the reporting.
-        Ok(RunResult { minicov_blob, console, timed_out, dur })
+        // A cold boot has no persistent guest to die: QEMU is started and
+        // stopped for this round alone. The flag is cleared so that a
+        // following snapshot round does not mistake this round's ending
+        // for a death it has already counted.
+        self.last_round_dead = false;
+        Ok(RunResult {
+            minicov_blob,
+            console,
+            timed_out,
+            dur,
+            dead: false,
+        })
+    }
+
+    /// Run one round in snapshot mode: restore the guest, put the program
+    /// in, let it run.
+    ///
+    /// The difference from `run` is that no QEMU is started: the guest is
+    /// already up, restored from the snapshot, and the round is a restore
+    /// plus a workload swap. The filesystem comes back rewound, so the
+    /// round sees the filesystem the snapshot was taken with.
+    pub fn run_snapshot(
+        &mut self,
+        snap: &mut SnapshotExec,
+        input: &SysInput,
+    ) -> Result<RunResult, String> {
+        // A coverage run has to wait for the kernel's coverage marker,
+        // which the kernel prints after the guest's `[FDONE]`.
+        snap.expect_coverage = self.cfg.minicov.is_some();
+
+        // The guest may have died since the last round -- a kernel panic
+        // takes the whole guest with it. An in-place restore cannot fix
+        // that: QEMU is gone, so there is no machine to restore into.
+        // The guest is relaunched with `-loadvm` instead, which comes back
+        // at the snapshot point with the filesystem rewound.
+        if !snap.is_alive() {
+            // A dead guest here means the guest died since the last round.
+            // That death was not observed by a round -- the round finished
+            // cleanly and the guest died afterwards -- so this is where it
+            // has to be counted. If the previous round did report the death
+            // itself, it has already been counted there.
+            if !self.last_round_dead {
+                self.guest_deaths += 1;
+            }
+            eprintln!("[afl] recovering the guest: relaunching with -loadvm");
+            snap.restart()?;
+            self.guest_recoveries += 1;
+        }
+
+        let r = snap.run_round(&input.prog.serialize())?;
+        self.boots += 1;
+        let minicov_blob = self.dump_minicov_live(snap);
+        if self.cfg.minicov.is_some() {
+            if minicov_blob.is_some() {
+                self.minicov_dumps += 1;
+            } else {
+                self.minicov_misses += 1;
+                if self.minicov_misses <= 5 {
+                    eprintln!(
+                        "[afl] WARNING: boot {} produced no coverage blob \
+                         ({} so far)",
+                        self.boots, self.minicov_misses
+                    );
+                }
+            }
+        }
+        if r.dead {
+            // Every phase of a run goes through here, so this is the one
+            // place that sees every death: the baseline phase, the seed
+            // pass and the mutation loop alike.
+            self.guest_deaths += 1;
+        }
+        // Remembered so that the next round's recovery site does not count
+        // this death a second time.
+        self.last_round_dead = r.dead;
+        Ok(RunResult {
+            minicov_blob,
+            console: r.console,
+            timed_out: r.timed_out,
+            dur: r.dur,
+            dead: r.dead,
+        })
+    }
+
+    /// Read the minicov blob out of a guest that is still alive.
+    ///
+    /// The cold-boot path asks the monitor to `quit` after the dump, because
+    /// the boot is over. Here the guest has to stay alive for the next
+    /// round, so the blob is read and the machine is left stopped.
+    fn dump_minicov_live(&self, snap: &mut SnapshotExec) -> Option<std::path::PathBuf> {
+        let dir = self.cfg.minicov.as_ref()?;
+        let (vaddr, len) = match parse_minicov_marker(&snap.round_console()) {
+            Some((v, l)) if l > 0 => (v, l),
+            _ => return None,
+        };
+        let _ = std::fs::create_dir_all(dir);
+        let out = dir.join(format!("{}.raw", self.boots));
+        let _ = std::fs::remove_file(&out);
+        let t0 = Instant::now();
+        if monitor_memsave_live(snap.mon_sock(), &vaddr, len, &out).is_err() {
+            return None;
+        }
+        let t_dump = t0.elapsed().as_secs_f64();
+        let size = std::fs::metadata(&out).map(|m| m.len() as usize).ok();
+        if size == Some(len) {
+            if std::env::var("ASTERFUZZ_TRACE_ROUND").is_ok() {
+                eprintln!("[afl] cov: dump={t_dump:.3} bytes={len}");
+            }
+            Some(out)
+        } else {
+            None
+        }
     }
 
     /// Read the minicov blob out of a guest that has announced it and halted.
@@ -506,6 +613,171 @@ disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1 \
         );
         raw.split_whitespace().map(|s| s.to_string()).collect()
     }
+
+
+    /// The QEMU command line for a snapshot-mode run.
+    ///
+    /// Three things differ from the cold-boot line, and each one is
+    /// load-bearing (see `engine/src/snapshot.rs`):
+    ///
+    ///   * the filesystem disk is qcow2, because `savevm` refuses any
+    ///     writable device that cannot be snapshotted;
+    ///   * the workload disk is read-only, because a device that is not
+    ///     snapshotted is not rewound -- and that is what lets the host
+    ///     put the next program in it;
+    ///   * there is no `isa-debug-exit`: the guest has to stay alive for
+    ///     the monitor to snapshot it and to read the coverage blob back.
+    ///
+    /// The monitor socket is the HMP one the engine already uses for
+    /// `memsave`; the QMP socket is what speaks `savevm`/`loadvm`.
+    pub fn snapshot_qemu_args(
+        &self,
+        fs_disk: &Path,
+        qmp_sock: &Path,
+        mon_sock: &Path,
+        console: &Path,
+        workload: &Path,
+    ) -> Vec<String> {
+        let raw = format!(
+            "-drive file={},format=raw,index=2,media=cdrom \
+             -cpu Icelake-Server,+x2apic,+vmx -smp 1 -m 1G --no-reboot \
+             -machine q35,kernel-irqchip=split -accel {} \
+             -serial file:{} -display none -no-shutdown \
+             -monitor unix:{},server,nowait \
+             -qmp unix:{},server,nowait \
+             -device virtio-blk-pci,bus=pcie.0,addr=0x6,drive=x0,serial=vfz,\
+disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1,\
+request-merging=off,backend_defaults=off,discard=off,\
+write-zeroes=off,event_idx=off,indirect_desc=off \
+             -drive if=none,format=qcow2,id=x0,file={} \
+             -device virtio-blk-pci,bus=pcie.0,addr=0xd,drive=x3,serial=vw2,\
+disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1 \
+             -drive if=none,format=raw,id=x3,file={},readonly=on,cache.direct=on \
+             -bios {}",
+            self.cfg.iso.display(),
+            self.cfg.accel,
+            console.display(),
+            mon_sock.display(),
+            qmp_sock.display(),
+            fs_disk.display(),
+            workload.display(),
+            self.cfg.ovmf.display(),
+        );
+        raw.split_whitespace().map(|s| s.to_string()).collect()
+    }
+}
+
+/// Read the HMP monitor's output up to its next prompt.
+///
+/// The monitor echoes every character it is given and then prints a
+/// prompt, so the prompt is the acknowledgement that a command finished.
+/// Waiting on a fixed delay instead means paying that delay on every round
+/// whether or not the command needed it -- and the `stop` before a
+/// `memsave` does not need 300 ms.
+fn read_until_prompt(
+    stream: &mut UnixStream,
+    timeout: std::time::Duration,
+) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(timeout))?;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = match stream.read(&mut chunk) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the monitor closed the connection",
+                ))
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // The read timed out. If the prompt is already in the buffer
+                // the command did finish; otherwise it did not.
+                if buf.windows(6).any(|w| w == b"(qemu)") {
+                    return Ok(());
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(6).any(|w| w == b"(qemu)") {
+            return Ok(());
+        }
+    }
+}
+
+/// Connect to a monitor socket and consume the banner and the first prompt.
+fn monitor_connect(sock: &std::path::Path) -> std::io::Result<UnixStream> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let mut stream = UnixStream::connect(sock)?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
+    // The banner and the first prompt. Waiting for the prompt is how the
+    // monitor says it is ready for a command.
+    read_until_prompt(&mut stream, std::time::Duration::from_secs(10))?;
+    Ok(stream)
+}
+
+/// Send one HMP command and wait for the monitor to acknowledge it.
+fn monitor_cmd(
+    stream: &mut UnixStream,
+    cmd: &str,
+    timeout: std::time::Duration,
+) -> std::io::Result<()> {
+    stream.write_all(cmd.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+    read_until_prompt(stream, timeout)
+}
+
+/// Read the minicov blob out of a guest that is still alive.
+///
+/// The cold-boot path asks the monitor to `quit` after the dump, because the
+/// boot is over. In snapshot mode the guest has to stay up for the next
+/// round, so the blob is read and the machine is left stopped.
+fn monitor_memsave_live(
+    sock: &std::path::Path,
+    vaddr: &str,
+    len: usize,
+    out: &std::path::Path,
+) -> std::io::Result<()> {
+    let mut stream = monitor_connect(sock)?;
+
+    // The guest is left stopped for the dump, so the `stop` has to have
+    // taken effect before the memory is read. The monitor's prompt is the
+    // acknowledgement, so there is no need to guess how long that takes.
+    monitor_cmd(&mut stream, "stop", std::time::Duration::from_secs(30))?;
+
+    let cmd = format!("memsave {vaddr} {len} \"{}\"", out.display());
+    monitor_cmd(&mut stream, &cmd, std::time::Duration::from_secs(120))?;
+
+    // The dump is synchronous, so the file is complete once QEMU has
+    // written it -- but "once QEMU has written it" is not "after a fixed
+    // delay". The blob is ~14 MB, and on a loaded machine the write takes
+    // well over a second; a fixed sleep followed by a size check threw the
+    // blob away because it was still short. The caller verifies the size
+    // anyway, so the wait is on the file itself.
+    let deadline = Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let size = std::fs::metadata(out).map(|m| m.len() as usize).unwrap_or(0);
+        if size >= len {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("memsave wrote {size} of {len} bytes"),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    Ok(())
+
 }
 
 /// Speak three HMP commands to a QEMU monitor socket and wait for the dump.
@@ -537,6 +809,7 @@ fn monitor_memsave(
     let cmd = format!("memsave {vaddr} {len} \"{}\"\n", out.display());
     stream.write_all(cmd.as_bytes())?;
     stream.flush()?;
+
     std::thread::sleep(std::time::Duration::from_millis(800));
 
     stream.write_all(b"quit\n")?;
@@ -589,6 +862,26 @@ fn wait_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run that lost a guest has to say so.
+    ///
+    /// The death counter lives on the executor because every phase of a run
+    /// goes through it: the baseline phase, the seed pass and the mutation
+    /// loop. When the counter lived in the caller, a death in the baseline
+    /// phase was counted nowhere, and the report said `deaths=0
+    /// recoveries=1` -- which is self-contradictory, and reads like a clean
+    /// run to anyone who does not check the arithmetic.
+    #[test]
+    fn the_executor_starts_with_no_deaths_and_no_recoveries() {
+        let mut cfg = QemuCfg::default();
+        // The default paths point at a real fuzzing host. The executor only
+        // reads them, but a stray minicov directory would make it look for
+        // llvm-profdata and refuse to start.
+        cfg.minicov = None;
+        let exec = QemuExec::new(cfg);
+        assert_eq!(exec.guest_deaths, 0);
+        assert_eq!(exec.guest_recoveries, 0);
+    }
 
     /// A default that names one account is a default that only works on
     /// that account's box.

@@ -90,13 +90,19 @@ aborts after three consecutive ones.
 | `src/syscalls.rs` | the syscall template table, loaded from `syscalls.txt` |
 | `src/operators.rs` | the reviewed argument values, loaded from `operators.txt` |
 | `src/mutator.rs` | `SysMutator` — the two mutation classes |
+| `src/tuner.rs` | the mix between the two classes, settled from the run's yield |
 | `src/executor.rs` | QEMU boot, workload staging, bitmap readback |
 | `src/oracle.rs` | bridge to the Python oracle, plus finding dedup |
+| `src/snapshot.rs` | the snapshot guest: QMP/HMP, `savevm`/`loadvm`, recovery |
+| `src/pool.rs` | one snapshot guest per filesystem fixture |
+| `src/shared.rs` | the corpus the workers share, with lease-based claims |
 | `src/main.rs` | the loop |
 
 ## Mutation
 
-Two classes, separately weighted, chosen at random per step:
+Two classes, separately weighted, chosen at random per step. The weight
+between them is not a constant: it starts at 0.5 and is settled from what
+the run measures — see *The mix* below.
 
 **Structural** — add a syscall, delete one, split one, duplicate one, move one.
 Splitting is a distinct operator rather than two inserts because the interesting
@@ -128,6 +134,49 @@ The table is generated from `syscalls.py` by `tools/dumpsys.py`, not retyped in
 Rust, so the generator and the mutator cannot disagree about which argument
 positions are pinned. A copy is committed at `engine/syscalls.txt`, and
 `tests/test_syscalls_table.py` fails if it stops matching the generator.
+
+## The mix: the weight between the two classes is measured, not guessed
+
+The two classes above reach different code. A structural edit changes the
+*shape* of the program — which calls it makes, in what order — while an
+argument edit changes a value inside a call. A filesystem's answers usually
+turn on the shape; a parser's turn on the bytes. Which one is worth more
+depends on the kernel, and the mix used to be a hardcoded 0.5 on the
+reasoning that "an argument tweak and a sequence edit get comparable
+numbers of attempts". That is a guess about a kernel, and it has to be
+wrong for some of them.
+
+The run can measure it. Every round reports how many features it gained,
+and the mutator reports which class produced the round. The class that
+keeps producing coverage earns more of the next rounds; the class that
+keeps producing nothing loses. `src/tuner.rs` is that.
+
+Three things keep it from being noise:
+
+- **It reacts to a rate, not to a round.** Most rounds gain nothing at
+  all, whichever class they came from, so a single round that gained
+  nothing says very little. The tuner compares the two classes' *rates*
+  over a window of 64 rounds.
+
+- **A class with too little of the window behind it is not compared.** One
+  lucky round out of one is not a rate, so a class needs a quarter of the
+  rounds its current weight says it should be getting before its rate
+  means anything. The floor follows the weight rather than being a fixed
+  share of the window: a fixed quarter is self-defeating, because the
+  structural class is the majority at the starting weight of 0.5 -- the
+  splice operator counts as structural -- so the argument class never
+  reaches a quarter of the window and the tuner never moves. And once the
+  weight *had* moved, a fixed floor would want a quarter of the window
+  from the class the weight was starving.
+
+- **It moves a little.** The step is at most 0.05, and the weight stays
+  inside the range a probability can take. A run that is halfway through
+  finding a new corner of the kernel should not have its mix rewritten
+  underneath it.
+
+The window is counted in rounds rather than in gains because the gains are
+too rare to be a clock: a run may go a thousand rounds without gaining
+anything and still be about to.
 
 ## The path pool: following Hydra
 
@@ -342,12 +391,475 @@ depending on host co-tenancy, the minicov monitor readback 0.55 s, profdata
 0.28 s, the oracle bridge 0.05 s. So "resumable" alone buys less than the
 roadmap hoped, and the load-sensitive teardown is not removed by a snapshot.
 The measured plan — snapshot point, rollback proof obligations, and the
-priority order they imply — is not implemented here.
+priority order they imply — is implemented; see below.
 
-Closing that gap needs the target to be resumable: either a QEMU fork-server
-(`libafl_qemu`'s snapshot support over QMP `snapshot-save`/`snapshot-load`), or
-an Asterinas build whose filesystem state can be snapshotted and restored. Both
-are real projects and neither is started here.
+Closing that gap needs the target to be resumable. It is now, two ways:
+`-snapshot` restores a QEMU `savevm` snapshot instead of rebooting, and the
+guest's own batch mode runs many programs in one boot. See
+[Snapshot mode](#snapshot-mode-restore-instead-of-reboot) and
+[../docs/SNAPSHOT.md](../docs/SNAPSHOT.md).
+
+## Snapshot mode: restore instead of reboot
+
+`-snapshot` runs the campaign against a **saved machine state** instead of a
+fresh boot per program. The engine boots Asterinas once, stops the guest,
+`savevm`s it, and from then on every round is `loadvm` + a new workload +
+`cont`.
+
+```sh
+./target/release/asterafl -seedimg /path/to/seed.img -seeds ../seeds \
+    -table syscalls.txt -operators operators.txt \
+    -oracle oracle_bridge.py -out ../out -n 400 -snapshot
+```
+
+### What it needs from the disks
+
+| disk | format | mode | why |
+|---|---|---|---|
+| filesystem | qcow2 | writable | `savevm` refuses a writable disk that cannot hold a snapshot: `Device 'x3' is writable but does not support snapshots` |
+| workload | raw | **read-only** | a read-only disk is excluded from the snapshot's rollback, so the host can replace the program between restores |
+
+The workload image is the program the guest executes. Because it is
+read-only to the guest, the host owns its bytes, and it is rewritten
+**after** `loadvm` — restoring RAM before replacing the workload, or the
+guest would read the previous round's `/tmp/prog.bin`.
+
+### Where the snapshot is taken
+
+At the guest's `[X0] up` marker: before the mount, before the pre-scan, and
+before the workload is read. That point matters. A snapshot taken later
+(after `MOUNT_OK`) would restore a guest whose mount already happened, and
+the restored round would be missing the `MOUNT_OK` and `LS0` markers that the
+oracle expects — so the round would look like a different program than it
+was. A restored round's marker sequence is otherwise identical to a cold
+boot's.
+
+### What the restore actually rolls back
+
+Both the disk and the RAM. Measured, not assumed:
+
+* eight consecutive rounds each created the same `/mnt/SHARED` directory and
+  every `mkdirat` returned `r=0` — not `EEXIST` — so the filesystem is
+  genuinely clean each round;
+* a RAM probe that created `/tmp/marker` returned `openat r=-2 e=2` in every
+  round, so the memory is genuinely clean each round.
+
+### The console is segmented, not accumulated
+
+QEMU keeps its file offset on the serial console file, so truncating the
+file in place would leave a sparse hole of NUL bytes in the middle of it.
+The engine instead tracks the byte offset each round starts at and hands the
+oracle only the bytes that arrived during that round. The oracle's parsers
+take the *first* occurrence of their markers, so a round that saw the
+accumulated console would be judged against round one's result for ever.
+
+### Measured cost
+
+On `122` (QEMU 6.2, TCG, no KVM):
+
+| | time |
+|---|---|
+| cold boot | ~7.26 s |
+| `savevm` | ~0.30–0.44 s |
+| `loadvm` | ~0.18–0.27 s |
+| 12 programs in one boot | 9.73 s total, ~0.81 s/program |
+| 30 programs in one boot | 25.11 s total, ~0.84 s/program, 0 mismatches |
+
+So a snapshot round costs about **one ninth** of a cold boot. The guest's
+own batch mode reaches a similar rate (8 programs: 8.29 s batched against
+61 s of separate boots, ~7.4×) but without the isolation — see
+[../docs/SNAPSHOT.md](../docs/SNAPSHOT.md) for why the two are not
+interchangeable.
+
+On `172.28.102.14` (QEMU 8.2.2, KVM, 64 cores), a round's phases:
+
+```
+[afl] round: stop=0.001 loadvm=0.264 write=0.015 guest=0.565 export=0.009
+```
+
+| | time |
+|---|---|
+| cold boot to `[FDONE]` | ~4.74 s |
+| a snapshot round | **0.83 s** |
+| with minicov on | ~2.0 s (the extra ~1.2 s is reading a 14 MB blob back) |
+
+`ASTERFUZZ_TRACE_ROUND=1` prints those phases per round.
+
+### Throughput comes from parallelism, not from a fast round
+
+A 0.8 s round is not fast on its own. syzkaller's throughput comes from many
+parallel workers, not from a fast single round. Measured on the 64-core KVM
+box, running independent engines side by side:
+
+| workers | executions | wall | throughput |
+|---|---|---|---|
+| 8 | 504 | 81 s | 6.2 exec/s |
+| 24 | 1512 | 156 s | 9.7 exec/s |
+| 48 | 3024 | 261 s | **11.6 exec/s** |
+
+At 48 workers the load average is 72 on 64 cores, so ~12 exec/s is about
+where this machine saturates. Those numbers are blind (minicov off), so they
+are throughput and not coverage growth.
+
+The engine itself has no worker scheduler yet — the parallel numbers above
+come from running several engine processes, not from the engine.
+
+### Against syzkaller on the same box
+
+That box already runs four syzkaller managers (`cfgA74` … `cfgD74`, 4 VMs
+each), so they are the natural reference. From the manager logs:
+
+```
+candidates=0 corpus=54050 coverage=364977 exec total=20812492 (576/min)
+```
+
+All four together are **2147 exec/min ≈ 35.8 exec/s**; a clean 60-second
+window measured **50 exec/s**.
+
+The AsterFuzz numbers above were taken while syzkaller was running on the
+same 64 cores, so they are *understated* — both were competing for CPU. The
+coverage-enabled run is the honest comparison: 16 workers did 1002 boots in
+282 s, **3.6 exec/s**, against syzkaller's ~50 exec/s in the same window.
+
+The gap is not in the restore — that part is already won (0.83 s versus a
+4.74 s cold boot). The gap is two pieces of engineering:
+
+1. **Coverage readback is expensive.** 1.2 s of the 2.0 s round is reading a
+   14 MB blob out of guest memory. syzkaller uses shared memory and
+   incremental coverage, not a whole-image dump.
+2. **The engine has no worker scheduler.** Several engine processes each run
+   their own corpus; they do not share one, and they do not feed each other
+   new inputs the way syzkaller's workers do.
+
+Both of those are addressed now; see "The coverage channel", "Workers and
+the shared corpus" and "Crash recovery" below.
+
+### The cost that is not paid back
+
+Each resident guest holds ~300 MB RSS. A pool of four to five snapshot
+guests is about what a 3.7 GB host carries, and three concurrent 1 GB
+guests were measured to push the host into memory pressure. The pool is
+therefore per filesystem fixture, not per program: a snapshot pins one
+filesystem, so a campaign that rotates fixtures keeps one resident guest per
+fixture.
+
+### The coverage channel
+
+Three costs, handled separately.
+
+**Reading the blob back.** `memsave` used to be followed by two fixed sleeps,
+and the sleeps cost more than the transfer: the dump itself is ~0.02 s and the
+sleeps were 0.55 s. The monitor commands now wait for the HMP prompt and then
+poll the output file until it reaches the requested length.
+
+```
+[afl] cov: dump=0.019 bytes=14201032
+```
+
+**Parsing it.** `llvm-profdata show` gets `--value-cutoff=1`, which drops the
+functions whose counters are all zero. The cutoff is on the counter *value*,
+so it cannot hide a function that ran, and the feature set is unchanged --
+measured, not assumed:
+
+```
+[afl] checkcov: no cutoff: 36252 fns, 49503 feats, 0.447s
+[afl] checkcov: cutoff=1: 36252 fns, 49503 feats, 0.335s
+[afl] checkcov: the feature set is unchanged: true
+```
+
+**Not waiting for it.** The parse touches nothing the guest needs, so it runs
+on its own thread while the next round's guest works. The corpus bookkeeping
+is therefore one round behind the guest, which is what the AFL queue walk
+does anyway: an entry is mutated after it has been judged.
+
+### Workers and the shared corpus
+
+`-workers N` runs N worker processes. `-shared <dir>` names the directory they
+exchange inputs through; without it each worker keeps its own corpus and the
+run is N independent fuzzers.
+
+The exchange unit is the `.prog` file, named after the input's key. A worker
+takes an input by renaming it to a name only it uses, so two workers never
+mutate the same program. The claim carries a lease, so a worker that dies
+does not take its input with it -- a crash must not lose what the campaign
+already found.
+
+The coverage map *was* not shared: each worker kept its own `seen_features`,
+so a feature another worker already had was still novel to this one, and
+this worker kept the input that reached it. `ASTERFUZZ_SHARED_MAP=1` shares
+it. See "The shared coverage map" below for what that changes and what it
+was measured to be worth.
+
+### The shared coverage map
+
+The corpus has always been one shared directory. The *coverage map* was not,
+and the difference was measured rather than assumed.
+
+Replaying the keep rule over the recorded runs -- every kept input's feature
+set is written to the corpus queue, so the rule can be re-run offline --
+gave this, over four runs of four workers:
+
+    the discovered features (the ones above the baseline)
+      known to more than one worker:        82-87%
+      known to exactly one worker:          13-18%
+
+    the corpus with one shared map instead of four per-worker maps
+      smaller by:                           43-47%
+      features lost:                        0
+
+So the four workers were finding the same features over and over, keeping a
+program each time, and ending with a corpus 43-47% larger than the feature
+set needed. The shared map removes exactly that redundancy.
+
+Measured live on the KVM host, the shared map does what the replay
+predicted. The corpus the workers hand to each other:
+
+```
+    the shared corpus, four workers
+      without the shared map:   380 programs
+      with the shared map:      289 programs      -24%
+```
+
+and the replay over the live run's own recorded feature sets gives the same
+answer it gave offline:
+
+```
+    the map_off run:  462 inputs kept per-worker maps -> 239 with a shared map
+    the map_on  run:  455 inputs kept per-worker maps -> 240 with a shared map
+    features lost in both:  0
+```
+
+The run's own coverage does not change: `functions_covered` and
+`features_covered` are counted from the per-worker map, which absorbs every
+feature the worker saw whether or not it was new. What the shared map
+changes is how much the workers duplicate each other's work.
+
+The map is a set of *shards* in the shared directory: one file per worker,
+each holding that worker's own features. A shard is only ever rewritten by
+its owner, so two workers cannot clobber each other's features -- the
+failure mode of a single shared file, where the last rename wins and the
+other worker's features are lost until it flushes again. A worker re-reads
+only the shards whose modification time moved, so the steady-state cost is
+a directory listing and a few stat calls.
+
+The baseline -- what the guest reaches on an empty program -- is seeded into
+the map, because every worker has it from the first second. Without that
+the first round of every worker would be credited with discovering the
+whole baseline.
+
+The two questions are different, and the map answers only one of them:
+
+- **keep** is the *worker's own* novelty. The worker keeps what it found
+  even when another worker got there first, because otherwise it has
+  nothing to mutate and nothing to publish.
+- **publish** is the *campaign-wide* novelty. An input that reached
+  nothing the campaign had not reached yet is not handed over: the other
+  workers would find the same features again. That is where the duplicate
+  programs go.
+
+An input that carried a new finding is published either way: a bug the
+coverage map has already seen is still a bug.
+
+The per-worker map still absorbs every feature the worker saw, so the run's
+own totals (`functions_covered`, `features_covered`) do not change. What
+changes is what the workers hand to each other.
+
+    ASTERFUZZ_SHARED_MAP=0     # the old behaviour: a map per worker (default)
+    ASTERFUZZ_SHARED_MAP=1     # one map for the campaign
+
+How often a worker takes an input another worker found is
+`ASTERFUZZ_SHARED_EVERY`: every N rounds, with 0 meaning never. It was
+hardcoded to 5 and never measured, so it was measured.
+
+Three settings in the same order of magnitude -- every 5, every 20, never
+-- made no difference: the difference between them was inside the
+worker-to-worker spread of a single setting, and the one pair that looked
+like a result did not reproduce when the same setting was run twice.
+
+Taking from the shared corpus *every round* is a different order of
+magnitude, and it does make a difference. Measured over four workers and
+200 rounds, two runs of each setting:
+
+                        every20    every1     diff      same-setting bar
+    corpus              154.2      167.4    +13.1           7.2
+    findings             50.9       60.8     +9.9           5.0
+    functions          37785.9   37813.2    +27.4          40.0
+    fuzzer_added        1353.0     1459.0   +106.0          41.5
+    fuzzer_added_features 7120.9   7362.0   +241.1         194.2
+
+The sign is the same in both repeat pairs for every metric, and the
+findings and the fuzzer-added features are outside the bar. So the
+frequency matters after all -- the earlier three settings were all
+"rarely", and "every round" is a different regime.
+
+The `every20` arms above were run while 30 orphaned QEMU guests from an
+older binary were still on the host. The `every1` arms were run after they
+were killed, so the wall-clock times are not comparable -- but the
+coverage numbers are, and they can be checked against a `every20` arm that
+ran on the clean host:
+
+```
+                        every20    every20     every1
+                         (dirty)   (clean)    (clean)
+    findings               50.9       47.8       60.8
+    fuzzer_added         1353.0     1328.5     1459.0
+    fuzzer_added_features 7120.9    6851.9     7362.0
+```
+
+The host state does not bias the comparison: the dirty and the clean
+`every20` arms are the same, and `every1` is above both -- findings +12.9
+against a bar of 5.0, fuzzer-added features +510.1 against a bar of 194.2.
+
+    ASTERFUZZ_SHARED_EVERY=5     # the old value
+    ASTERFUZZ_SHARED_EVERY=20
+    ASTERFUZZ_SHARED_EVERY=1     # take from the shared corpus every round
+    ASTERFUZZ_SHARED_EVERY=0     # never take another worker's input
+
+### The two together are worse than one of them
+
+Taking from the shared corpus every round and sharing the map are not
+independent, and together they are worse than the take frequency alone.
+Four workers, 200 rounds, two runs of each setting:
+
+```
+                        every1     every1+map    diff     same-setting bar
+    findings              60.8         58.5      +2.2          5.0
+    functions          37813.2     37869.8     -56.5         40.0
+    fuzzer_added        1459.0      1364.0     -95.0         41.5
+    fuzzer_added_features 7362.0    6866.8    -495.2        267.5
+```
+
+The fuzzer-added features and the functions are *lower* with the map, and
+outside the bar in both repeat pairs. The reason is the mechanism: with
+the take frequency at one, the shared map suppresses the publish of
+502 of 783 rounds, and the shared corpus shrinks from 433 programs to 316.
+
+Those 117 programs are exactly the inputs the workers would have executed
+and found nothing new in -- but "nothing new" is not "nothing worth
+running". The map's rule (do not hand over an input that reached nothing
+the campaign had not reached) is right for a campaign that executes each
+input once, and wrong for one that keeps re-running other workers' inputs.
+
+So the two changes pull against each other: the take frequency wants a
+large shared corpus to draw from, and the shared map wants a small one.
+Together they lose more than the map saves.
+
+The map is still worth having on its own -- it removes 24% of the shared
+corpus with no change in coverage -- but it should not be combined with
+`ASTERFUZZ_SHARED_EVERY=1` without re-measuring.
+
+
+A worker that dies is restarted by the scheduler, up to eight times; the
+restarted worker picks the corpus back up from the shared directory.
+
+### The mutation mix
+
+The mutator has two classes of edit. A **structural** one changes the shape
+of the program -- which calls it makes, in what order -- while an
+**argument** one changes a value inside a call. The weight between them
+used to be a hardcoded 0.5, on the reasoning that "an argument tweak and a
+sequence edit get comparable numbers of attempts". That is a guess about a
+kernel, and it has to be wrong for some of them.
+
+The run can measure it. Every round reports how many features it gained,
+and the mutator reports which class produced that round. The class that
+keeps producing coverage earns more of the next rounds; the class that
+keeps producing nothing loses. Three things keep that from being noise:
+it reacts to a *rate* over a window of rounds rather than to single
+rounds, a class with too little of the window behind it is not compared at
+all, and the weight moves a little at a time (at most 0.05) and stays
+inside the range a probability can take.
+
+The window is counted in rounds rather than in gains because the gains are
+too rare to be a clock: a run may go a thousand rounds without gaining
+anything and still be about to.
+
+**This does not make the fuzzer faster, and it is not claimed to.** Four
+runs of 200 iterations each, the same seed and fixtures, two arms of the
+old fixed mix and two of the adaptive one -- the second pair is what makes
+the first pair readable:
+
+```
+fixed    0.50: functions 37867 / 37840   features 55615 / 55380
+adaptive    : functions 37871 / 37857   features 55514 / 55480
+```
+
+The tuner works -- it moved twice in one arm, 0.50 -> 0.45 -> 0.50 -- but
+the difference between the settings is inside the noise: 4 functions
+against a within-setting spread of up to 27, 101 features against 235.
+The guest's coverage is not bit-identical between two boots of the same
+image, so the baseline itself moved by 39 features between two runs of
+the *same* setting. The mix is not the bottleneck at this scale.
+
+The switch keeps the old behaviour available, and the measurement
+reproducible:
+
+    ASTERFUZZ_MUTATION_MIX=fixed     # pin the mix at 0.5 (the old behaviour)
+    ASTERFUZZ_MUTATION_MIX=adaptive  # let the run settle it (the default)
+
+
+### Crash recovery
+
+A kernel panic ends the guest, and an in-place `loadvm` cannot bring it back:
+QEMU's own reset path leaves the machine in a state a restored snapshot does
+not match. The engine's recovery is to relaunch QEMU with `-loadvm`, which
+restores the snapshot into a fresh process and was measured at ~1.21 s to a
+running program.
+
+The engine now does this by itself. Every round asks whether the guest is
+still alive, so a panic is noticed at once rather than waited out as a
+150-second hang -- a hang and a death are different bug classes. When the
+guest is gone, QEMU is relaunched with `-loadvm` and the campaign continues.
+
+```
+[afl] guest died: qemu exited with 0
+[afl] recovering the guest: relaunching with -loadvm
+[afl] it11: the guest died during the round
+```
+
+The final report carries `deaths=` and `recoveries=` so the two can be
+compared: a death that was not recovered is a hole in the campaign.
+
+`deaths` is the total across every phase of the run -- the baseline phase,
+the seed pass and the mutation loop -- because the counter lives on the
+executor and all three phases go through it. `seed_deaths` and
+`baseline_deaths` break the total down by phase. Counting only the seed
+pass and the mutation loop would report a death in the baseline phase as
+`deaths=0 recoveries=1`, which is self-contradictory.
+
+The guest can also die *between* rounds, after the last round finished.
+No round observes that death, so it is counted at the recovery site: a
+recovery point that finds the guest gone knows the guest died since the
+last round. A flag recording whether the last round already reported a
+death keeps the same death from being counted twice.
+
+`seed_deaths` and `baseline_deaths` count the deaths a round observed.
+`deaths` is the total, so the difference between it and the two phase
+counters is the number of deaths that happened between rounds.
+
+
+### The corpus queue
+
+Every input the run keeps is written to `out/queue` as a pair: the program
+in `<tag>.prog` and the feature set it reached in `<tag>.feats`, one
+feature id per line.
+
+`tools/cmin.py` distils a corpus by reading those `.feats` files and
+keeping the smallest subset that still covers the union, and the nightly
+pipeline points it at `$WORKDIR/out/queue`. Without the queue the
+distill -> promote -> inherit chain finds nothing and keeps nothing while
+still looking green, which is why the directory is created at startup and
+not left to whoever reads it.
+
+The feature ids in the file are the *pre-hash* strings
+`tools/blobfeatures.py` prints (`eb:` / `rb:`). The engine hashes features
+to u64 for its own novelty rule, but `DefaultHasher` is not stable across
+Rust versions, so a hashed id written to disk would not survive a rebuild.
+
+With more than one worker each worker has its own output directory, so the
+queues are `out/w0/queue`, `out/w1/queue` and so on. `cmin.py` reads one
+directory of `<tag>.feats` files, so a caller that wants the whole run's
+corpus has to point it at one worker's queue or gather the queues first.
 
 ## Judgement stays in Python
 
@@ -372,4 +884,3 @@ usually absent entirely, so every path reads as missing. Gating L3 on the hang
 flag alone left that door open — a crashed round produced a real L1 crash
 finding *and* eleven phantom integrity findings. `oracle.py` now treats a
 crash and a hang alike for L3 and for the kernel-view preservation check.
-

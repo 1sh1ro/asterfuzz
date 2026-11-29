@@ -20,6 +20,18 @@ use crate::operators::OpKb;
 use crate::prog::{Arg, Prog, Sc, Var};
 use crate::syscalls::{ArgKind, Excl, SysTable};
 
+/// Which class of mutation an edit came from.
+///
+/// The two classes reach different code: a structural edit changes the
+/// *shape* of the program -- which calls it makes, and in what order --
+/// while an argument edit changes a value inside a call.  A kernel's
+/// answers usually turn on the shape, but not always, and the run measures
+/// which one is paying rather than assuming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MutClass {
+    Structural,
+    Argument,
+}
 pub struct SysMutator {
     table: SysTable,
     inserts: Vec<usize>,
@@ -27,10 +39,17 @@ pub struct SysMutator {
     /// `None` only when the seed could not be parsed, in which case the
     /// mutator falls back to inventing names and says so.
     pool: Option<PathPool>,
-    /// Structural mutations are the rarer, higher-leverage ones; weighting
-    /// them at ~50% means an argument tweak and a sequence edit get comparable
-    /// numbers of attempts, which matches how often each is what changes the
-    /// kernel's answer.
+    /// How often a mutation is a structural one (an edit to the *shape* of
+    /// the program -- inserting, deleting, splitting, duplicating or moving
+    /// a call) rather than an argument one (an edit to a value inside a
+    /// call).
+    ///
+    /// The weight was a hardcoded 0.5, on the reasoning that "an argument
+    /// tweak and a sequence edit get comparable numbers of attempts".  That
+    /// is a guess about a kernel, not a measurement of one, and it is the
+    /// knob the run's own yield can settle: the caller counts how often
+    /// each class produced new coverage and moves the weight towards
+    /// whichever class is paying.  `set_structural_weight` is how.
     p_structural: f64,
     max_ops: usize,
     /// Values reviewed for specific (syscall, argument) pairs. Empty when the
@@ -49,6 +68,21 @@ impl SysMutator {
             max_ops,
             kb,
         }
+    }
+
+    /// Set the weight of the structural class.
+    ///
+    /// The weight is a probability, so it is clamped to the range a
+    /// probability can take.  A weight of zero would mean "never mutate the
+    /// shape", which would leave the run able to change values but not the
+    /// program -- so the floor is a small positive number rather than zero.
+    pub fn set_structural_weight(&mut self, p: f64) {
+        self.p_structural = p.clamp(0.05, 0.95);
+    }
+
+    /// The current weight of the structural class.
+    pub fn structural_weight(&self) -> f64 {
+        self.p_structural
     }
 
 
@@ -448,11 +482,21 @@ impl SysMutator {
         }
     }
 
-    pub fn mutate_once(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
+    /// One mutation, and which class it came from.
+    ///
+    /// The class is reported so that the caller can measure what each class
+    /// is worth: the run knows how often a structural edit produced new
+    /// coverage and how often an argument edit did, and that is what the
+    /// weight should be set from.
+    pub fn mutate_once(
+        &mut self,
+        rng: &mut impl Rng,
+        p: &mut Prog,
+    ) -> (MutationResult, MutClass) {
         if rng.random::<f64>() < self.p_structural {
-            self.structural(rng, p)
+            (self.structural(rng, p), MutClass::Structural)
         } else {
-            self.argument(rng, p)
+            (self.argument(rng, p), MutClass::Argument)
         }
     }
 
@@ -815,6 +859,59 @@ mod tests {
     use super::*;
     use crate::prog::Prog;
     use rand::{rngs::StdRng, SeedableRng};
+
+    #[test]
+    fn the_weight_decides_which_class_an_edit_comes_from() {
+        // The tuner's whole job is to move this weight, so the weight has
+        // to actually decide the class.  At 0.05 nearly every edit is an
+        // argument one; at 0.95 nearly every edit is a structural one.
+        let table = SysTable::load("syscalls.txt").expect("table");
+        let kb = OpKb::load("operators.txt").expect("knowledge base");
+        let mut rng = StdRng::seed_from_u64(5);
+
+        for (weight, want, other) in [
+            (0.05f64, MutClass::Argument, MutClass::Structural),
+            (0.95f64, MutClass::Structural, MutClass::Argument),
+        ] {
+            let mut m = SysMutator::new(table.clone(), 96, None, kb.clone());
+            m.set_structural_weight(weight);
+            assert_eq!(m.structural_weight(), weight);
+            let mut counts = [0usize, 2];
+            for _ in 0..400 {
+                let mut p = Prog::default();
+                p.syscalls.push(crate::prog::Sc::new(0, vec![]));
+                let (_, class) = m.mutate_once(&mut rng, &mut p);
+                let i = match class {
+                    MutClass::Structural => 0,
+                    MutClass::Argument => 1,
+                };
+                counts[i] += 1;
+            }
+            let want_i = match want {
+                MutClass::Structural => 0,
+                MutClass::Argument => 1,
+            };
+            let other_i = match other {
+                MutClass::Structural => 0,
+                MutClass::Argument => 1,
+            };
+            assert!(
+                counts[want_i] > counts[other_i] * 3,
+                "at a weight of {weight} the class {want:?} should dominate: {counts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_weight_stays_inside_the_range_a_probability_can_take() {
+        let table = SysTable::load("syscalls.txt").expect("table");
+        let kb = OpKb::load("operators.txt").expect("knowledge base");
+        let mut m = SysMutator::new(table, 96, None, kb);
+        m.set_structural_weight(2.0);
+        assert_eq!(m.structural_weight(), 0.95);
+        m.set_structural_weight(-1.0);
+        assert_eq!(m.structural_weight(), 0.05);
+    }
 
     #[test]
     fn insertion_draws_the_reviewed_fallocate_modes() {

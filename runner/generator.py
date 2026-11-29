@@ -39,14 +39,19 @@ from oracle.program import (Arg, Program, Syscall, LONG, STRING, PUCHAR,
 # --- mutation weights --------------------------------------------------------
 # Not tuned by search, argued from what each class is worth:
 
-# Sequence structure. Add is the largest single class because Hydra's whole
-# finding rate scales with sequence length, and most added ops are wasted --
-# a program that runs 20 syscalls deep reaches far more kernel code than one
-# that runs 8. Delete matters more than its share suggests: a program whose
-# ops are all no-ops on the image as it stands keeps bouncing off EBADF and
-# never reaches anything, so shortening to the ops that matter is how a seed
-# gets *sharper* rather than longer.
-W_ADD, W_DELETE, W_SPLIT = 40, 18, 12
+# Sequence structure. Add reaches deeper -- a program that runs 20 syscalls
+# deep reaches far more kernel code than one that runs 8 -- but add and
+# delete have to be *balanced per call*, not per operator, or the length
+# drifts upward every generation until it pins at MAX_SYSCALLS. Hydra's
+# mutator drops each inherited op with 10% probability and appends 2-6, so
+# its expected length change is -0.1n + 4 and the lineage settles around
+# n ~ 40 without any minimization. We do the same with a smaller target:
+# one add appends 1-6 calls, one delete removes 15% of the program (at
+# least one), and the two classes have equal weight. Measured with the real
+# mutator (#74): a lineage from 8 calls reached the 96 ceiling by
+# generation 5 under the old weights; under these it settles around 27
+# with p90 ~ 41 and never reaches the ceiling.
+W_ADD, W_DELETE, W_SPLIT = 24, 24, 12
 
 # Duplicate and reorder are cheap ways to get a different interleaving of the
 # same operations. Reorder in particular is the only operator that can produce
@@ -72,6 +77,9 @@ W_ROLE = 12
 # variable, so a program with hundreds of distinct path variables costs real
 # guest memory; and the wire format is read into a 256 KB buffer.
 MAX_SYSCALLS = 48
+# Share of the program one delete removes (#74). 0.15 with W_DELETE == W_ADD
+# and add batches of 1-6 gives an equilibrium near 27 calls.
+DELETE_FRACTION = 0.15
 MIN_SYSCALLS = 4
 
 # How often a program that already holds a descriptor opens another one, and
@@ -787,10 +795,12 @@ class Generator:
         pick = rng.choices(["add", "delete", "split", "dup", "reorder"],
                            weights=w)[0]
         if pick == "add":
-            # Hydra appends 2-32 fresh syscalls at once, not one. A single
+            # Hydra appends a small run of fresh syscalls, not one. A single
             # appended op usually cannot be generated (no usable operand) and
-            # a run of them reaches much deeper.
-            n = rng.randint(2, 32)
+            # a run of them reaches much deeper. The run is capped at 6 so
+            # one edit cannot double a 30-call program; the old 2-32 range
+            # was the main source of the upward drift.
+            n = rng.randint(1, 6)
             added = 0
             for _ in range(n * 4):
                 if added >= n or len(p.syscalls) >= MAX_SYSCALLS:
@@ -803,9 +813,14 @@ class Generator:
         if pick == "delete":
             if len(p.syscalls) <= MIN_SYSCALLS:
                 return "delete-skipped"
-            i = rng.randrange(len(p.syscalls))
-            p.syscalls.pop(i)
-            return "delete"
+            # Remove a fraction of the program, not one call: one delete
+            # must be able to undo one add on average, or the length drifts.
+            # Keep at least MIN_SYSCALLS so the child stays a program.
+            k = max(1, round(len(p.syscalls) * DELETE_FRACTION))
+            k = min(k, len(p.syscalls) - MIN_SYSCALLS)
+            for _ in range(k):
+                p.syscalls.pop(rng.randrange(len(p.syscalls)))
+            return f"delete-{k}"
         if pick == "split":
             return self._split(p, rng.randrange(len(p.syscalls)))
         if pick == "dup":
