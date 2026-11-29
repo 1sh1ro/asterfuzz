@@ -97,39 +97,69 @@ def executor_reached_end(console: str) -> bool:
     return "[SXEND]" in console
 
 
+# `ls -l` columns before the name: type and mode, links, owner, group, size,
+# month, day, then time-or-year. The name is *the rest of the line*, not its
+# last word: a name may contain spaces, and the previous `(\S+)$` cut `a b`
+# down to `b`. Measured: the tree check then claimed both "missing /a b" and
+# "extra /b" for a listing that was correct.
+#
+# A device node's size column is `major, minor`, not one number; a single
+# `(\d+)` did not match the line at all, so a char device such as
+# `/lost+found/-` disappeared from the listing and was reported as missing.
+_LS_LINE = re.compile(
+    r"([-bcdlps])([rwxstST-]{9})\s+\d+\s+(\S+)\s+(\S+)\s+(\d+(?:,\s*\d+)?)\s+"
+    r"\S+\s+\d+\s+(?:\d{1,2}:\d{2}|\d{4})(?:\s(.*))?$")
+
+
 def parse_ls(console: str, begin: str = "[LS_START]",
              end: str = "[LS_END]") -> dict:
-    """Parse `ls -laR` between two markers into {path: (type, size)}."""
+    """Parse `ls -laR` between two markers into {path: {type, size}}."""
     out = {}
     if begin not in console:
         return out
     body = console.split(begin, 1)[1].split(end, 1)[0]
     cwd = "/"
     for line in body.splitlines():
-        line = line.rstrip()
-        if line.endswith(":"):
-            d = line[:-1].strip()
-            if d in ("/mnt", "/mnt/"):
-                cwd = "/"
-            elif d.startswith("/mnt/"):
-                cwd = "/" + d[len("/mnt/"):].strip("/")
-            else:
-                cwd = "/"
-            continue
-        if " -> " in line:
-            line = line.split(" -> ", 1)[0]
-        m = re.match(
-            r"([-bcdlps])([rwxstST-]{9})\s+\d+\s+(\S+)\s+(\S+)\s+(\d+)\s+.*?\s(\S+)$",
-            line)
+        # Only the carriage return is not part of the name: trailing spaces
+        # are, and `rstrip()` here turned a file named " " into a line whose
+        # name could not be recovered.
+        line = line.rstrip("\r")
+        m = _LS_LINE.match(line)
         if not m:
+            # A directory header, not an entry. Tested after the entry
+            # pattern, because a file whose name ends with ':' would
+            # otherwise be taken for a header and silently change the
+            # current directory.
+            if line.endswith(":"):
+                d = line[:-1].strip()
+                if d in ("/mnt", "/mnt/"):
+                    cwd = "/"
+                elif d.startswith("/mnt/"):
+                    cwd = "/" + d[len("/mnt/"):].strip("/")
+                else:
+                    cwd = "/"
             continue
         typ, modes, uid, gid, size, name = m.groups()
-        size = int(size)
+        size = int(size.split(",")[0])
+        name = (name or "").strip()
+        if typ == "l" and " -> " in name:
+            name = name.split(" -> ", 1)[0]
         if name in (".", ".."):
+            continue
+        if not name:
+            # Busybox prints `?` for a byte it cannot print, and a name made
+            # only of spaces is indistinguishable from the column padding.
+            # Such a line has no recoverable name. Skipping it is right: the
+            # tree check drops a path whose name the listing cannot
+            # represent, so reporting nothing here keeps the two halves in
+            # step instead of manufacturing a finding against a listing
+            # that was correct.
             continue
         # The full set, not just the three shapes the seed image is built from:
         # a fifo shows up as "p" and a device as "c"/"b", and a parser that
         # does not know those letters returns the raw character as the type.
+        # The tree comparison would then read the node as a mismatch, or fail
+        # to match it and report the guest's own file as "extra".
         tmap = {"-": "file", "d": "dir", "l": "symlink", "p": "fifo",
                 "c": "chr", "b": "blk", "s": "sock"}
         out[(cwd.rstrip("/") + "/" + name).replace("//", "/")] = {
