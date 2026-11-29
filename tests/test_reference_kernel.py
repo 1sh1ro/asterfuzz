@@ -15,7 +15,9 @@ So the tables are pinned down here, along with the two translations that
 depend on them: a call the kernel does not have under the program's name,
 and a path that is not a path.
 """
+import os
 import sys
+import tempfile
 
 sys.path.insert(0, ".")
 
@@ -72,9 +74,11 @@ def test_every_call_the_programs_use_has_a_linux_number():
 def test_every_call_the_programs_use_is_reachable_in_lkl():
     # LKL is a 2.6-era kernel: some of the calls the programs use have no
     # number there. Those have to be either numbered or aliased onto a
-    # call that exists, or the replay silently drops them.
+    # call that exists, or skipped on purpose, or the replay silently
+    # drops them.
     for name in S.NR:
-        assert name in LKL_NR or name in LKL_ALIAS, name
+        assert (name in LKL_NR or name in LKL_ALIAS
+                or name in SKIP_CALLS), name
 
 
 def test_the_calls_lkl_folded_into_their_at_forms_are_aliased():
@@ -106,6 +110,140 @@ def test_the_aliases_rearrange_the_arguments():
     assert rearrange(["p", 1000, 0]) == [AT_FDCWD, "p", 1000, 0, 0]
     name, rearrange = LKL_ALIAS["stat"]
     assert rearrange(["p", "b"]) == [AT_FDCWD, "p", "b", 0]
+
+
+
+def test_the_lkl_numbers_are_the_kernel_header_s_numbers():
+    # A number that is off by one does not fail: it reaches a *different*
+    # call, and the answer is a plausible errno for the wrong question.
+    # Two were off -- `llistxattr` had `fgetxattr`'s number and
+    # `lremovexattr` had `fsetxattr`'s -- and both looked like a kernel
+    # that disagreed with the model about an extended attribute.
+    #
+    # These are the numbers in LKL's own header,
+    # `tools/lkl/include/lkl/asm-generic/unistd.h`.
+    header = {
+        "setxattr": 5, "lsetxattr": 6, "fsetxattr": 7,
+        "getxattr": 8, "lgetxattr": 9, "fgetxattr": 10,
+        "listxattr": 11, "llistxattr": 12, "flistxattr": 13,
+        "removexattr": 14, "lremovexattr": 15, "fremovexattr": 16,
+        "getcwd": 17, "mknodat": 33, "mkdirat": 34, "unlinkat": 35,
+        "symlinkat": 36, "linkat": 37, "renameat": 38,
+        "fallocate": 47, "faccessat": 48, "chdir": 49, "fchdir": 50,
+        "fchmod": 52, "fchmodat": 53, "fchownat": 54, "fchown": 55,
+        "openat": 56, "close": 57, "getdents64": 61, "read": 63,
+        "write": 64, "readv": 65, "writev": 66, "pread64": 67,
+        "pwrite64": 68, "readlinkat": 78, "sync": 81, "fsync": 82,
+        "fdatasync": 83,
+    }
+    for name, nr in header.items():
+        assert LKL_NR.get(name) == nr, name
+
+
+def test_the_two_kernels_number_the_same_call_differently():
+    # `openat` is 257 on x86-64 and 56 in the asm-generic table, and
+    # `read` is 0 and 63. A call issued under the other kernel's number
+    # reaches a different call.
+    assert LINUX_NR["openat"] == 257
+    assert LKL_NR["openat"] == 56
+    assert LINUX_NR["read"] == 0
+    assert LKL_NR["read"] == 63
+    assert LINUX_NR["close"] == 3
+    assert LKL_NR["close"] == 57
+
+def test_a_aliased_call_is_looked_up_under_its_new_name():
+    # The lookup of the syscall number has to happen *after* the alias is
+    # applied. Looked up before, `chown` has no number in the asm-generic
+    # table at all, so the call is dropped as "no-syscall-number" and the
+    # finding it belongs to is never checked -- which looks exactly like a
+    # clean bill of health.
+    #
+    # The order is invisible in the tables, so it is pinned here: the
+    # kernel is asked to translate first, and only then for the number.
+    #
+    # The replay runs in a child process, so the recording has to happen
+    # there and come back over a file.
+    asked = os.path.join(tempfile.mkdtemp(), "asked")
+
+    class LklLikeKernel(HostKernel):
+        """A kernel that has no `chown` of its own, only an `fchownat`."""
+
+        def translate(self, name, args):
+            with open(asked, "a") as fh:
+                fh.write(name + "\n")
+            if name == "chown":
+                return "fchownat", [AT_FDCWD] + list(args) + [0]
+            return name, args
+
+        def number(self, name):
+            # The asm-generic table: no `chown`, so a lookup under the
+            # program's own name finds nothing.
+            if name == "chown":
+                return None
+            return LKL_NR.get(name)
+
+    prog = Program(buffers=False)
+    prog.variables = [Variable("p", STRING, 3, b"a\x00")]
+    prog.syscalls = [Syscall(S.NR["chown"], "chown",
+                             [Arg(index=0, is_variable=1),
+                              Arg(value=1000), Arg(value=1000)],
+                             ret_index=-1)]
+    r = Replayer(prog, "/tmp", LklLikeKernel())
+    out = r.run()
+    with open(asked) as fh:
+        names = fh.read().split()
+    assert names == ["chown"], names
+    # The call was issued, under its new name, so it is not dropped.
+    assert out[0][2] != "no-syscall-number", out
+
+
+def test_a_minus_one_leaves_only_that_one_id_alone():
+    # `setresuid(-1, 448, 4095)` leaves the *real* uid at root and drops
+    # only the effective and the saved one. Treating the `-1` as "the
+    # whole call does nothing" leaves the process as root, and every
+    # permission check after it is then answered for root while the guest
+    # is running as somebody else -- which is how a `unlinkat` of a file
+    # the caller owns came back EACCES from Linux and EACCES from the
+    # model for two different reasons.
+    #
+    # The call is recorded rather than made: `os.setresuid` does not exist
+    # off Linux, and the point is what the replay asks the OS for, not
+    # what the OS does with it.
+    asked = []
+    real = {n: getattr(os, n, None) for n in ("setresuid", "setresgid", "setgroups")}
+    try:
+        os.setresuid = lambda *a: asked.append(("uid",) + a)
+        os.setresgid = lambda *a: asked.append(("gid",) + a)
+        os.setgroups = lambda *a: asked.append(("groups",) + a)
+        HostKernel().set_credentials(-1, 448, 4095, 0, 0, 0)
+    finally:
+        for n, f in real.items():
+            if f is not None:
+                setattr(os, n, f)
+    # The uid call is made, with the `-1` passed through: the OS leaves
+    # that one field alone on its own.
+    assert ("uid", -1, 448, 4095) in asked, asked
+
+
+def test_every_call_that_takes_a_path_is_marked_as_one():
+    # A call whose path argument is not marked is handed the number the
+    # program put there, and the kernel looks up a descriptor instead of
+    # a name. On the host that answers about the wrong thing; LKL's
+    # kernel dereferences the number and the replay dies on a signal.
+    # The table comes from the project's own syscall specs, so it says
+    # the same thing the model does.
+    path_calls = ["chdir", "link", "truncate"]
+    for name in path_calls:
+        assert name in S.NR, name
+        assert name in PATH_ARGS, name
+    assert PATH_ARGS["truncate"] == (0,)
+    assert PATH_ARGS["chdir"] == (0,)
+    assert PATH_ARGS["link"] == (0, 1)
+    # `ftruncate` takes a descriptor, not a path.
+    assert "ftruncate" not in PATH_ARGS
+    # The uid of a `chown` and the buffer of a `listxattr` are not paths.
+    assert PATH_ARGS["chown"] == (0,)
+    assert PATH_ARGS["listxattr"] == (0,)
 
 
 def test_the_path_arguments_are_the_ones_the_kernel_resolves():

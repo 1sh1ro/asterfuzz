@@ -101,6 +101,12 @@ def remove_tree(root):
     after the tree is built. So the second rebuild finds a directory it
     cannot write in, and `rmtree` fails on it. The permissions are opened
     up first.
+
+    The *contents* go, not the root itself. The replay's working
+    directory is the root, and a directory that is deleted under a
+    process leaves that process with a working directory that does not
+    exist -- and the next `chdir` into it fails with ENOENT, which looks
+    like a missing tree rather than what it is.
     """
     for dirpath, dirnames, filenames in os.walk(root, topdown=False):
         for name in dirnames + filenames:
@@ -114,7 +120,15 @@ def remove_tree(root):
             os.chmod(dirpath, 0o700)
         except OSError:
             continue
-    shutil.rmtree(root, ignore_errors=True)
+    for name in os.listdir(root) if os.path.isdir(root) else []:
+        path = os.path.join(root, name)
+        try:
+            if os.path.islink(path) or os.path.isfile(path):
+                os.unlink(path)
+            else:
+                shutil.rmtree(path, ignore_errors=True)
+        except OSError:
+            continue
 
 
 def materialise_seed(seed_img, root):

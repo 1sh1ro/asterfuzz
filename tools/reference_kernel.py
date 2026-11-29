@@ -39,6 +39,11 @@ from oracle.program import LONG, PUCHAR, PVOID, STRING
 # The "relative to the working directory" descriptor.
 AT_FDCWD = -100
 
+# The size of the page the guest backs a buffer variable with. The replay
+# uses the same, so a kernel that writes as much as the call's size
+# argument says writes into the page rather than past the end of it.
+PAGE_SIZE = 4096
+
 # The Linux x86-64 numbers for the calls the programs use. A name that is
 # missing is reported as "skipped" rather than issued under the wrong
 # number, which is the failure mode this tool exists to avoid.
@@ -81,32 +86,40 @@ LINUX_NR = {
 }
 
 # The same calls, numbered the asm-generic way. LKL is a Linux kernel port
+# to a different architecture, and its numbers come from
+# `tools/lkl/include/lkl/asm-generic/unistd.h`.
+#
+# The table is checked against that header, because a number that is off
+# by one does not fail: it reaches a *different* call, and the answer is
+# a plausible errno for the wrong question. Two were off --
+# `llistxattr` was `fgetxattr`'s number and `lremovexattr` was
+# `fsetxattr`'s -- and both looked like a kernel that disagreed with
+# the model about an extended attribute.
 LKL_NR = {
     "read": 63, "write": 64, "close": 57, "lseek": 62, "ftruncate": 46,
     "truncate": 45, "fallocate": 47, "fsync": 82, "fdatasync": 83,
     "getcwd": 17, "chdir": 49, "fchdir": 50,
     "getxattr": 8, "setxattr": 5, "removexattr": 14, "listxattr": 11,
-    "lgetxattr": 9, "lsetxattr": 6, "lremovexattr": 7, "llistxattr": 10,
-    "utimensat": 88, "utimes": 79,
+    "lgetxattr": 9, "lsetxattr": 6, "lremovexattr": 15, "llistxattr": 12,
+    "utimensat": 88,
     "mkdirat": 34, "mknodat": 33, "unlinkat": 35, "renameat": 38,
     "linkat": 37, "symlinkat": 36, "readlinkat": 78,
     "fchmodat": 53, "fchownat": 54, "fchown": 55,
     "openat": 56, "fstatat": 79, "fstat": 80, "statx": 291,
-    "access": 21, "faccessat": 48,
-    "dup": 23, "dup2": 24, "fcntl": 25, "ioctl": 29, "flock": 32,
+    "faccessat": 48, "faccessat2": 439,
+    "dup": 23, "dup3": 24, "fcntl": 25, "ioctl": 29, "flock": 32,
     "getuid": 174, "geteuid": 175, "getgid": 176, "getegid": 177,
     "setuid": 146, "setgid": 144, "setreuid": 145, "setregid": 143,
     "setresuid": 147, "getresuid": 148, "setresgid": 149,
     "getresgid": 150,
     "readv": 65, "writev": 66, "pread64": 67, "pwrite64": 68,
-    "getdents64": 61, "dup3": 24, "fchmod": 52,
+    "getdents64": 61, "fchmod": 52,
     "fgetxattr": 10, "fsetxattr": 7, "fremovexattr": 16, "flistxattr": 13,
-    "statfs": 43, "fstatfs": 44, "fadvise64": 223,
-    "inotify_init": 26, "inotify_init1": 26, "inotify_add_watch": 27,
+    "statfs": 43, "fadvise64": 223,
+    "inotify_init1": 26, "inotify_add_watch": 27,
     "inotify_rm_watch": 28, "ioprio_get": 31,
     "renameat2": 276, "move_mount": 429, "close_range": 436,
-    "faccessat2": 439,
-    "sendfile": 71, "sync": 81, "syncfs": 267, "listmount": 458,
+    "sendfile": 71, "sync": 81, "syncfs": 267,
     "preadv2": 286, "pwritev2": 287,
 }
 
@@ -135,7 +148,16 @@ LKL_ALIAS = {
     "open": ("openat", lambda a: [AT_FDCWD, a[0], a[1], a[2]]),
     "creat": ("openat", lambda a: [AT_FDCWD, a[0],
                                   0o100 | 0o200 | 0o1000, a[1]]),
-    "utime": ("utimes", lambda a: [a[0], None]),
+    # The calls LKL's kernel has no number for at all, asked as the ones
+    # it does have. `access` became `faccessat` with AT_FDCWD, `utimes`
+    # became `utimensat` with no times, `dup2` became `dup3` with the
+    # close-on-exec flag off, and `inotify_init` became `inotify_init1`.
+    "access": ("faccessat", lambda a: [AT_FDCWD, a[0], a[1]]),
+    "utime": ("utimensat", lambda a: [AT_FDCWD, a[0], None, 0]),
+    "utimes": ("utimensat", lambda a: [AT_FDCWD, a[0], None, 0]),
+    "dup2": ("dup3", lambda a: [a[0], a[1], 0]),
+    "inotify_init": ("inotify_init1", lambda a: [0]),
+    "fstatfs": ("statfs", lambda a: [a[0], a[1]]),
     # The calls a 2.6-era kernel does not have, expressed with the ones it
     # does where there is an equivalent. The vector forms have no
     # equivalent of their own: the old kernel has no `preadv`, so they
@@ -151,29 +173,74 @@ NR_TO_NAME = {v: k for k, v in S.NR.items()}
 
 # Which argument of which call is a path. The kernel cannot resolve a path
 # passed as an integer, so those arguments are pointed at real files.
-PATH_ARGS = {
-    "openat": (1,), "open": (0,), "creat": (0,),
-    "mkdirat": (1,), "mkdir": (0,), "mknodat": (1,), "mknod": (0,),
-    "unlinkat": (1,), "unlink": (0,), "rmdir": (0,),
-    "renameat": (1, 3), "renameat2": (1, 3), "rename": (1, 2),
-    "linkat": (1, 3), "symlinkat": (1, 3), "readlinkat": (1,),
-    "readlink": (0,), "symlink": (0, 1),
-    "fchmodat": (1,), "fchmodat2": (1,), "chmod": (0,),
-    "fchownat": (1,), "chown": (0, 1), "lchown": (0, 1),
-    "utimensat": (1,), "utimes": (0,), "utime": (0,),
-    "stat": (0,), "lstat": (0,), "fstatat": (1,),
-    "access": (0,), "faccessat": (1,), "faccessat2": (1,),
-    "statfs": (0,), "statx": (1,),
-    "getxattr": (0, 1), "lgetxattr": (0, 1),
-    "setxattr": (0, 1), "lsetxattr": (0, 1),
-    "removexattr": (0, 1), "lremovexattr": (0, 1),
-    "listxattr": (0, 1), "llistxattr": (0, 1),
-}
-# (path index, xattr name index)
-XATTR_NAME_IDX = {
-    "getxattr": 1, "lgetxattr": 1, "setxattr": 1, "lsetxattr": 1,
-    "removexattr": 1, "lremovexattr": 1,
-}
+#
+# The table is derived from the project's own syscall specs rather than
+# written out here. A hand-written copy of it was wrong: it marked the
+# *uid* of a `chown` and the *buffer* of a `listxattr` as paths, so the
+# kernel was handed a path where a number belonged, and it answered
+# about the wrong thing. The specs already say which argument is a path,
+# which is a name, and which is a buffer.
+PATH_KINDS = ("PATH", "PATH_EXIST", "PATH_NEW")
+
+
+def _paths_from_specs():
+    paths = {}
+    xnames = {}
+    for name, spec in S.SYSCALLS.items():
+        p = tuple(i for i, a in enumerate(spec.args) if a.kind in PATH_KINDS)
+        if p:
+            paths[name] = p
+        x = [i for i, a in enumerate(spec.args) if a.kind == "XATTR_NAME"]
+        if x:
+            xnames[name] = x[0]
+    return paths, xnames
+
+
+PATH_ARGS, XATTR_NAME_IDX = _paths_from_specs()
+
+# The calls the specs do not cover, because the oracle's model does not
+# model them either. Their path argument is known from the kernel's own
+# manual.
+PATH_ARGS.update({
+    "chdir": (0,), "utime": (0,), "utimes": (0,),
+    "stat": (0,), "lstat": (0,),
+})
+
+
+def _buffer_sizes_from_specs():
+    """Which argument is a buffer, and which argument says how long it is.
+
+    The kernel writes into the buffer as much as the length argument
+    says, and the length is a separate number that the program may have
+    made up: a `listxattr` whose length argument is another variable's
+    address says "write four billion bytes", and the kernel tries.
+    """
+    pairs = {}
+    for name, spec in S.SYSCALLS.items():
+        kinds = [a.kind for a in spec.args]
+        for i, k in enumerate(kinds):
+            if k != "BUF":
+                continue
+            if i + 1 < len(kinds) and kinds[i + 1] == "LEN":
+                pairs.setdefault(name, []).append((i, i + 1))
+    return pairs
+
+
+BUFFER_SIZE_ARGS = _buffer_sizes_from_specs()
+
+
+
+def _buffer_args_from_specs():
+    """Which argument of which call the kernel writes into."""
+    bufs = {}
+    for name, spec in S.SYSCALLS.items():
+        idx = tuple(i for i, a in enumerate(spec.args) if a.kind == "BUF")
+        if idx:
+            bufs[name] = idx
+    return bufs
+
+
+BUFFER_ARGS = _buffer_args_from_specs()
 
 # Calls that can block forever, replace the process, or need a peer. They are
 # reported as "skipped" rather than issued. Everything else runs: the paths
@@ -182,7 +249,12 @@ XATTR_NAME_IDX = {
 SKIP_CALLS = {"read", "readv", "pread64", "recvfrom", "recvmsg", "accept",
                "pselect6", "ppoll", "nanosleep", "wait4", "execve",
                "clone", "fork", "socket", "connect", "bind", "listen",
-               "sendto", "sendmsg", "shutdown"}
+               "sendto", "sendmsg", "shutdown",
+               # The calls that list the running kernel's mounts and its
+               # filesystems. The answer is about the machine the replay
+               # runs on, not about the filesystem under test, and LKL's
+               # kernel has no number for them at all.
+               "listmount", "statfs", "fstatfs"}
 
 # The errno names a kernel developer would recognise. `errno.errorcode` is
 # the running platform's table, and it disagrees with Linux: number 95 is
@@ -203,6 +275,70 @@ def errname(e):
     """The Linux name for an errno."""
     return LINUX_ERRNO.get(e, "E%d" % e)
 
+
+
+def fork_session(spawn, body, what="the replay"):
+    """Run `body(kernel)` in a child process, over a fresh kernel.
+
+    The child's answers come back as text -- the name, the errno and the
+    note of each call -- because a pointer cannot cross the pipe and the
+    replay is about the answers, not the buffers.
+
+    The child is a separate process for a reason that has nothing to do
+    with LKL: a process that has dropped its privileges cannot get them
+    back. Linux's rule is that the saved uid is what makes the drop
+    irreversible, and a program that calls `setresuid` gives the saved
+    uid away. So a replay that ran in this process could not go back to
+    root for the next program, and the next program's answers would be
+    about a caller who is not the one the guest's program was.
+
+    The host's kernel answers this the same way LKL's does -- it is the
+    same rule -- so both backends replay in a child.
+    """
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        try:
+            kernel = spawn()
+            out = body(kernel)
+            payload = "".join(
+                "%s\t%s\t%s\n" % (n, "" if e is None else e, nt or "")
+                for (n, e, nt) in out)
+            os.write(w, payload.encode())
+        except BaseException as exc:
+            os.write(w, ("!%s\n" % exc).encode())
+        finally:
+            os.close(w)
+            os._exit(0)
+    os.close(w)
+    data = b""
+    while True:
+        chunk = os.read(r, 65536)
+        if not chunk:
+            break
+        data += chunk
+    os.close(r)
+    _, status = os.waitpid(pid, 0)
+    if os.WIFSIGNALED(status):
+        # The child died on a signal: the kernel dereferenced something
+        # it should not have. Its answers are missing, and a missing
+        # answer that is not reported is a finding that looks like it
+        # was never checked.
+        raise RuntimeError("%s died on signal %d" % (what, os.WTERMSIG(status)))
+    if os.WIFEXITED(status) and os.WEXITSTATUS(status) != 0:
+        raise RuntimeError("%s exited with status %d"
+                           % (what, os.WEXITSTATUS(status)))
+    out = []
+    for line in data.decode("utf-8", "replace").splitlines():
+        if line.startswith("!"):
+            raise RuntimeError(line[1:])
+        parts = line.split("\t")
+        name = parts[0]
+        e = int(parts[1]) if len(parts) > 1 and parts[1] else None
+        note = parts[2] if len(parts) > 2 and parts[2] else None
+        out.append((name, e, note))
+    return out
 
 class Replayer:
     """Replays a program on a reference kernel.
@@ -297,6 +433,16 @@ class Replayer:
                 return self.prog.variables[idx].size
         return 0
 
+    def _buffer_limit(self, name, arg_index):
+        """The most bytes the kernel may write for this length argument.
+
+        None when the argument does not describe a buffer.
+        """
+        for buf, length in BUFFER_SIZE_ARGS.get(name, ()):
+            if length == arg_index:
+                return PAGE_SIZE
+        return None
+
     def as_int(self, val):
         if val is None:
             return 0
@@ -330,11 +476,20 @@ class Replayer:
         return ctypes.addressof(buf)
 
     def as_buffer(self, val, size):
-        """A real pointer to the program's buffer bytes."""
+        """A real pointer to the program's buffer bytes.
+
+        The allocation is a page, like the one the guest backs the
+        variable with. The kernel writes into the buffer as much as the
+        call's *size* argument says, and that argument is a separate
+        number the program may have made up: a `listxattr` whose size
+        argument is a buffer's address writes past a buffer sized to the
+        variable's declared length, and LKL's kernel took the process
+        down with it.
+        """
         if not isinstance(val, (bytes, bytearray)):
             val = b""
         data = bytes(val)[:size] if size else bytes(val)
-        buf = ctypes.create_string_buffer(data, max(len(data), 1))
+        buf = ctypes.create_string_buffer(data, max(len(data), PAGE_SIZE))
         self.keepalive.append(buf)
         return ctypes.addressof(buf)
 
@@ -355,8 +510,13 @@ class Replayer:
             # runs in a child process over a fresh kernel. The answers
             # come back as text.
             return self.kernel.fork_session(self._replay)
-        self.reset()
-        return self._replay()
+        # The host's kernel has the same rule: a process that has dropped
+        # its privileges cannot get them back, because the saved uid is
+        # what makes the drop irreversible. So the host replay runs in a
+        # child too, and every program is answered as root -- which is
+        # who the guest's program is.
+        return fork_session(lambda: self.kernel.fresh(self.root),
+                            self._replay, "the host replay")
 
     def _replay(self, kernel=None):
         """The calls, one after another, on this kernel.
@@ -369,8 +529,8 @@ class Replayer:
         The credentials are reset for the same reason: the guest's program
         starts as root every time.
 
-        The kernel is a parameter because LKL's replay runs in a child
-        process over a fresh kernel, while the host's runs here.
+        The kernel is a parameter because the replay runs in a child
+        process, over a kernel the child sets up for itself.
         """
         if kernel is not None:
             self.kernel = kernel
@@ -378,10 +538,6 @@ class Replayer:
         out = []
         for sc in self.prog.syscalls:
             name = NR_TO_NAME.get(sc.nr)
-            nr = self.kernel.number(name)
-            if nr is None:
-                out.append((name, None, "no-syscall-number"))
-                continue
             if name in SKIP_CALLS:
                 out.append((name, None, "skipped"))
                 continue
@@ -414,12 +570,45 @@ class Replayer:
                         break
                     args.append(self.as_int(v))
                     continue
-                if vtype in (PUCHAR, PVOID) and isinstance(v, (bytes, bytearray)):
-                    # A buffer variable is a pointer on the wire. The guest
-                    # backs it with a page; here it is a real allocation, and
-                    # passing the raw integer instead would make every call
-                    # that reads a buffer answer EFAULT.
-                    args.append(self.as_buffer(v, self.var_size(a)))
+                if i in BUFFER_ARGS.get(name, ()):
+                    if vtype in (PUCHAR, PVOID) and isinstance(v, (bytes, bytearray)):
+                        # A buffer variable is a pointer on the wire. The guest
+                        # backs it with a page; here it is a real allocation, and
+                        # passing the raw integer instead would make every call
+                        # that reads a buffer answer EFAULT.
+                        #
+                        # The allocation is a page, like the guest's, because
+                        # the kernel writes into the buffer as much as the
+                        # *size* argument says -- and the size argument is a
+                        # separate number that the program may have made up.
+                        # A buffer sized to the variable's declared length
+                        # was written past, and LKL's kernel took the process
+                        # down with it.
+                        args.append(self.as_buffer(v, self.var_size(a)))
+                        continue
+                    # The buffer is a number, and the program made it zero.
+                    # The kernel writes into it when the call has something
+                    # to write, and a zero address is not somewhere it can
+                    # write. The host answers EFAULT for it; LKL's kernel
+                    # dereferences it and takes the process down, so the
+                    # call is not replayed there -- a crash is not an
+                    # answer.
+                    if not self.kernel.takes_a_bad_path():
+                        args = None
+                        break
+                    args.append(self.as_int(v))
+                    continue
+                # A length argument that describes a buffer is bounded by
+                # the buffer. The program may have put a number there
+                # that has nothing to do with the length -- the address
+                # of another variable, say -- and the kernel then writes
+                # that many bytes into the buffer. The guest backs the
+                # buffer with a page and the write stops there; the
+                # replay has to do the same, or the kernel writes past
+                # the end of it.
+                limit = self._buffer_limit(name, i)
+                if limit is not None:
+                    args.append(min(self.as_int(v), limit))
                     continue
                 args.append(self.as_int(v))
             if args is None:
@@ -605,6 +794,35 @@ class HostKernel:
         # know that it can be rebuilt.
         self.rebuild = rebuild
 
+    def fresh(self, root):
+        """A clean kernel for a child process.
+
+        The host's kernel is the host's kernel: the child uses the same
+        one. What the child needs is a clean one -- the tree rebuilt from
+        the seed, the ids back at root, because the guest's program
+        starts as root every round, and the standard descriptors
+        pointing at the null device rather than at whatever the tool
+        that started the replay had open.
+
+        The descriptors matter: a program that writes to descriptor 0
+        is answered differently depending on what descriptor 0 is. The
+        guest has the null device there, LKL is given the null device
+        too, and the tool that starts the replay has its own standard
+        input -- which is a pipe, and not writable.
+        """
+        self.reset(root)
+        try:
+            null = os.open(os.devnull, os.O_RDWR)
+            for i in range(3):
+                os.dup2(null, i)
+            # The original is closed, so the program's first open gets
+            # descriptor 3 -- which is what the guest gives it.
+            if null > 2:
+                os.close(null)
+        except OSError:
+            pass
+        return self
+
     def number(self, name):
         return self.nr.get(name)
 
@@ -660,7 +878,22 @@ class HostKernel:
         that is perfectly good. The replay chdirs into the root, but the
         kernel still resolves the name against the real path.
         """
-        os.chdir(root)
+        # The root may not exist yet -- the first replay builds it -- and
+        # the process may be *inside* it, which is the case after the
+        # previous replay: the tree is deleted and rebuilt under the
+        # replay's feet, and a process whose working directory has been
+        # deleted cannot chdir back into it.
+        try:
+            os.makedirs(root, exist_ok=True)
+        except OSError:
+            pass
+        try:
+            os.chdir(root)
+        except OSError:
+            # The working directory is gone: the tree is rebuilt under
+            # the replay's feet. Go somewhere that exists and try again.
+            os.chdir("/")
+            os.chdir(root)
         parent = os.path.dirname(root.rstrip("/")) or "/"
         try:
             os.chmod(parent, 0o755)
@@ -673,9 +906,17 @@ class HostKernel:
         The host kernel's permission check reads the process's ids, so the
         drop has to happen here. A `setresuid` does not touch the groups,
         and the group ids are set separately.
+
+        A `-1` means "leave this one alone", and it means that *per id*: a
+        `setresuid(-1, 448, 4095)` leaves the real uid at root and drops
+        only the effective and the saved one. Treating the `-1` as "the
+        whole call does nothing" would leave the process as root, and every
+        permission check after it would be answered for root while the
+        guest was running as somebody else -- which is how a `unlinkat` of
+        a file the caller owns came back EACCES from Linux and EACCES from
+        the model for two different reasons.
         """
-        if ruid != -1:
-            os.setresuid(ruid, euid, suid)
+        os.setresuid(ruid, euid, suid)
         if rgid != -1:
             try:
                 os.setgroups([egid])
@@ -784,8 +1025,10 @@ class LklKernel:
         """
         if self._started:
             return
-        self._setup()
+        # The flag goes up before the setup, because the setup makes
+        # calls into the kernel and a call starts the kernel.
         self._started = True
+        self._setup()
 
     def spawn(self):
         """A fresh kernel over a fresh copy of the seed.
@@ -806,47 +1049,8 @@ class LklKernel:
                          copy=False)
 
     def fork_session(self, body):
-        """Run `body(kernel)` in a child process, over a fresh kernel.
-
-        The child's answers come back as text -- the name, the errno and
-        the note of each call -- because a pointer cannot cross the pipe
-        and the replay is about the answers, not the buffers.
-        """
-        r, w = os.pipe()
-        pid = os.fork()
-        if pid == 0:
-            os.close(r)
-            try:
-                kernel = self.spawn()
-                out = body(kernel)
-                payload = "".join(
-                    "%s\t%s\t%s\n" % (n, "" if e is None else e, nt or "")
-                    for (n, e, nt) in out)
-                os.write(w, payload.encode())
-            except BaseException as exc:
-                os.write(w, ("!%s\n" % exc).encode())
-            finally:
-                os.close(w)
-                os._exit(0)
-        os.close(w)
-        data = b""
-        while True:
-            chunk = os.read(r, 65536)
-            if not chunk:
-                break
-            data += chunk
-        os.close(r)
-        os.waitpid(pid, 0)
-        out = []
-        for line in data.decode("utf-8", "replace").splitlines():
-            if line.startswith("!"):
-                raise RuntimeError(line[1:])
-            parts = line.split("\t")
-            name = parts[0]
-            e = int(parts[1]) if len(parts) > 1 and parts[1] else None
-            note = parts[2] if len(parts) > 2 and parts[2] else None
-            out.append((name, e, note))
-        return out
+        """Run `body(kernel)` in a child process, over a fresh kernel."""
+        return fork_session(self.spawn, body, "the LKL replay")
 
     def _setup(self):
         lib = self.lib
@@ -891,6 +1095,35 @@ class LklKernel:
         if r < 0:
             raise RuntimeError("the mount of %s failed: %d" % (self.work, r))
         self.mnt = mnt.value.decode()
+
+        # LKL's kernel starts with an empty descriptor table, so the
+        # first file a program opens gets descriptor 0. The guest has
+        # the three standard descriptors, so its first open gets 3 --
+        # and the descriptor number is what the program's own variables
+        # hold afterwards. A program that opens a file and then uses
+        # the descriptor as a uid was answered about two different
+        # programs: one where the descriptor was 3 and one where it was
+        # 0.
+        #
+        # The three are opened on a file of LKL's own filesystem, so
+        # nothing a program writes to them is kept and the kernel does
+        # not need a device it may not have.
+        std = self.mnt + "/.lkl-std"
+        devnull = self._cstr(std)
+        made = self.call(self.nr.get("openat"),
+                          [0xFFFFFFFF, devnull, 0o100 | 0o2, 0o600])
+        if made >= 0:
+            # The descriptor the file was made with is closed again, so
+            # the three standard ones are 0, 1 and 2 as they are in
+            # the guest.
+            self.call(self.nr.get("close"), [made])
+        for i in range(3):
+            fd = self.call(self.nr.get("openat"),
+                           [0xFFFFFFFF, devnull, 0o2, 0])
+            if fd != i:
+                # The table is not empty: something already holds the
+                # descriptor, so the count is not what the guest's is.
+                break
 
     def reset(self, root):
         """Put LKL's filesystem and ids back where the guest started.

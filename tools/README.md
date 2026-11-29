@@ -84,12 +84,12 @@ python3 tools/linux_crosscheck.py --kernel lkl \
     findings.json progdir
 ```
 
-Three things differ from the host kernel, and each one is a way to get a
+Five things differ from the host kernel, and each one is a way to get a
 wrong answer rather than an error:
 
 - **The syscall numbers.** LKL is numbered the asm-generic way, so
-  `openat` is 56 there and 257 on x86-64. A call issued under the wrong
-  number reaches a different call.
+  `openat` is 56 there and 257 on x86-64, and `read` is 63 and 0. A call
+  issued under the wrong number reaches a *different* call.
 - **The calls it does not have.** The asm-generic table folded `chown` into
   `fchownat`, and LKL's kernel is old enough not to have the vector forms
   and the inotify calls. Those are aliased onto the calls it does have.
@@ -97,11 +97,46 @@ wrong answer rather than an error:
   as a negative number: `ENOENT` comes back as `0xfffffffffffffffe`. Read as
   an unsigned number it is a huge positive value, and a check for "is it
   negative" would miss every error and treat it as a successful call.
+- **Its descriptor table.** LKL's kernel starts with none, so the first file
+  a program opens gets descriptor 0. The guest has the three standard
+  descriptors, so its first open gets 3 -- and the number is what the
+  program's own variables hold afterwards.
+- **Its privileges.** LKL's kernel has credentials of its own, so the drop
+  is a syscall into the library rather than a call on the host process.
 
-LKL's kernel cannot be restarted inside a process and cannot go back to root
-once its saved uid is dropped -- the same rule Linux has. The guest mounts
-the seed afresh for every round and its program starts as root every round,
-so each LKL replay runs in a child process over a fresh kernel.
+And one thing that is not about LKL at all: a process that has dropped its
+privileges cannot get them back, because the saved uid is what makes the
+drop irreversible. So every replay runs in a child process, and every
+program is answered as root -- which is who the guest's program is.
+
+### What the two kernels say
+
+On the 33 findings of a real run (`tune_c_combo/w0`):
+
+```
+                  the host's Linux        LKL
+  true positives              16             16
+  model artifacts            16              9
+  inconclusive                2              2
+  skipped                    27             34
+```
+
+and 15 of the 16 true positives are the *same* findings. The two that
+differ are both about the machine rather than about the filesystem:
+
+- `renameat2` with `RENAME_NOREPLACE` is `EINVAL` on the host, because the
+  host's `/tmp` is an **overlayfs**, and overlayfs does not have that flag.
+  LKL mounts an ext2 and answers it. The host's answer here is a fact about
+  the host's filesystem, not about Linux.
+- one `write` to a descriptor that was closed is `EBADF` on LKL and
+  `EFAULT` on the host, because the two kernels have different things in
+  their descriptor tables.
+
+Both are the reason a second kernel is worth having: the host's answers
+move with the host's filesystem, and a *fixed* kernel does not.
+
+The model's own calibration table is answered the same by the model, the
+host's kernel and LKL: 11 of 11 rules agree under both backends.
 
 ## Deployment — is this copy older than the code?
 

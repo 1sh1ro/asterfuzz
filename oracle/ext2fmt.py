@@ -30,6 +30,7 @@ INCOMPAT_64BIT = 0x80
 I_MODE = 0x00
 I_UID = 0x02
 I_SIZE = 0x04
+I_GID = 0x18
 I_DTIME = 0x14
 I_LINKS = 0x1A
 I_BLOCK = 0x28
@@ -138,6 +139,20 @@ class Layout:
             return None
         return (off, u16(self.img, off + I_MODE), u16(self.img, off + I_UID),
                 u32(self.img, off + I_SIZE), u16(self.img, off + I_LINKS))
+
+    def inode_gid(self, ino):
+        """The inode's group id, or None.
+
+        The group is a separate word from the owner in the inode, and the
+        permission check needs it: a file in a directory the caller does
+        not own is removed if the caller's group matches the directory's
+        and the directory is group-writable. Reading the owner twice
+        would make every group check compare against the wrong number.
+        """
+        off = self.inode_off(ino)
+        if off is None:
+            return None
+        return u16(self.img, off + I_GID)
 
     def block_ptrs(self, ino):
         """Direct block numbers of an inode, as the on-disk table has them."""
