@@ -41,6 +41,66 @@ use crate::input::SysInput;
 /// inputs come back within one lease period.
 pub const CLAIM_LEASE: Duration = Duration::from_secs(120);
 
+/// How a round's input is judged for *publication* into the shared corpus.
+///
+/// Publication and coverage tracking are different questions, and the
+/// shared map answers only one of them. This enum makes the policy that
+/// answers the other one explicit and measurable, so the two can be
+/// compared instead of argued about.
+///
+/// The policy is about *publication* only. What the worker keeps for its
+/// own mutation is a separate decision and is not affected by any of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishPolicy {
+    /// Publish only what reached something nobody had reached.
+    ///
+    /// This is the rule the shared map was built for. It keeps the shared
+    /// corpus small and free of programs that would find the same features
+    /// again -- and it throws away inputs that are worth running, which is
+    /// what a campaign that re-runs other workers' inputs needs.
+    CampaignNovelty,
+    /// Publish everything the worker kept.
+    ///
+    /// The pre-map behaviour. The shared corpus grows with the duplicate
+    /// programs in it, but nothing is withheld on the strength of a
+    /// coverage judgement.
+    Always,
+    /// Publish what reached something nobody had reached, plus a fixed
+    /// share of the rest.
+    ///
+    /// The middle ground: the shared corpus keeps its shape, and a fixed
+    /// fraction of the inputs that reached nothing new is handed over
+    /// anyway. `ASTERFUZZ_PUBLISH_DIVERSITY` is the fraction, as a
+    /// percentage.
+    CampaignNoveltyPlusDiversity,
+}
+
+impl PublishPolicy {
+    /// Read the policy out of the environment.
+    ///
+    /// `ASTERFUZZ_PUBLISH_POLICY` names it: `campaign` (the default),
+    /// `always`, or `diversity`.
+    pub fn from_env() -> Self {
+        match std::env::var("ASTERFUZZ_PUBLISH_POLICY")
+            .unwrap_or_default()
+            .as_str()
+        {
+            "always" => PublishPolicy::Always,
+            "diversity" => PublishPolicy::CampaignNoveltyPlusDiversity,
+            _ => PublishPolicy::CampaignNovelty,
+        }
+    }
+}
+
+/// The share of the non-novel inputs that are published anyway, as a
+/// percentage.
+pub fn publish_diversity_percent() -> u64 {
+    std::env::var("ASTERFUZZ_PUBLISH_DIVERSITY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
 pub struct SharedCorpus {
     /// The directory the workers exchange inputs through.
     dir: PathBuf,
@@ -56,6 +116,67 @@ pub struct SharedCorpus {
     publish: bool,
     /// This worker's tag, which makes its claim names unique.
     tag: String,
+    /// How many times a taken input was one this worker had already taken
+    /// before.
+    ///
+    /// The claim expires, so a worker that runs long enough takes the same
+    /// input again. That is the repeated-take rate: the share of the
+    /// campaign's shared-corpus draws that were re-runs of an input the
+    /// worker had already executed. A high rate means the shared corpus is
+    /// small and being drawn over, not that it is being explored.
+    retaken_count: u64,
+    /// How many inputs the other workers had already taken when this
+    /// worker took one.
+    ///
+    /// The inputs another worker has taken are the ones it is running right
+    /// now. Taking one of those is the cross-worker overlap: two workers
+    /// spending the same boot on the same program.
+    contended_count: u64,
+    /// The claims this worker has seen, and the workers that own them.
+    ///
+    /// A claim file is named `<stem>.claim.<tag>`; the tag says which
+    /// worker holds it. The map is what lets a worker tell "nobody has this
+    /// one" from "worker 2 is running this one right now".
+    claims: HashMap<u64, String>,
+}
+
+/// What the run measured about the shared corpus.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SharedStats {
+    /// How many inputs this worker published.
+    pub published: u64,
+    /// How many inputs this worker took.
+    pub taken: u64,
+    /// How many of the taken inputs this worker had already taken before.
+    pub retaken: u64,
+    /// How many of the taken inputs another worker was holding a claim on.
+    pub contended: u64,
+    /// How many rounds reached a feature nobody in the campaign had reached.
+    pub campaign_novel: u64,
+    /// How many rounds the policy withheld from publication.
+    pub publish_suppressed: u64,
+    /// How many rounds the policy published anyway.
+    pub publish_allowed: u64,
+}
+
+impl SharedStats {
+    /// The share of the takes that were re-runs of an input this worker had
+    /// already executed.
+    pub fn retake_rate(&self) -> f64 {
+        if self.taken == 0 {
+            return 0.0;
+        }
+        self.retaken as f64 / self.taken as f64
+    }
+
+    /// The share of the takes that were inputs another worker was running
+    /// at the same time.
+    pub fn contention_rate(&self) -> f64 {
+        if self.taken == 0 {
+            return 0.0;
+        }
+        self.contended as f64 / self.taken as f64
+    }
 }
 
 impl SharedCorpus {
@@ -74,6 +195,9 @@ impl SharedCorpus {
             taken_count: 0,
             publish,
             tag: tag.to_string(),
+            retaken_count: 0,
+            contended_count: 0,
+            claims: HashMap::new(),
         })
     }
 
@@ -87,13 +211,33 @@ impl SharedCorpus {
         self.publish
     }
 
-    /// Put an input into the shared directory.
+    /// What this worker measured about the shared corpus.
+    pub fn stats(&self) -> SharedStats {
+        SharedStats {
+            published: self.published_count,
+            taken: self.taken_count,
+            retaken: self.retaken_count,
+            contended: self.contended_count,
+            campaign_novel: 0,
+            publish_suppressed: 0,
+            publish_allowed: 0,
+        }
+    }
+
+    /// Put an input into the shared directory, with the features it reached.
     ///
     /// The file is named after the input's key, so two workers publishing
     /// the same input write the same name and there is only one copy. The
     /// write goes to a temporary name first and is renamed into place, so a
     /// reader never sees a half-written program.
-    pub fn publish(&mut self, input: &SysInput) -> bool {
+    ///
+    /// The features travel with the program because they are what makes
+    /// the *choice* of which input to run next a scheduling decision rather
+    /// than a queue walk: an input that reached rare code is worth another
+    /// worker's boot, and the rarity is only known from the features it
+    /// reached. Writing them next to the program means a worker that takes
+    /// an input can score it without asking anybody.
+    pub fn publish(&mut self, input: &SysInput, feats: &HashSet<u64>) -> bool {
         if !self.publish {
             return false;
         }
@@ -121,6 +265,20 @@ impl SharedCorpus {
             self.published.remove(&key);
             return false;
         }
+        // The features, next to the program. The write is atomic in the
+        // same way: a temporary name, then a rename. A reader that sees
+        // the program sees the features too, or sees neither.
+        let mut body = String::with_capacity(feats.len() * 17);
+        for f in feats.iter() {
+            body.push_str(&format!("{f:016x}\n"));
+        }
+        let feats_tmp = self.dir.join(format!(".{key:016x}.feats.tmp{}", self.tag));
+        let feats_path = self.dir.join(format!("{key:016x}.feats"));
+        if std::fs::write(&feats_tmp, body).is_ok() {
+            let _ = std::fs::rename(&feats_tmp, &feats_path);
+        } else {
+            let _ = std::fs::remove_file(&feats_tmp);
+        }
         self.published_count += 1;
         true
     }
@@ -134,7 +292,28 @@ impl SharedCorpus {
     /// incrementally: the directory is small (one file per kept input), and
     /// a listing that is slightly stale costs a duplicate rather than a
     /// lost input.
-    pub fn take(&mut self) -> Option<SysInput> {
+    ///
+    /// `counts` is the campaign's feature histogram, when the shared map is
+    /// on. It is what makes the choice of which input to run next a
+    /// *scheduling* decision rather than a queue walk: an input that
+    /// reached code only one worker has reached is worth more of the
+    /// campaign's boots than one that reached code everybody has already
+    /// reached. With no map, the oldest input is taken, which is the
+    /// behaviour the engine has always had.
+    pub fn take(&mut self, counts: Option<&HashMap<u64, u32>>) -> Option<SysInput> {
+        self.take_rarest(counts).map(|(i, _)| i)
+    }
+
+    /// Take one input from the shared directory, together with the features
+    /// it reached.
+    ///
+    /// The features come back with the input for two reasons: the caller
+    /// can record what the shared corpus is actually reaching, and the
+    /// input can be scored again later without re-reading the file.
+    pub fn take_rarest(
+        &mut self,
+        counts: Option<&HashMap<u64, u32>>,
+    ) -> Option<(SysInput, HashSet<u64>)> {
         self.reclaim_expired(SystemTime::now());
         let mut entries: Vec<(SystemTime, PathBuf)> = Vec::new();
         let rd = match std::fs::read_dir(&self.dir) {
@@ -162,43 +341,139 @@ impl SharedCorpus {
             entries.push((mtime, path));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
-        for (_, path) in entries {
+        // Score every candidate and take the best one. The score is the
+        // share of the input's features that only one worker has reached:
+        // the rarer the code it reached, the more it is worth another
+        // worker's boot. Ties go to the oldest, which is the queue walk.
+        let mut best: Option<(f64, SystemTime, PathBuf, HashSet<u64>)> = None;
+        for (mtime, path) in entries {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let Ok(key) = u64::from_str_radix(stem, 16) else {
-                continue;
+            let feats = read_features(&self.dir.join(format!("{stem}.feats")));
+            let score = match counts {
+                Some(c) => rarity_score(&feats, c),
+                None => 0.0,
             };
-            // Claim the file before reading it. Two workers scanning at the
-            // same time would otherwise both read the same program and both
-            // mutate it, which is exactly the duplicated work the shared
-            // corpus is supposed to avoid. Renaming the file to a name only
-            // this worker uses is the claim: exactly one worker wins the
-            // rename, the others see it fail and move on.
-            let claim = self.dir.join(format!("{stem}.claim.{}", self.tag));
-            if std::fs::rename(&path, &claim).is_err() {
-                // Someone else claimed it first.
-                continue;
+            let better = match &best {
+                None => true,
+                Some((bs, bm, _, _)) => score > *bs || (score == *bs && mtime < *bm),
+            };
+            if better {
+                best = Some((score, mtime, path, feats));
             }
-            let input = match SysInput::from_file(&claim) {
-                Ok(i) => i,
-                Err(_) => {
-                    // A file that does not parse is not an input; drop it
-                    // rather than retrying it on every scan.
-                    self.taken.insert(key);
-                    let _ = std::fs::remove_file(&claim);
-                    continue;
-                }
-            };
-            self.taken.insert(key);
-            self.taken_count += 1;
-            // The claimed file is kept: it is the only copy, and a worker
-            // that dies must not take the input with it. The claim expires
-            // and another worker picks it up.
-            return Some(input);
         }
-        None
+        let (_score, _mtime, path, feats) = best?;
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            return None;
+        };
+        let Ok(key) = u64::from_str_radix(stem, 16) else {
+            return None;
+        };
+        // Is another worker running this input right now? The check is made
+        // before the claim, so the worker's own claim is never counted
+        // against it.
+        let contended = self.claimed_by_others(key);
+        // Claim the file before reading it. Two workers scanning at the
+        // same time would otherwise both read the same program and both
+        // mutate it, which is exactly the duplicated work the shared
+        // corpus is supposed to avoid. Renaming the file to a name only
+        // this worker uses is the claim: exactly one worker wins the
+        // rename, the others see it fail and move on.
+        let claim = self.dir.join(format!("{stem}.claim.{}", self.tag));
+        if std::fs::rename(&path, &claim).is_err() {
+            // Someone else claimed it first.
+            return None;
+        }
+        let input = match SysInput::from_file(&claim) {
+            Ok(i) => i,
+            Err(_) => {
+                // A file that does not parse is not an input; drop it
+                // rather than retrying it on every scan.
+                let _ = std::fs::remove_file(&claim);
+                return None;
+            }
+        };
+        // The metrics.
+        //
+        // A repeat draw is an input somebody had already run: the campaign
+        // spent a boot on a program it had already executed. Whether the
+        // worker that ran it before was this one or another, the campaign
+        // got nothing new from the draw.
+        //
+        // A contended draw is an input another worker was running at the
+        // same moment: two workers about to spend the same boot on the
+        // same program.
+        if contended {
+            self.contended_count += 1;
+        }
+        let prior_takers = self.record_taker(key);
+        if !prior_takers.is_empty() {
+            self.retaken_count += 1;
+        }
+        // This worker does not run the same input twice. The input comes
+        // back when the claim's lease expires, but this worker has already
+        // had its turn with it -- another worker may have it instead.
+        self.taken.insert(key);
+        self.taken_count += 1;
+        // The claimed file is kept: it is the only copy, and a worker
+        // that dies must not take the input with it. The claim expires
+        // and another worker picks it up.
+        Some((input, feats))
     }
+
+    /// Record that this worker ran an input, and return who had run it
+    /// before.
+    ///
+    /// The taker list lives in a sidecar file next to the input, so the
+    /// workers share it without needing a protocol between them. The file
+    /// is written atomically -- a temporary name and a rename -- because a
+    /// half-written list would lose a taker and understate the overlap.
+    fn record_taker(&self, key: u64) -> Vec<String> {
+        let path = self.dir.join(format!("{key:016x}.taken"));
+        let prior = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != &self.tag)
+            .collect::<Vec<_>>();
+        let mut body = prior.join("\n");
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(&self.tag);
+        let tmp = self.dir.join(format!(".{key:016x}.taken.tmp{}", self.tag));
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        prior
+    }
+
+    /// Whether another worker is running this input right now.
+    ///
+    /// The claim files are named `<stem>.claim.<tag>`, so the owner is in
+    /// the name. This worker's own claim is named after this worker, so
+    /// any *other* claim on the input is a contention: two workers about
+    /// to spend the same boot on the same program.
+    ///
+    /// The check is made before this worker makes its own claim, so the
+    /// worker's own claim is never counted against it.
+    fn claimed_by_others(&self, key: u64) -> bool {
+        let stem = format!("{key:016x}");
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return false;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with(&stem) && name.contains(".claim.") && !name.ends_with(&self.tag) {
+                return true;
+            }
+        }
+        false
+    }
+
 
     /// Give back the claims whose lease has expired.
     ///
@@ -237,10 +512,6 @@ impl SharedCorpus {
         }
     }
 
-    /// How many inputs this worker published and took.
-    pub fn stats(&self) -> (u64, u64) {
-        (self.published_count, self.taken_count)
-    }
 }
 
 /// The coverage map the workers share.
@@ -277,6 +548,33 @@ pub struct SharedFeatures {
     /// The other workers' features, and the modification time each shard
     /// was read at. A shard whose time has not moved is not re-read.
     others: HashMap<PathBuf, (HashSet<u64>, SystemTime)>,
+    /// How many workers have reached each feature.
+    ///
+    /// The count is what makes the map useful for *scheduling* rather than
+    /// only for novelty: a feature one worker reached is rare, and an input
+    /// that reached mostly rare features is worth more of the campaign's
+    /// boots than one that reached code everybody has already reached.
+    ///
+    /// The histogram is derived from the shards, so it is as fresh as the
+    /// last refresh -- no extra file, no extra protocol.
+    counts: HashMap<u64, u32>,
+}
+
+/// The share of an input's features that only one worker has reached.
+///
+/// A feature nobody but one worker has reached is worth more of the
+/// campaign's boots than a feature everybody has reached, so the share of
+/// rare features is the input's scheduling score. An input with no
+/// features at all scores zero: there is nothing to say about it.
+pub fn rarity_score(feats: &HashSet<u64>, counts: &HashMap<u64, u32>) -> f64 {
+    if feats.is_empty() {
+        return 0.0;
+    }
+    let rare = feats
+        .iter()
+        .filter(|f| counts.get(*f).copied().unwrap_or(1) <= 1)
+        .count();
+    rare as f64 / feats.len() as f64
 }
 
 impl SharedFeatures {
@@ -290,6 +588,7 @@ impl SharedFeatures {
             own_path,
             mine,
             others: HashMap::new(),
+            counts: HashMap::new(),
         }
     }
 
@@ -370,6 +669,7 @@ impl SharedFeatures {
         let Ok(rd) = std::fs::read_dir(&self.dir) else {
             return;
         };
+        let mut changed = false;
         for e in rd.flatten() {
             let path = e.path();
             let name = e.file_name().to_string_lossy().to_string();
@@ -390,7 +690,42 @@ impl SharedFeatures {
             }
             let set = read_features(&path);
             self.others.insert(path, (set, mtime));
+            changed = true;
         }
+        if changed {
+            self.rebuild_counts();
+        }
+    }
+
+    /// Rebuild the feature histogram from the shards.
+    ///
+    /// The histogram says how many workers reached each feature, which is
+    /// what the scheduler needs to tell a rare input from a common one.
+    /// It is rebuilt from scratch when a shard moves rather than kept
+    /// incrementally: the shards are read a few hundred times a run and
+    /// the rebuild is a pass over a set the map already holds.
+    fn rebuild_counts(&mut self) {
+        let mut counts: HashMap<u64, u32> = HashMap::new();
+        for f in self.mine.iter() {
+            *counts.entry(*f).or_insert(0) += 1;
+        }
+        for (set, _) in self.others.values() {
+            for f in set.iter() {
+                *counts.entry(*f).or_insert(0) += 1;
+            }
+        }
+        self.counts = counts;
+    }
+
+    /// The feature histogram: how many workers have reached each feature.
+    ///
+    /// This is what the scheduler scores the shared corpus by. A feature
+    /// only one worker has reached is rare, and an input that reached
+    /// mostly rare features is worth more of the campaign's boots than one
+    /// that reached code everybody has already reached.
+    pub fn counts(&mut self) -> &HashMap<u64, u32> {
+        self.refresh();
+        &self.counts
     }
 }
 
@@ -471,8 +806,8 @@ mod tests {
         let mut pubr = SharedCorpus::open(&dir, true, "pub").unwrap();
         let mut taker = SharedCorpus::open(&dir, false, "taker").unwrap();
         let inp = prog_with(1);
-        assert!(pubr.publish(&inp));
-        let got = taker.take().expect("the published input must be takeable");
+        assert!(pubr.publish(&inp, &HashSet::new()));
+        let got = taker.take(None).expect("the published input must be takeable");
         assert_eq!(got.prog.syscalls.len(), inp.prog.syscalls.len());
         assert_eq!(got.prog.syscalls[0].nr, inp.prog.syscalls[0].nr);
         let _ = std::fs::remove_dir_all(&dir);
@@ -488,8 +823,8 @@ mod tests {
         let mut a = SharedCorpus::open(&dir, true, "a").unwrap();
         let mut b = SharedCorpus::open(&dir, true, "b").unwrap();
         let inp = prog_with(2);
-        assert!(a.publish(&inp));
-        assert!(!b.publish(&inp), "the second publish must be a no-op");
+        assert!(a.publish(&inp, &HashSet::new()));
+        assert!(!b.publish(&inp, &HashSet::new()), "the second publish must be a no-op");
         assert_eq!(count_progs(&dir), 1, "the same input must be one file");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -503,9 +838,9 @@ mod tests {
         let dir = tmpdir("once");
         let mut pubr = SharedCorpus::open(&dir, true, "pub").unwrap();
         let mut taker = SharedCorpus::open(&dir, false, "taker").unwrap();
-        pubr.publish(&prog_with(3));
-        assert!(taker.take().is_some());
-        assert!(taker.take().is_none(), "the input must not be taken twice");
+        pubr.publish(&prog_with(3), &HashSet::new());
+        assert!(taker.take(None).is_some());
+        assert!(taker.take(None).is_none(), "the input must not be taken twice");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -518,11 +853,11 @@ mod tests {
     fn two_workers_do_not_take_the_same_input() {
         let dir = tmpdir("race");
         let mut pubr = SharedCorpus::open(&dir, true, "pub").unwrap();
-        pubr.publish(&prog_with(4));
+        pubr.publish(&prog_with(4), &HashSet::new());
         let mut a = SharedCorpus::open(&dir, false, "a").unwrap();
         let mut b = SharedCorpus::open(&dir, false, "b").unwrap();
-        let first = a.take();
-        let second = b.take();
+        let first = a.take(None);
+        let second = b.take(None);
         assert!(
             !(first.is_some() && second.is_some()),
             "two workers took the same input"
@@ -538,9 +873,9 @@ mod tests {
     fn a_claimed_input_survives_the_claiming_worker() {
         let dir = tmpdir("survive");
         let mut pubr = SharedCorpus::open(&dir, true, "pub").unwrap();
-        pubr.publish(&prog_with(5));
+        pubr.publish(&prog_with(5), &HashSet::new());
         let mut dead = SharedCorpus::open(&dir, false, "dead").unwrap();
-        assert!(dead.take().is_some());
+        assert!(dead.take(None).is_some());
         assert_eq!(count_progs(&dir), 1, "the claimed input must still exist");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -555,10 +890,10 @@ mod tests {
         let dir = tmpdir("lease");
         let mut pubr = SharedCorpus::open(&dir, true, "pub").unwrap();
         let inp = prog_with(6);
-        pubr.publish(&inp);
+        pubr.publish(&inp, &HashSet::new());
         // Claim it as a worker that then dies.
         let mut dead = SharedCorpus::open(&dir, false, "dead").unwrap();
-        assert!(dead.take().is_some());
+        assert!(dead.take(None).is_some());
         let claim = dir.join(format!("{:016x}.claim.dead", inp.key()));
         assert!(claim.exists(), "the claim file must be where it was renamed");
 
@@ -571,7 +906,7 @@ mod tests {
             "the expired claim must be handed back to the queue"
         );
         assert_eq!(count_progs(&dir), 1, "the input must be back in the queue");
-        assert!(survivor.take().is_some(), "the input must be takeable again");
+        assert!(survivor.take(None).is_some(), "the input must be takeable again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -583,13 +918,13 @@ mod tests {
     fn a_fresh_claim_is_not_reclaimed() {
         let dir = tmpdir("fresh");
         let mut pubr = SharedCorpus::open(&dir, true, "pub").unwrap();
-        pubr.publish(&prog_with(7));
+        pubr.publish(&prog_with(7), &HashSet::new());
         let mut dead = SharedCorpus::open(&dir, false, "dead").unwrap();
-        assert!(dead.take().is_some());
+        assert!(dead.take(None).is_some());
         let mut survivor = SharedCorpus::open(&dir, false, "survivor").unwrap();
         survivor.reclaim_expired(SystemTime::now());
         assert_eq!(count_progs(&dir), 1, "the fresh claim must stay claimed");
-        assert!(survivor.take().is_none());
+        assert!(survivor.take(None).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -694,6 +1029,89 @@ mod tests {
             "the baseline must be pre-spent"
         );
         assert_eq!(a.insert_all(&feats(&[103])), 1, "a real feature is still new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The rarity score counts the features only one worker has reached.
+    ///
+    /// This is what makes the choice of which input to run next a
+    /// scheduling decision rather than a queue walk: an input that reached
+    /// mostly rare code is worth more of the campaign's boots than one that
+    /// reached code everybody has already reached.
+    #[test]
+    fn the_rarity_score_counts_the_features_only_one_worker_reached() {
+        let mut counts = HashMap::new();
+        counts.insert(1u64, 1u64 as u32); // only this worker reached it
+        counts.insert(2, 1);
+        counts.insert(3, 4); // everybody reached it
+
+        // Half the features are rare.
+        let s = rarity_score(&feats(&[1, 3]), &counts);
+        assert!((s - 0.5).abs() < 1e-9, "expected 0.5, got {s}");
+
+        // Every feature is common: nothing here is worth a boot.
+        let s = rarity_score(&feats(&[3]), &counts);
+        assert!(s.abs() < 1e-9, "expected 0.0, got {s}");
+
+        // Every feature is rare: this input is worth a boot.
+        let s = rarity_score(&feats(&[1, 2]), &counts);
+        assert!((s - 1.0).abs() < 1e-9, "expected 1.0, got {s}");
+
+        // An input with no features has nothing to say.
+        let s = rarity_score(&HashSet::new(), &counts);
+        assert!(s.abs() < 1e-9, "expected 0.0, got {s}");
+    }
+
+    /// The features travel with the program into the shared corpus.
+    ///
+    /// Without them a worker that takes an input cannot tell how rare the
+    /// code it reached is, and the map is back to being only a novelty
+    /// filter instead of also being the scheduler's evidence.
+    #[test]
+    fn a_published_input_carries_the_features_it_reached() {
+        let dir = tmpdir("feats");
+        let mut pubr = SharedCorpus::open(&dir, true, "pub").unwrap();
+        let mut taker = SharedCorpus::open(&dir, false, "taker").unwrap();
+        let inp = prog_with(7);
+        let reached = feats(&[0xaa, 0xbb]);
+        assert!(pubr.publish(&inp, &reached));
+
+        let (_got, carried) = taker.take_rarest(None).expect("takeable");
+        assert!(
+            carried.contains(&0xaa) && carried.contains(&0xbb),
+            "the features must travel with the program, got {carried:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The rarest candidate is the one taken.
+    ///
+    /// With the shared map on, the worker takes the input that reached the
+    /// code nobody else has reached, rather than the oldest one.
+    #[test]
+    fn the_rarest_candidate_is_taken() {
+        let dir = tmpdir("rarest");
+        let mut pubr = SharedCorpus::open(&dir, true, "pub").unwrap();
+        // Two inputs: one reached only common features, one reached a
+        // feature nobody else has.
+        let common = prog_with(1);
+        let rare = prog_with(2);
+        pubr.publish(&common, &feats(&[3, 4]));
+        pubr.publish(&rare, &feats(&[1, 2]));
+
+        let mut counts = HashMap::new();
+        counts.insert(1u64, 1u32);
+        counts.insert(2, 1);
+        counts.insert(3, 4);
+        counts.insert(4, 4);
+
+        let mut taker = SharedCorpus::open(&dir, false, "taker").unwrap();
+        let (got, _) = taker.take_rarest(Some(&counts)).expect("takeable");
+        assert_eq!(
+            got.prog.syscalls[0].nr,
+            rare.prog.syscalls[0].nr,
+            "the input that reached the rare code must be the one taken"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
