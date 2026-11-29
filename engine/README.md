@@ -715,6 +715,39 @@ against a bar of 5.0, fuzzer-added features +510.1 against a bar of 194.2.
     ASTERFUZZ_SHARED_EVERY=1     # take from the shared corpus every round
     ASTERFUZZ_SHARED_EVERY=0     # never take another worker's input
 
+### The two together are worse than one of them
+
+Taking from the shared corpus every round and sharing the map are not
+independent, and together they are worse than the take frequency alone.
+Four workers, 200 rounds, two runs of each setting:
+
+```
+                        every1     every1+map    diff     same-setting bar
+    findings              60.8         58.5      +2.2          5.0
+    functions          37813.2     37869.8     -56.5         40.0
+    fuzzer_added        1459.0      1364.0     -95.0         41.5
+    fuzzer_added_features 7362.0    6866.8    -495.2        267.5
+```
+
+The fuzzer-added features and the functions are *lower* with the map, and
+outside the bar in both repeat pairs. The reason is the mechanism: with
+the take frequency at one, the shared map suppresses the publish of
+502 of 783 rounds, and the shared corpus shrinks from 433 programs to 316.
+
+Those 117 programs are exactly the inputs the workers would have executed
+and found nothing new in -- but "nothing new" is not "nothing worth
+running". The map's rule (do not hand over an input that reached nothing
+the campaign had not reached) is right for a campaign that executes each
+input once, and wrong for one that keeps re-running other workers' inputs.
+
+So the two changes pull against each other: the take frequency wants a
+large shared corpus to draw from, and the shared map wants a small one.
+Together they lose more than the map saves.
+
+The map is still worth having on its own -- it removes 24% of the shared
+corpus with no change in coverage -- but it should not be combined with
+`ASTERFUZZ_SHARED_EVERY=1` without re-measuring.
+
 
 A worker that dies is restarted by the scheduler, up to eight times; the
 restarted worker picks the corpus back up from the shared directory.
