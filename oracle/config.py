@@ -30,8 +30,8 @@ def _first_existing(paths: list[str]) -> str:
 
 
 ASTERINAS = _p("ASTERFUZZ_ASTERINAS",
-               _first_existing(["/home/ubuntu/asterinas",
-                                str(Path.home() / "asterinas")]))
+               _first_existing([str(Path.home() / "asterinas"),
+                                "/home/ubuntu/asterinas"]))
 BUILD = ASTERINAS / "test/initramfs/build"
 # The pristine ext2 fixture every round starts from, and the one the symbolic
 # model is allowed to be judged against. It used to point at
@@ -39,8 +39,8 @@ BUILD = ASTERINAS / "test/initramfs/build"
 # box; a missing seed is not an error anyone would notice until a round came
 # back with an empty mount, which looks exactly like a filesystem bug.
 WORKDIR = _p("ASTERFUZZ_WORKDIR",
-             _first_existing(["/home/ubuntu/asterfuzz",
-                              str(Path.home() / "asterfuzz")]))
+             _first_existing([str(Path.home() / "asterfuzz"),
+                              "/home/ubuntu/asterfuzz"]))
 _BASE_WORKDIR = WORKDIR
 FS = os.environ.get("ASTERFUZZ_FS", "ext2")
 SEED_IMAGE = _p("ASTERFUZZ_SEED_IMAGE", WORKDIR / "seed_ext2.img")
@@ -53,10 +53,10 @@ KERNEL_ELF_ISO = _p("ASTERFUZZ_KERNEL_ELF",
 # but the firmware also ships with the distro, and every box that has it
 # has it in one of these places.
 OVMF = _p("ASTERFUZZ_OVMF", _first_existing([
-    "/root/ovmf/release/OVMF.fd",
     "/usr/share/OVMF/OVMF.fd",
     "/usr/share/ovmf/OVMF.fd",
     "/usr/share/edk2/ovmf/OVMF.fd",
+    "/root/ovmf/release/OVMF.fd",
 ]))
 CONSOLE_LOG = WORKDIR / "console.log"
 # QEMU binary. A box whose distro ships an ancient qemu (RHEL 7 has 1.5.3,
