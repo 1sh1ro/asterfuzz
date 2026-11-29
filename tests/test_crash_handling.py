@@ -1,0 +1,104 @@
+"""Crash handling: a distinct signature per panic, and a parent that stops
+being sampled once it starts killing the guest.
+
+Three behaviours, each tied to something a campaign got wrong:
+
+1. One coarse `crash:Uncaught panic` key for every panic made five distinct
+   crashes look like one bug and made an out-of-memory task spawn
+   indistinguishable from a divide-by-zero. The signature is now
+   file + message, never the line number.
+2. A parent that crashes costs a full boot and returns no coverage profile,
+   so it has to fall out of rotation faster than one that merely repeats a
+   finding -- the campaign that found the NoMemory spawn spent 40 s a round
+   re-deriving it from the same parent.
+3. An identical program must not be booted twice; the run is deterministic,
+   so the second boot buys nothing.
+"""
+import sys
+
+sys.path.insert(0, ".")
+
+from oracle.oracle import panic_signature  # noqa: E402
+from runner.fuzzer import Corpus  # noqa: E402
+from oracle.program import Program  # noqa: E402
+
+REAL_PANIC = """ERROR: Uncaught panic:
+\tspawn task failed: NoMemory
+\tat /home/ubuntu/asterinas/kernel/core/src/thread/task.rs:135
+\ton CPU 0 by thread Some(Thread { task: (Weak) })
+"""
+
+DIV_PANIC = """ERROR: Uncaught panic:
+\tattempt to divide by zero
+\tat /home/ubuntu/asterinas/kernel/core/comps/block/src/partition.rs:214
+"""
+
+
+def test_panic_signature_names_the_file_and_the_reason():
+    key, detail = panic_signature(REAL_PANIC, "Uncaught panic")
+    assert key == "crash:kernel/core/src/thread/task.rs:spawn task failed"
+    assert "NoMemory" in detail
+
+
+def test_two_different_panics_get_two_signatures():
+    """The bug this replaces: one key for every panic."""
+    a, _ = panic_signature(REAL_PANIC, "Uncaught panic")
+    b, _ = panic_signature(DIV_PANIC, "Uncaught panic")
+    assert a != b
+
+
+def test_the_line_number_is_not_part_of_the_signature():
+    """Upstream moved a function a few lines without changing its behaviour;
+    a line-keyed signature would report that as a new crash."""
+    moved = REAL_PANIC.replace("task.rs:135", "task.rs:199")
+    assert panic_signature(REAL_PANIC, "Uncaught panic")[0] == \
+        panic_signature(moved, "Uncaught panic")[0]
+
+
+def test_the_build_host_prefix_is_dropped():
+    """Two machines build the kernel at different paths; the signature must
+    not depend on which."""
+    other = REAL_PANIC.replace("/home/ubuntu/asterinas/", "/build/ci/asterinas/")
+    assert panic_signature(REAL_PANIC, "Uncaught panic")[0] == \
+        panic_signature(other, "Uncaught panic")[0]
+
+
+def test_a_truncated_console_falls_back_to_the_keyword():
+    key, detail = panic_signature("Uncaught panic", "Uncaught panic")
+    assert key == "crash:Uncaught panic"
+    assert detail == "panic signature: Uncaught panic"
+
+
+def test_a_crashing_parent_loses_vitality_faster_than_a_repeating_one():
+    quiet = {"rounds_since_new": 0, "rounds_since_novel_finding": 0}
+    repeating = {"rounds_since_new": 0, "rounds_since_novel_finding": 1}
+    crashed = dict(quiet, crashes=1)
+    assert Corpus._vitality(crashed) < Corpus._vitality(repeating)
+    assert Corpus._vitality(dict(quiet, crashes=2)) < Corpus._vitality(crashed)
+
+
+def test_vitality_floor_still_holds_after_many_crashes():
+    e = {"rounds_since_new": 50, "rounds_since_novel_finding": 50, "crashes": 50}
+    assert Corpus._vitality(e) >= 0.02 ** 3
+
+
+def test_mark_crash_counts_separately_from_findings():
+    c = Corpus(Program(buffers=False))
+    entry = c.entries[0]
+    c.mark_findings(entry, ["crash:x"], {"crash:x"})   # already seen
+    c.mark_crash(entry)
+    c.mark_crash(entry)
+    assert entry["crashes"] == 2
+    assert entry["rounds_since_novel_finding"] == 1
+
+
+def test_program_hash_distinguishes_argument_values():
+    """Identity for the pre-boot dedup: two programs differing only in a
+    literal are different programs (that is exactly what mutation produces)."""
+    from oracle.program import Arg, Syscall
+    p1 = Program(buffers=False)
+    p1.syscalls = [Syscall(257, "openat", [Arg(value=1), Arg(value=2)])]
+    p2 = Program(buffers=False)
+    p2.syscalls = [Syscall(257, "openat", [Arg(value=1), Arg(value=3)])]
+    assert Corpus._hash(p1) != Corpus._hash(p2)
+    assert Corpus._hash(p1) == Corpus._hash(p1.clone())

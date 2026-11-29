@@ -14,7 +14,6 @@ at the parser. The image tests run against the real cut images item 14
 produced (skipped when they are absent, so the suite stays runnable on a
 machine without the boot harness).
 """
-import json
 import os
 import struct
 import sys

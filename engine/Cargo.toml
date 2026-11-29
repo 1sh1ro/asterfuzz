@@ -20,6 +20,9 @@ libafl = { version = "0.13.2", default-features = false, features = [
 rand = "0.9"
 libafl_bolts = { version = "0.13.2", default-features = false, features = ["std", "rand_trait"] }
 serde = { version = "1", features = ["derive"] }
+# The snapshot executor talks to QEMU over QMP, which is JSON. One line per
+# request, one reply per request.
+serde_json = "1"
 
 [profile.release]
 opt-level = 1

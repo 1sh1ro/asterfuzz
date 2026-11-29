@@ -114,6 +114,13 @@ static void oput(const char *s)
 	}
 }
 
+static void oput_hex(char c)
+{
+	if (olen >= (int)sizeof(obuf) - 1)
+		oflush();
+	obuf[olen++] = c;
+}
+
 static void onum(long v)
 {
 	char tmp[24];
@@ -380,7 +387,159 @@ static uint8_t *vptr(struct prog *p, uint32_t i)
 	return v->alloc;
 }
 
-static void report(long i, int32_t nr, long ret)
+/* ---- md5 ---------------------------------------------------------------- */
+/* A minimal MD5 core, used only to fingerprint what a read handed back.
+ * The oracle compares this digest against what the fixture says the file
+ * held, so what matters is that both sides hash the SAME bytes -- the
+ * implementation just has to be MD5. Public-domain construction (RFC 1321
+ * style: 64 rounds over 16-word blocks, little-endian throughout). */
+struct md5 {
+	uint32_t a, b, c, d;
+	uint64_t len;
+	uint8_t blk[64];
+	uint32_t blen;
+};
+
+static const uint32_t MD5_K[64] = {
+	0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,
+	0xa8304613,0xfd469501,0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,
+	0x6b901122,0xfd987193,0xa679438e,0x49b40821,0xf61e2562,0xc040b340,
+	0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
+	0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,
+	0x676f02d9,0x8d2a4c8a,0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,
+	0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,0x289b7ec6,0xeaa127fa,
+	0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
+	0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,
+	0xffeff47d,0x85845dd1,0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,
+	0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391,
+};
+static const int MD5_S[64] = {
+	7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+	5, 9,14,20,5, 9,14,20,5, 9,14,20,5, 9,14,20,
+	4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+	6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21
+};
+
+static uint32_t md5rot(uint32_t x, int n)
+{
+	return (x << n) | (x >> (32 - n));
+}
+
+static void md5_block(struct md5 *m, const uint8_t *p)
+{
+	uint32_t w[16];
+	for (int i = 0; i < 16; i++)
+		w[i] = (uint32_t)p[i*4] | ((uint32_t)p[i*4+1] << 8) |
+		       ((uint32_t)p[i*4+2] << 16) | ((uint32_t)p[i*4+3] << 24);
+	uint32_t a = m->a, b = m->b, c = m->c, d = m->d;
+	for (int i = 0; i < 64; i++) {
+		uint32_t f, g;
+		if (i < 16)      { f = (b & c) | (~b & d);  g = i; }
+		else if (i < 32) { f = (d & b) | (~d & c);  g = (5*i + 1) & 15; }
+		else if (i < 48) { f = b ^ c ^ d;           g = (3*i + 5) & 15; }
+		else             { f = c ^ (b | ~d);        g = (7*i) & 15; }
+		f = f + a + MD5_K[i] + w[g];
+		a = d;
+		d = c;
+		c = b;
+		b = b + md5rot(f, MD5_S[i]);
+	}
+	m->a += a; m->b += b; m->c += c; m->d += d;
+}
+
+static void md5_init(struct md5 *m)
+{
+	m->a = 0x67452301; m->b = 0xefcdab89;
+	m->c = 0x98badcfe; m->d = 0x10325476;
+	m->len = 0; m->blen = 0;
+}
+
+static void md5_update(struct md5 *m, const uint8_t *p, uint32_t n)
+{
+	m->len += n;
+	while (n) {
+		uint32_t take = 64 - m->blen;
+		if (take > n)
+			take = n;
+		for (uint32_t k = 0; k < take; k++)
+			m->blk[m->blen + k] = p[k];
+		m->blen += take;
+		p += take;
+		n -= take;
+		if (m->blen == 64) {
+			md5_block(m, m->blk);
+			m->blen = 0;
+		}
+	}
+}
+
+static void md5_final(struct md5 *m, uint8_t out[16])
+{
+	/* Standard MD5 padding: append 0x80, zeros to 56 mod 64, then the
+	 * bit length as 8 little-endian bytes. Done on the raw block buffer
+	 * rather than through update(), so the length field is not double
+	 * counted and the 56-boundary cannot be missed when blen>56. */
+	uint64_t bits = (m->len << 3);
+	uint8_t tail[72];
+	uint32_t tlen = m->blen;
+	uint32_t i;
+	for (i = 0; i < tlen; i++)
+		tail[i] = m->blk[i];
+	tail[tlen++] = 0x80;
+	if (tlen > 56) {
+		while (tlen < 64)
+			tail[tlen++] = 0;
+		md5_block(m, tail);
+		tlen = 0;
+	}
+	while (tlen < 56)
+		tail[tlen++] = 0;
+	for (i = 0; i < 8; i++)
+		tail[tlen++] = (uint8_t)(bits >> (8 * i));
+	md5_block(m, tail);
+	uint32_t vs[4] = { m->a, m->b, m->c, m->d };
+	for (i = 0; i < 4; i++)
+		for (uint32_t j = 0; j < 4; j++)
+			out[i*4+j] = (uint8_t)(vs[i] >> (8 * j));
+}
+
+/* Digest of the first `n` bytes at `p`, as 32 lowercase hex chars appended to
+ * the console line being built. Only the first min(n,256) bytes are hashed:
+ * reads can be megabytes and the line has to stay one line. */
+#define READ_DIGEST_MAX 256
+
+static void put_hex32(const uint8_t d[16])
+{
+	static const char hex[] = "0123456789abcdef";
+	for (int i = 0; i < 16; i++) {
+		oput_hex(hex[d[i] >> 4]);
+		oput_hex(hex[d[i] & 15]);
+	}
+}
+
+/* Which calls hand data back into user memory, and where their destination
+ * pointer sits in the argument list. -1 means "the data is a scatter-gather
+ * list whose layout this executor does not walk" -- digested as unavailable
+ * rather than guessed, the same rule the oracle applies host-side. */
+static int read_dst_slot(int32_t nr)
+{
+	switch (nr) {
+	case 0:   return 1;   /* read(fd, buf, count) */
+	case 17:  return 1;   /* pread64(fd, buf, count, off) */
+	case 19:  return -1;  /* readv(fd, iov, iovcnt) */
+	case 295: return -1;  /* preadv */
+	case 327: return -1;  /* preadv2 */
+	case 191: return 1;   /* getxattr(path, name, value, size) */
+	case 192: return 1;   /* lgetxattr */
+	case 193: return 1;   /* fgetxattr(fd, name, value, size) */
+	case 194: return 0;   /* listxattr(path, list, size) */
+	case 195: return 0;   /* llistxattr */
+	case 196: return 0;   /* flistxattr(fd, list, size) */
+	default:  return -2;  /* not a data-returning call */
+	}
+}
+
+static void report_dig(long i, int32_t nr, long ret, const uint8_t *digest)
 {
 	long err = (ret < 0 && ret >= -4095) ? -ret : 0;
 	oput("[SX ");
@@ -391,9 +550,14 @@ static void report(long i, int32_t nr, long ret)
 	onum(ret);
 	oput(" e=");
 	onum(err);
+	if (digest) {
+		oput(" md5=");
+		put_hex32(digest);
+	}
 	oput("\n");
 	oflush();
 }
+
 
 /* ---- parse -------------------------------------------------------------- */
 /* Every failure names itself. A bare -1 from a wire-format parser is the
@@ -532,6 +696,28 @@ static int run_one(const uint8_t *blob, uint32_t len, int verbose)
 			}
 		}
 		ret = sc6(c->nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+		/* Read-side evidence: when the call handed data back into a
+		 * destination this executor can name, digest the first
+		 * min(ret,256) bytes so the oracle can compare them against
+		 * what the fixture says that object held. A denied read has
+		 * ret<0 and leaves the digest out; a zero-length read has
+		 * nothing to compare and also leaves it out. */
+		{
+			int slot = read_dst_slot(c->nr);
+			uint8_t dg[16];
+			int have = 0;
+			if (slot >= 0 && ret > 0) {
+				uint32_t want = (uint32_t)ret;
+				if (want > READ_DIGEST_MAX)
+					want = READ_DIGEST_MAX;
+				struct md5 m;
+				md5_init(&m);
+				md5_update(&m, (const uint8_t *)a[slot], want);
+				md5_final(&m, dg);
+				have = 1;
+			}
+			report_dig((long)i, c->nr, ret, have ? dg : NULL);
+		}
 		if (c->ret_index >= 0 && (uint64_t)c->ret_index < P.nvars) {
 			/* The return value must be visible to later operations, and
 			 * they read a LONG as bytes, so the variable is re-pointed at
@@ -545,7 +731,6 @@ static int run_one(const uint8_t *blob, uint32_t len, int verbose)
 				v->type = T_LONG;
 			}
 		}
-		report((long)i, c->nr, ret);
 		if (verbose) {
 			oput("   args:");
 			for (j = 0; j < (uint32_t)n; j++) {

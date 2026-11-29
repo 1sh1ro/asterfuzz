@@ -7,10 +7,9 @@ whose title is the dedup key and whose body carries the console excerpt and
 a reproduction command. Drafts only -- the tracker write stays a human
 decision, which is what keeps a noisy night from filing fifty tickets.
 
-Shape follows the repo's own issue documents (docs/github_issue_*.md):
-title a sentence about the behaviour, then Summary / Reproduction / Impact.
-The dedup key is kept verbatim in the title and the body so the issue list
-deduplicates the same way canary/known-divergences.json does.
+Shape: title a sentence about the behaviour, then Summary / Reproduction /
+Impact. The dedup key is kept verbatim in the title and the body so the issue
+list deduplicates the same way canary/known-divergences.json does.
 
 Usage:
     python3 tools/draft_issues.py \

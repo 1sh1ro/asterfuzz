@@ -1,7 +1,7 @@
-"""asterfuzz: clean two-dimension fuzzer for Asterinas.
+"""asterfuzz: the semantic side.
 
-Dimension A: ext2 disk image bytes (struct pokes + havoc).
-Dimension B: role-tagged syscall op sequences (model-replayed oracles).
-Feedback: QEMU TCG plugin edge bitmap (kcov-style gated), map feedback.
-Oracles: L1 crash markers, L2 Linux-semantics errno matrix, L3 persistence.
+The symbolic Linux model, the per-defect-class oracle registry, the `AFS1`
+program contract and the filesystem drivers. Search, mutation and QEMU boots
+live in `runner/` (reference/control) and `engine/` (product path); nothing
+here decides what to execute next.
 """

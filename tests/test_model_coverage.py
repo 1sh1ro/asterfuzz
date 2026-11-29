@@ -26,7 +26,11 @@ def _tree():
     t.nodes["d1"] = t._node("dir", mode=0o755, uid=1000, nlink=3)
     t.nodes["d1/a_rw"] = t._node("file", mode=0o644, uid=1000, size=100)
     t.nodes["d1/a_ro"] = t._node("file", mode=0o444, uid=1000, size=100)
-    t.nodes["d1/lnk"] = t._node("symlink", uid=1000, target="d1/a_rw")
+    # A relative target is read from the directory that holds the link, which
+    # is what the kernel does and what the tree stores: the image loader
+    # keeps the inode's inline target verbatim. A link at d1/lnk pointing at
+    # "a_rw" names d1/a_rw.
+    t.nodes["d1/lnk"] = t._node("symlink", uid=1000, target="a_rw")
     return t
 
 
@@ -66,8 +70,10 @@ def _build(name, args, tree=None, ids=None):
 # --------------------------------------------------------------------------
 
 def test_every_known_syscall_has_a_model_handler():
+    # `hasattr`, not `__dict__`: the handlers live in the per-family mixins
+    # the replayer is assembled from, and the dispatcher itself is a getattr.
     missing = [n for n in sorted(S.SYSCALLS)
-               if ("sc_" + n) not in SysReplay.__dict__]
+               if not hasattr(SysReplay, "sc_" + n)]
     assert not missing, ("syscalls the model cannot judge: %s -- each one is "
                          "an op the oracle will silently skip" % missing)
 

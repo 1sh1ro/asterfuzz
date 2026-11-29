@@ -97,7 +97,7 @@ def test_the_generator_falls_back_to_the_old_behaviour_without_the_file():
     `Operators()` means "consult nothing", and the out-of-range havoc must then
     produce the same distribution it produced before any of this existed.
     """
-    from oracle.generator import Generator
+    from runner.generator import Generator
     g = Generator(random.Random(0), operators=Operators())
     for _ in range(200):
         v = g._out_of_range("read", 0)
@@ -105,7 +105,7 @@ def test_the_generator_falls_back_to_the_old_behaviour_without_the_file():
 
 
 def test_the_generator_uses_the_knowledge_base_when_it_has_one():
-    from oracle.generator import Generator
+    from runner.generator import Generator
     g = Generator(random.Random(0),
                   operators=Operators([entry("a", 4242, weight=99, arg=1)]))
     draws = {g._out_of_range("fallocate", 1) for _ in range(200)}
@@ -127,7 +127,7 @@ def test_the_pool_is_consulted_only_for_out_of_range_draws():
     """
     from oracle import syscalls as S
     from oracle.program import Arg, Program, Syscall
-    from oracle.generator import Generator
+    from runner.generator import Generator
     g = Generator(random.Random(3),
                   operators=Operators([entry("a", 0xDEAD, weight=99, arg=1)]))
     spec = S.SYSCALLS["fallocate"]

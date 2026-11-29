@@ -1,8 +1,8 @@
 # actionlint configuration for this repository.
 #
 # The boot- and fuzz-dependent jobs run on a self-hosted runner labelled
-# `fuzzing` (see docs/CI_ROADMAP.md -- the machine with the QEMU, the built
-# kernel ISO and the nightly toolchain). actionlint cannot know a repository's
+# `fuzzing` (the machine with the QEMU, the built kernel ISO and the nightly
+# toolchain). actionlint cannot know a repository's
 # self-hosted labels, so they are declared here; without this file every
 # workflow in .github/workflows/ fails lint on the label alone.
 

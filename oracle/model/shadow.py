@@ -1,0 +1,291 @@
+"""Rebuilding the tree from the kernel's own answers after a divergence."""
+
+from ..program import Arg, STRING
+from .errors import AT_FDCWD, O_APPEND, O_CREAT, O_NOFOLLOW, _s64
+from .paths import canon
+
+
+class ShadowReplay:
+    """Rebuilds the filesystem tree from the kernel's own answers.
+
+    After an L2 divergence the model's tree is arithmetic on a fiction: every
+    prediction past the divergence describes a state the kernel never had,
+    which is why the model-derived L3 went silent there. This replay instead
+    consumes what the kernel reported -- errno and return value per op, the
+    parse_sx trace -- and applies only the effect each family can have on
+    what L3 compares: existence, type and size. Modes, owners, times and
+    xattrs are never compared by L3 and so are not tracked.
+
+    An effect is applied iff the kernel answered success. Paths resolve
+    lexically: a '..' whose intermediate is missing made the kernel answer an
+    error, and an error applies no effect. A descriptor opened with no
+    variable to receive it, an op whose path cannot be resolved, or any
+    situation where the tree would drift from the kernel marks the whole
+    replay unreliable and `shadow_tree` returns None -- the caller then keeps
+    L3 silent, exactly as before this existed.
+    """
+
+    def __init__(self, prog, base: "Tree"):
+        self.p = prog
+        self.t = base.copy()
+        # var index -> [path, flags, pos, kind]
+        self.fds: dict[int, list] = {}
+
+    def _a(self, sc, i):
+        """The raw argument at position i, or a benign literal 0 past the end."""
+        return sc.args[i] if i < len(sc.args) else Arg.lit(0)
+
+    def _s(self, a):
+        """A path-shaped argument's string, or None if it names no string."""
+        if a.is_variable and 0 <= a.index < len(self.p.variables):
+            v = self.p.variables[a.index]
+            if v.type == STRING:
+                return v.as_str() or ""
+            return None
+        return None
+
+    def _n(self, a):
+        if a.is_variable:
+            i = a.index
+            if i in self.fds:
+                return None                     # an fd, not a number
+            v = self.p.variables[i]
+            raw = bytes(v.value or b"")[:8]
+            return int.from_bytes(raw, "little", signed=True) if raw else 0
+        return _s64(a.value)
+
+    def _abs(self, dirfd_arg, path_arg):
+        path = self._s(path_arg)
+        if path is None:
+            return None
+        if path.startswith("/"):
+            return canon(path)
+        if dirfd_arg.is_variable and dirfd_arg.index in self.fds:
+            base = self.fds[dirfd_arg.index]
+            if base[3] != "dir":
+                return None
+            return canon(base[0] + "/" + path)
+        n = self._n(dirfd_arg)
+        if n == AT_FDCWD:
+            return canon(path)
+        return None                             # a descriptor we cannot name
+
+    def _follow(self, path):
+        """Resolve the final symlink chain through the tree, or None.
+
+        A write through a descriptor opened on a symlink lands on the target;
+        recording it against the link leaves the target's size stale and L3
+        reports a mismatch the kernel never made. Bounded, and refusing past
+        the bound is the same kind of silence as any other unresolvable path.
+        """
+        hops = 0
+        while True:
+            node = self.t.nodes.get(path)
+            if node is None or node["type"] != "symlink":
+                return path
+            hops += 1
+            if hops > 40:
+                return None
+            target = node.get("target") or ""
+            if not target:
+                return None
+            if target.startswith("/"):
+                path = canon(target)
+            else:
+                parent = path.rsplit("/", 1)[0] if "/" in path else ""
+                path = canon((parent + "/" + target) if parent else target)
+
+    def _fd(self, a):
+        """[path, flags, pos, kind] for an fd argument, or None.
+
+        A literal 0-2 is the executor's stdio (a console): writable, but
+        with no effect on the tree -- the handlers treat kind "char" as a
+        no-op rather than a drift.
+        """
+        if a.is_variable:
+            return self.fds.get(a.index)
+        n = _s64(a.value)
+        if n in (0, 1, 2):
+            return ["console", 0, 0, "char"]
+        return None
+
+    def op(self, sc, errno: int, ret: int) -> bool:
+        """Apply one observed op. False = this replay is no longer trustworthy."""
+        if errno != 0:
+            return True                         # a failed call has no effect
+        name = sc.name
+        if name in ("faccessat2", "statx", "getdents64",
+                    "getxattr", "lgetxattr", "fgetxattr", "listxattr",
+                    "llistxattr", "flistxattr", "fsync", "fdatasync",
+                    "flock", "setxattr", "lsetxattr", "fsetxattr",
+                    "removexattr", "lremovexattr", "fremovexattr",
+                    "utimensat", "fchmod", "fchmodat", "fchmodat2",
+                    "fchown", "fchownat", "chown", "chmod",
+                    "setresuid", "setresgid", "close", "lseek"):
+            if name == "close":
+                self.fds.pop(sc.args[0].index, None) if sc.args[0].is_variable else None
+            elif name == "lseek":
+                ent = self._fd(self._a(sc, 0))
+                if ent is None:
+                    return False
+                ent[2] = ret if ret >= 0 else ent[2]
+            elif name in ("read", "readv", "pread64", "preadv"):
+                ent = self._fd(self._a(sc, 0))
+                if ent is None:
+                    return False
+                ent[2] += max(0, ret)
+            return True
+        if name == "openat":
+            path = self._abs(self._a(sc, 0), self._a(sc, 1))
+            if path is None:
+                return False
+            flags = self._n(self._a(sc, 2)) or 0
+            if not (flags & O_NOFOLLOW):
+                path = self._follow(path)
+                if path is None:
+                    return False
+            node = self.t.nodes.get(path)
+            kind = "dir"
+            if node is None:
+                if not (flags & O_CREAT):
+                    # The kernel created something the base tree cannot name
+                    # (a mount-side artefact); the tree is no longer exact.
+                    return False
+                self.t.nodes[path] = self.t._node("file", size=0)
+                node = self.t.nodes[path]
+            kind = "dir" if node["type"] == "dir" else "file"
+            if sc.ret_index >= 0:
+                self.fds[sc.ret_index] = [path, flags, 0, kind]
+            return True
+        if name in ("write", "writev", "pwrite64", "pwritev"):
+            ent = self._fd(self._a(sc, 0))
+            if ent is None:
+                return False
+            if ent[3] == "char":
+                return True
+            node = self.t.nodes.get(ent[0])
+            if node is None:
+                return False
+            if ent[1] & O_APPEND:
+                ent[2] = node["size"]
+            node["size"] = max(node["size"], ent[2] + max(0, ret))
+            ent[2] += max(0, ret)
+            return True
+        if name in ("readv", "pread64", "preadv"):
+            ent = self._fd(self._a(sc, 0))
+            if ent is not None:
+                ent[2] += max(0, ret)
+            return True
+        if name == "ftruncate":
+            ent = self._fd(self._a(sc, 0))
+            length = self._n(self._a(sc, 1))
+            if ent is None or length is None:
+                return False
+            if ent[3] == "char":
+                return True
+            if ent[3] != "file":
+                return False
+            node = self.t.nodes.get(ent[0])
+            if node is None:
+                return False
+            node["size"] = length
+            return True
+        if name == "truncate":
+            path = self._s(self._a(sc, 0))
+            length = self._n(self._a(sc, 1))
+            if path is None or length is None:
+                return False
+            # truncate(2) follows a final symlink, so the size belongs to the
+            # target. Recording it against the link left the target stale and
+            # L3 reported a mismatch the kernel never made: with the seed's
+            # d1/link -> ../f1, truncate("d1/link", 3437) grew /f1 on the
+            # guest (debugfs confirms 16 -> 3437) while the shadow kept /f1
+            # at 16 and the two trees no longer agreed.
+            path = self._follow(path)
+            if path is None:
+                return False
+            node = self.t.nodes.get(path)
+            if node is None:
+                return False
+            node["size"] = length
+            return True
+        if name == "sendfile":
+            out = self._fd(self._a(sc, 0))
+            if out is None:
+                return False
+            if out[3] == "char":
+                return True
+            if out[3] != "file":
+                return False
+            node = self.t.nodes.get(out[0])
+            if node is None:
+                return False
+            node["size"] = max(node["size"], out[2] + max(0, ret))
+            out[2] += max(0, ret)
+            return True
+        if name == "mkdirat":
+            path = self._abs(self._a(sc, 0), self._a(sc, 1))
+            if path is None or path not in ("",) and path in self.t.nodes:
+                return False
+            self.t.nodes[path] = self.t._node("dir", nlink=2)
+            return True
+        if name == "unlinkat":
+            path = self._abs(self._a(sc, 0), self._a(sc, 1))
+            if path is None or path not in self.t.nodes:
+                return False
+            del self.t.nodes[path]
+            return True
+        if name == "renameat2":
+            old = self._abs(self._a(sc, 0), self._a(sc, 1))
+            new = self._abs(self._a(sc, 2), self._a(sc, 3))
+            if old is None or new is None or old not in self.t.nodes:
+                return False
+            self.t.nodes[new] = self.t.nodes.pop(old)
+            for k in [k for k in list(self.t.nodes)
+                      if k.startswith(old.rstrip("/") + "/")]:
+                self.t.nodes[new + k[len(old):]] = self.t.nodes.pop(k)
+            return True
+        if name == "linkat":
+            old = self._abs(self._a(sc, 0), self._a(sc, 1))
+            new = self._abs(self._a(sc, 2), self._a(sc, 3))
+            if old is None or new is None or old not in self.t.nodes:
+                return False
+            self.t.nodes[new] = self.t.nodes[old]
+            return True
+        if name == "symlinkat":
+            path = self._abs(self._a(sc, 1), self._a(sc, 2))
+            if path is None:
+                return False
+            self.t.nodes[path] = self.t._node("symlink")
+            return True
+        if name == "mknodat":
+            path = self._abs(self._a(sc, 0), self._a(sc, 1))
+            if path is None:
+                return False
+            self.t.nodes[path] = self.t._node("file")
+            return True
+        # Anything else in the vocabulary is a query with no effect on what
+        # L3 compares (stat/meta/xattr calls, role switches); treating it as
+        # transparent keeps the replay alive.
+        return True
+
+
+def shadow_tree(prog, base: "Tree", trace) -> "Tree | None":
+    """A filesystem tree rebuilt from the kernel's own answers, or None.
+
+    `trace` is parse_sx's output for the same program: one row per op in
+    order, each with the errno and return value the kernel actually
+    produced. The replay applies each op's effect iff the kernel answered
+    success, so the resulting tree tracks the kernel past the point where
+    the Linux-semantics replay desynced -- which is what lets the model-
+    derived L3 keep judging programs it used to go silent on.
+    """
+    sh = ShadowReplay(prog, base)
+    for i, sc in enumerate(prog.syscalls):
+        if i >= len(trace) or trace[i] is None:
+            return None          # the executor stopped; the rest is unknown
+        if not sh.op(sc, trace[i]["errno"], trace[i]["ret"]):
+            return None
+    return sh.t
+
+

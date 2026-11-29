@@ -11,15 +11,15 @@ handle, write then truncate then read).
       variables   [Variable]     named storage: ints, path strings, buffers
       syscalls    [Syscall]      nr + args + where the return value lands
       file_objects[FileObject]   what the initial image contains
-      active_file_fds / active_dir_fds   descriptors the generator believes
-                                        are live, as (var index, path) pairs
+      active_fds  [(var index, path, kind)]   descriptors the generator
+                                 believes are live
 
 An argument is a union: either a literal, or an index into `variables`. That
 is what makes sequencing possible -- `openat` writes its return value into a
 variable and the next `write` refers to that variable as its fd.
 
 The generator's belief about which descriptors are live lives here, in
-`active_*_fds`, and is maintained by `Program.track()`. The oracle's belief
+`active_fds`, and is maintained by `Generator.track()`. The oracle's belief
 lives in the model, which replays the same program independently. They are
 deliberately separate: a generator that "knows" the answer cannot report a
 divergence, and every confirmed bug in this run came from the two
@@ -37,7 +37,7 @@ LONG, STRING, PUCHAR, PVOID = 0x01, 0x02, 0x03, 0x04
 # descriptor and `getdents64` never gets a file.
 FD_NONE, FD_FILE, FD_DIR, FD_SYMLINK, FD_FIFO = 0, 1, 2, 3, 4
 
-FO_FILE, FO_DIR, FO_SYMLINK, FO_FIFO = 0, 1, 2, 3
+FO_FILE, FO_DIR, FO_SYMLINK, FO_FIFO, FO_SOCK = 0, 1, 2, 3, 4
 
 _TYPE_SIZE = {LONG: 8, STRING: 0, PUCHAR: 0, PVOID: 8}
 
@@ -171,7 +171,7 @@ class FileObject:
                           self.origin, self.path_var)
 
     def __repr__(self):
-        return f"<{['file', 'dir', 'symlink', 'fifo'][self.type]} {self.rel_path}>"
+        return f"<{['file', 'dir', 'symlink', 'fifo', 'sock'][self.type]} {self.rel_path}>"
 
 
 # Wire format. Hydra's, with one addition: a per-syscall argument count, so a
@@ -409,7 +409,7 @@ class Program:
                          f"{n_img} image objects, "
                          f"{len(self.file_objects) - n_img} derived */")
             for fo in self.file_objects:
-                kind = ["file", "dir", "symlink", "fifo"][fo.type]
+                kind = ["file", "dir", "symlink", "fifo", "sock"][fo.type]
                 # Origin matters when reading a reproducer: "image" is what
                 # the disk held going in, "derived" is what an earlier
                 # syscall in this same program is believed to have created.

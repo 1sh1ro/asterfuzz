@@ -175,8 +175,10 @@ def main():
         extra = ""
         if meta.exists():
             m = json.loads(meta.read_text())
-            extra = (f"round={m['round']} edges={m['new_edges']} "
-                     f"ops={len(m['ops'])} findings={len(m['findings'])}")
+            extra = (f"round={m['round']} feats={m.get('new_features', '?')} "
+                     f"syscalls={m.get('n_syscalls', '?')} "
+                     f"ops_run={m.get('ops_executed', '?')} "
+                     f"findings={len(m.get('findings', []))}")
         print("=" * 72)
         print(f"{ip.name}   {extra}")
         if not parsed:

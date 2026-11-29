@@ -16,9 +16,22 @@ use libafl::mutators::MutationResult;
 use rand::Rng;
 
 use crate::image::{pick_from, PathPool, Want};
+use crate::operators::OpKb;
 use crate::prog::{Arg, Prog, Sc, Var};
 use crate::syscalls::{ArgKind, Excl, SysTable};
 
+/// Which class of mutation an edit came from.
+///
+/// The two classes reach different code: a structural edit changes the
+/// *shape* of the program -- which calls it makes, and in what order --
+/// while an argument edit changes a value inside a call.  A kernel's
+/// answers usually turn on the shape, but not always, and the run measures
+/// which one is paying rather than assuming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MutClass {
+    Structural,
+    Argument,
+}
 pub struct SysMutator {
     table: SysTable,
     inserts: Vec<usize>,
@@ -26,16 +39,26 @@ pub struct SysMutator {
     /// `None` only when the seed could not be parsed, in which case the
     /// mutator falls back to inventing names and says so.
     pool: Option<PathPool>,
-    /// Structural mutations are the rarer, higher-leverage ones; weighting
-    /// them at ~50% means an argument tweak and a sequence edit get comparable
-    /// numbers of attempts, which matches how often each is what changes the
-    /// kernel's answer.
+    /// How often a mutation is a structural one (an edit to the *shape* of
+    /// the program -- inserting, deleting, splitting, duplicating or moving
+    /// a call) rather than an argument one (an edit to a value inside a
+    /// call).
+    ///
+    /// The weight was a hardcoded 0.5, on the reasoning that "an argument
+    /// tweak and a sequence edit get comparable numbers of attempts".  That
+    /// is a guess about a kernel, not a measurement of one, and it is the
+    /// knob the run's own yield can settle: the caller counts how often
+    /// each class produced new coverage and moves the weight towards
+    /// whichever class is paying.  `set_structural_weight` is how.
     p_structural: f64,
     max_ops: usize,
+    /// Values reviewed for specific (syscall, argument) pairs. Empty when the
+    /// run has no `operators.txt`, which is the old behaviour.
+    kb: OpKb,
 }
 
 impl SysMutator {
-    pub fn new(table: SysTable, max_ops: usize, pool: Option<PathPool>) -> Self {
+    pub fn new(table: SysTable, max_ops: usize, pool: Option<PathPool>, kb: OpKb) -> Self {
         let inserts = table.path_touching();
         SysMutator {
             table,
@@ -43,7 +66,23 @@ impl SysMutator {
             pool,
             p_structural: 0.5,
             max_ops,
+            kb,
         }
+    }
+
+    /// Set the weight of the structural class.
+    ///
+    /// The weight is a probability, so it is clamped to the range a
+    /// probability can take.  A weight of zero would mean "never mutate the
+    /// shape", which would leave the run able to change values but not the
+    /// program -- so the floor is a small positive number rather than zero.
+    pub fn set_structural_weight(&mut self, p: f64) {
+        self.p_structural = p.clamp(0.05, 0.95);
+    }
+
+    /// The current weight of the structural class.
+    pub fn structural_weight(&self) -> f64 {
+        self.p_structural
     }
 
 
@@ -107,7 +146,19 @@ impl SysMutator {
         // Built from the program as it stands *before* this call goes in, so an
         // inserted call can only use descriptors the earlier calls opened.
         let fds = build_fd_table(&self.table, self.pool.as_ref(), p);
-        for k in &t.kinds {
+        for (ai, k) in t.kinds.iter().enumerate() {
+            // A reviewed value for this exact position wins over the
+            // positional draw. That is the point of the knowledge base: it
+            // names values the positional model cannot produce.
+            if let Some(v) = self.kb.pick(rng, t.name, ai) {
+                match k {
+                    ArgKind::Const => ci += 1,
+                    ArgKind::Flags => gi += 1,
+                    _ => {}
+                }
+                args.push(Arg::lit(v));
+                continue;
+            }
             match k {
                 ArgKind::Const => {
                     args.push(Arg::lit(*t.consts.get(ci).unwrap_or(&-100)));
@@ -115,9 +166,9 @@ impl SysMutator {
                 }
                 ArgKind::Flags => {
                     let gate = t.gates.get(gi).copied().unwrap_or(0);
-                    let excl = t.excl.get(gi).copied().unwrap_or(Excl::Any);
+                    let excl = t.excl.get(gi).cloned().unwrap_or(Excl::Any);
                     gi += 1;
-                    let mut f = pick_flags(rng, gate, excl);
+                    let mut f = pick_flags(rng, gate, &excl);
                     // O_NONBLOCK is forced onto every open. The seed image
                     // carries two FIFOs (d1/fifo, d2/sub/fifo2), and a FIFO
                     // opened O_RDONLY or O_WRONLY without O_NONBLOCK blocks
@@ -359,6 +410,13 @@ impl SysMutator {
         // run, EINVAL was 23% of every operation the guest executed, and
         // this branch was the largest single source of it.
         let pinned = matches!(kind, Some(ArgKind::Const) | Some(ArgKind::Flags));
+        // A value somebody reviewed for this (syscall, argument) pair is not
+        // a randomisation of a pinned position; it is the reason that
+        // position is worth touching at all.
+        if let Some(v) = tmpl.and_then(|t| self.kb.pick(rng, t.name, ai)) {
+            p.syscalls[si].args[ai] = Arg::lit(v);
+            return MutationResult::Mutated;
+        }
         // A path position is re-pointed at another *real* path rather than at a
         // random variable. This is Hydra's `StatMutator::havoc`, and it is the
         // argument-class operator's whole contribution on filesystem calls:
@@ -424,11 +482,21 @@ impl SysMutator {
         }
     }
 
-    pub fn mutate_once(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
+    /// One mutation, and which class it came from.
+    ///
+    /// The class is reported so that the caller can measure what each class
+    /// is worth: the run knows how often a structural edit produced new
+    /// coverage and how often an argument edit did, and that is what the
+    /// weight should be set from.
+    pub fn mutate_once(
+        &mut self,
+        rng: &mut impl Rng,
+        p: &mut Prog,
+    ) -> (MutationResult, MutClass) {
         if rng.random::<f64>() < self.p_structural {
-            self.structural(rng, p)
+            (self.structural(rng, p), MutClass::Structural)
         } else {
-            self.argument(rng, p)
+            (self.argument(rng, p), MutClass::Argument)
         }
     }
 
@@ -438,8 +506,8 @@ impl SysMutator {
     /// Rebuilding the arguments rather than copying the donor's variable table
     /// is what keeps the result executable: a variable index in the donor means
     /// something else here, or nothing at all. What migrates is the *shape* --
-    /// which syscall -- and shape is what unlocks code (FINDINGS_LEDGER §1b):
-    /// the biggest single gains came from compound programs built by editing
+    /// which syscall -- and shape is what unlocks code: the biggest single
+    /// gains came from compound programs built by editing
     /// diverse seeds, and this is the only operator that moves a shape between
     /// lineages instead of re-rolling one.
     pub fn splice_from(&mut self, rng: &mut impl Rng, p: &mut Prog, donor: &Prog) -> MutationResult {
@@ -457,7 +525,15 @@ impl SysMutator {
     }
 }
 
-fn pick_flags(rng: &mut impl Rng, gate: u64, excl: Excl) -> i64 {
+pub(crate) fn pick_flags(rng: &mut impl Rng, gate: u64, excl: &Excl) -> i64 {
+    // An enum draws one complete value. The bit logic below cannot produce
+    // F_SETLK (6) out of an OR of 7, nor SEEK_DATA (3) out of a whence OR.
+    if let Excl::Values(vals) = excl {
+        if vals.is_empty() {
+            return 0;
+        }
+        return vals[rng.random_range(0..vals.len())] as i64;
+    }
     if gate == 0 {
         return 0;
     }
@@ -517,6 +593,7 @@ fn pick_flags(rng: &mut impl Rng, gate: u64, excl: Excl) -> i64 {
             return v as i64;
         }
         Excl::Any => {}
+        Excl::Values(_) => return 0,
     }
     let mut chosen = all;
     // Partial Fisher-Yates: keep the first k, shuffle the rest behind them.
@@ -532,7 +609,7 @@ fn pick_flags(rng: &mut impl Rng, gate: u64, excl: Excl) -> i64 {
 /// takes (empty, 1, -1, the boundary sizes, and the directory modes).
 ///
 /// The tail of the list is the ext2 on-disk layout boundary set, added after
-/// S0 (docs/DEPTH_PLAN.md) measured what its absence cost: with nothing past
+/// a 2026-10-12 probe measured what its absence cost: with nothing past
 /// 4097 in this dictionary, no op the loop can invent ever crosses 48 KiB
 /// (12 direct blocks) or 4,243,456 B (the last single-indirect byte), so the
 /// indirect-block insert paths were unreachable by construction.
@@ -774,5 +851,96 @@ fn fd_arg(rng: &mut impl Rng, fds: &FdTable, want: ArgKind) -> Arg {
     match fds.pick(want, rng) {
         Some(v) => Arg::var(v),
         None => Arg::lit(AT_FDCWD),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prog::Prog;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    #[test]
+    fn the_weight_decides_which_class_an_edit_comes_from() {
+        // The tuner's whole job is to move this weight, so the weight has
+        // to actually decide the class.  At 0.05 nearly every edit is an
+        // argument one; at 0.95 nearly every edit is a structural one.
+        let table = SysTable::load("syscalls.txt").expect("table");
+        let kb = OpKb::load("operators.txt").expect("knowledge base");
+        let mut rng = StdRng::seed_from_u64(5);
+
+        for (weight, want, other) in [
+            (0.05f64, MutClass::Argument, MutClass::Structural),
+            (0.95f64, MutClass::Structural, MutClass::Argument),
+        ] {
+            let mut m = SysMutator::new(table.clone(), 96, None, kb.clone());
+            m.set_structural_weight(weight);
+            assert_eq!(m.structural_weight(), weight);
+            let mut counts = [0usize, 2];
+            for _ in 0..400 {
+                let mut p = Prog::default();
+                p.syscalls.push(crate::prog::Sc::new(0, vec![]));
+                let (_, class) = m.mutate_once(&mut rng, &mut p);
+                let i = match class {
+                    MutClass::Structural => 0,
+                    MutClass::Argument => 1,
+                };
+                counts[i] += 1;
+            }
+            let want_i = match want {
+                MutClass::Structural => 0,
+                MutClass::Argument => 1,
+            };
+            let other_i = match other {
+                MutClass::Structural => 0,
+                MutClass::Argument => 1,
+            };
+            assert!(
+                counts[want_i] > counts[other_i] * 3,
+                "at a weight of {weight} the class {want:?} should dominate: {counts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_weight_stays_inside_the_range_a_probability_can_take() {
+        let table = SysTable::load("syscalls.txt").expect("table");
+        let kb = OpKb::load("operators.txt").expect("knowledge base");
+        let mut m = SysMutator::new(table, 96, None, kb);
+        m.set_structural_weight(2.0);
+        assert_eq!(m.structural_weight(), 0.95);
+        m.set_structural_weight(-1.0);
+        assert_eq!(m.structural_weight(), 0.05);
+    }
+
+    #[test]
+    fn insertion_draws_the_reviewed_fallocate_modes() {
+        let table = SysTable::load("syscalls.txt").expect("table");
+        let kb = OpKb::load("operators.txt").expect("knowledge base");
+        let mut m = SysMutator::new(table, 96, None, kb);
+        let t = m
+            .table
+            .tmpls
+            .iter()
+            .find(|t| t.name == "fallocate")
+            .unwrap()
+            .clone();
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut reviewed = std::collections::HashSet::new();
+        let mut generic = 0;
+        for _ in 0..2000 {
+            let mut p = Prog::default();
+            let sc = m.build_call(&mut rng, &t, &mut p);
+            let a = &sc.args[1];
+            assert_eq!(a.is_variable, 0, "the mode is always a literal");
+            let v = a.payload as i64;
+            if [0i64, 2, 3, 4].contains(&v) {
+                reviewed.insert(v);
+            } else {
+                generic += 1;
+            }
+        }
+        assert_eq!(reviewed, [0i64, 2, 3, 4].iter().copied().collect());
+        assert!(generic > 0, "the gate must still be drawn sometimes");
     }
 }

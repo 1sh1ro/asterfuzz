@@ -516,7 +516,6 @@ def main():
                 "cases": [o["id"] for o in results
                           if s in o["findings"] + o["l2"]],
                 "note": prev.get("note", ""),
-                "issue": prev.get("issue", ""),
             })
         doc = {"version": 1,
                "description": "Recorded kernel behaviour that differs from "

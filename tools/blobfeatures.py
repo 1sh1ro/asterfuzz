@@ -20,8 +20,18 @@ import re
 import subprocess
 import sys
 
-PROFDATA = os.environ.get("ASTERFUZZ_LLVM_PROFDATA", "/home/ubuntu/af14/llvm-profdata")
-LD = os.environ.get("ASTERFUZZ_LD_LIBRARY_PATH", "/home/ubuntu/af14")
+# The nightly toolchain that built the coverage kernel carries its own
+# llvm-profdata; the af14 dir these defaulted to is gone. Same env names the
+# engine uses, so one variable drives both sides.
+PROFDATA = os.environ.get(
+    "ASTERFUZZ_LLVM_PROFDATA",
+    os.path.expanduser("~/.rustup/toolchains/"
+                       "nightly-2026-07-21-x86_64-unknown-linux-gnu/lib/"
+                       "rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata"))
+LD = os.environ.get(
+    "ASTERFUZZ_LD_LIBRARY_PATH",
+    os.path.expanduser("~/.rustup/toolchains/"
+                       "nightly-2026-07-21-x86_64-unknown-linux-gnu/lib"))
 PATTERN = "10aster_core2fs"
 BLOCKS = re.compile(r"Block counts: \[(.*)\]")
 
@@ -41,16 +51,25 @@ def bucket(c: int) -> int:
     return 8
 
 
-def main() -> None:
-    blob = sys.argv[1]
-    mode = sys.argv[2] if len(sys.argv) > 2 else "region"
-    pattern = sys.argv[3] if len(sys.argv) > 3 else PATTERN
+def features(blob: str, mode: str = "all", pattern: str = None) -> set:
+    """The set of feature strings `main()` would print, computed in-process.
+
+    Same parsing, same bucketing, same prefix vocabulary as the CLI -- the
+    oracle's Feedback imports this rather than shelling out, so the engine's
+    rule and the driver's rule cannot drift apart. `pattern` defaults to the
+    module's PATTERN (the fs filter the runs use); pass a wider string or
+    None-shaped pattern to widen the net.
+    """
+    if pattern is None:
+        pattern = PATTERN
     env = dict(os.environ, LD_LIBRARY_PATH=LD)
-    out = subprocess.run([PROFDATA, "show", "--all-functions", "--counts", blob],
+    out = subprocess.run([PROFDATA, "show", "--all-functions", "--counts",
+                          blob],
                          capture_output=True, env=env, text=True,
                          errors="replace").stdout
     cur = None
     in_fs = False
+    feats = set()
     for line in out.split("\n"):
         if (line.startswith("  ") and line.endswith(":")
                 and not line.startswith("  Counters:")
@@ -60,7 +79,8 @@ def main() -> None:
         elif in_fs and "Function count:" in line and mode in ("fn", "all"):
             c = int(line.split("Function count:")[1].strip())
             if c > 0:
-                print(f"fn:{cur}" if mode == "fn" else f"eb:{cur}:{bucket(c)}")
+                feats.add(f"fn:{cur}" if mode == "fn" else
+                          f"eb:{cur}:{bucket(c)}")
         elif in_fs and line.lstrip().startswith("Block counts:"):
             m = BLOCKS.search(line)
             if not m:
@@ -73,9 +93,18 @@ def main() -> None:
                 if c == 0:
                     continue
                 if mode == "region":
-                    print(f"rg:{cur}#{i}")
+                    feats.add(f"rg:{cur}#{i}")
                 else:
-                    print(f"rb:{cur}#{i}:{bucket(c)}")
+                    feats.add(f"rb:{cur}#{i}:{bucket(c)}")
+    return feats
+
+
+def main() -> None:
+    blob = sys.argv[1]
+    mode = sys.argv[2] if len(sys.argv) > 2 else "region"
+    pattern = sys.argv[3] if len(sys.argv) > 3 else PATTERN
+    for f in sorted(features(blob, mode, pattern)):
+        print(f)
 
 
 if __name__ == "__main__":
