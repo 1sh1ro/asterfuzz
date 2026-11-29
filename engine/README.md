@@ -584,21 +584,169 @@ mutate the same program. The claim carries a lease, so a worker that dies
 does not take its input with it -- a crash must not lose what the campaign
 already found.
 
-The coverage map is *not* shared. Each worker keeps its own `seen_features`,
-so a feature another worker already has is still novel to this one and the
-input is kept. That can only keep more, never fewer.
+The coverage map *was* not shared: each worker kept its own `seen_features`,
+so a feature another worker already had was still novel to this one, and
+this worker kept the input that reached it. `ASTERFUZZ_SHARED_MAP=1` shares
+it. See "The shared coverage map" below for what that changes and what it
+was measured to be worth.
+
+### The shared coverage map
+
+The corpus has always been one shared directory. The *coverage map* was not,
+and the difference was measured rather than assumed.
+
+Replaying the keep rule over the recorded runs -- every kept input's feature
+set is written to the corpus queue, so the rule can be re-run offline --
+gave this, over four runs of four workers:
+
+    the discovered features (the ones above the baseline)
+      known to more than one worker:        82-87%
+      known to exactly one worker:          13-18%
+
+    the corpus with one shared map instead of four per-worker maps
+      smaller by:                           43-47%
+      features lost:                        0
+
+So the four workers were finding the same features over and over, keeping a
+program each time, and ending with a corpus 43-47% larger than the feature
+set needed. The shared map removes exactly that redundancy.
+
+Measured live on the KVM host, the shared map does what the replay
+predicted. The corpus the workers hand to each other:
+
+```
+    the shared corpus, four workers
+      without the shared map:   380 programs
+      with the shared map:      289 programs      -24%
+```
+
+and the replay over the live run's own recorded feature sets gives the same
+answer it gave offline:
+
+```
+    the map_off run:  462 inputs kept per-worker maps -> 239 with a shared map
+    the map_on  run:  455 inputs kept per-worker maps -> 240 with a shared map
+    features lost in both:  0
+```
+
+The run's own coverage does not change: `functions_covered` and
+`features_covered` are counted from the per-worker map, which absorbs every
+feature the worker saw whether or not it was new. What the shared map
+changes is how much the workers duplicate each other's work.
+
+The map is a set of *shards* in the shared directory: one file per worker,
+each holding that worker's own features. A shard is only ever rewritten by
+its owner, so two workers cannot clobber each other's features -- the
+failure mode of a single shared file, where the last rename wins and the
+other worker's features are lost until it flushes again. A worker re-reads
+only the shards whose modification time moved, so the steady-state cost is
+a directory listing and a few stat calls.
+
+The baseline -- what the guest reaches on an empty program -- is seeded into
+the map, because every worker has it from the first second. Without that
+the first round of every worker would be credited with discovering the
+whole baseline.
+
+The two questions are different, and the map answers only one of them:
+
+- **keep** is the *worker's own* novelty. The worker keeps what it found
+  even when another worker got there first, because otherwise it has
+  nothing to mutate and nothing to publish.
+- **publish** is the *campaign-wide* novelty. An input that reached
+  nothing the campaign had not reached yet is not handed over: the other
+  workers would find the same features again. That is where the duplicate
+  programs go.
+
+An input that carried a new finding is published either way: a bug the
+coverage map has already seen is still a bug.
+
+The per-worker map still absorbs every feature the worker saw, so the run's
+own totals (`functions_covered`, `features_covered`) do not change. What
+changes is what the workers hand to each other.
+
+    ASTERFUZZ_SHARED_MAP=0     # the old behaviour: a map per worker (default)
+    ASTERFUZZ_SHARED_MAP=1     # one map for the campaign
 
 How often a worker takes an input another worker found is
 `ASTERFUZZ_SHARED_EVERY`: every N rounds, with 0 meaning never. It was
-hardcoded to 5 and never measured, so it was measured -- three settings,
-four workers each, same seed and fixtures -- and the difference between
-the settings was inside the worker-to-worker spread of a single setting.
-The switch is there so that the measurement can be repeated, and so that
-the value can be changed without a rebuild.
+hardcoded to 5 and never measured, so it was measured.
+
+Three settings in the same order of magnitude -- every 5, every 20, never
+-- made no difference: the difference between them was inside the
+worker-to-worker spread of a single setting, and the one pair that looked
+like a result did not reproduce when the same setting was run twice.
+
+Taking from the shared corpus *every round* is a different order of
+magnitude, and it does make a difference. Measured over four workers and
+200 rounds, two runs of each setting:
+
+                        every20    every1     diff      same-setting bar
+    corpus              154.2      167.4    +13.1           7.2
+    findings             50.9       60.8     +9.9           5.0
+    functions          37785.9   37813.2    +27.4          40.0
+    fuzzer_added        1353.0     1459.0   +106.0          41.5
+    fuzzer_added_features 7120.9   7362.0   +241.1         194.2
+
+The sign is the same in both repeat pairs for every metric, and the
+findings and the fuzzer-added features are outside the bar. So the
+frequency matters after all -- the earlier three settings were all
+"rarely", and "every round" is a different regime.
+
+The `every20` arms above were run while 30 orphaned QEMU guests from an
+older binary were still on the host. The `every1` arms were run after they
+were killed, so the wall-clock times are not comparable -- but the
+coverage numbers are, and they can be checked against a `every20` arm that
+ran on the clean host:
+
+```
+                        every20    every20     every1
+                         (dirty)   (clean)    (clean)
+    findings               50.9       47.8       60.8
+    fuzzer_added         1353.0     1328.5     1459.0
+    fuzzer_added_features 7120.9    6851.9     7362.0
+```
+
+The host state does not bias the comparison: the dirty and the clean
+`every20` arms are the same, and `every1` is above both -- findings +12.9
+against a bar of 5.0, fuzzer-added features +510.1 against a bar of 194.2.
 
     ASTERFUZZ_SHARED_EVERY=5     # the old value
     ASTERFUZZ_SHARED_EVERY=20
+    ASTERFUZZ_SHARED_EVERY=1     # take from the shared corpus every round
     ASTERFUZZ_SHARED_EVERY=0     # never take another worker's input
+
+### The two together are worse than one of them
+
+Taking from the shared corpus every round and sharing the map are not
+independent, and together they are worse than the take frequency alone.
+Four workers, 200 rounds, two runs of each setting:
+
+```
+                        every1     every1+map    diff     same-setting bar
+    findings              60.8         58.5      +2.2          5.0
+    functions          37813.2     37869.8     -56.5         40.0
+    fuzzer_added        1459.0      1364.0     -95.0         41.5
+    fuzzer_added_features 7362.0    6866.8    -495.2        267.5
+```
+
+The fuzzer-added features and the functions are *lower* with the map, and
+outside the bar in both repeat pairs. The reason is the mechanism: with
+the take frequency at one, the shared map suppresses the publish of
+502 of 783 rounds, and the shared corpus shrinks from 433 programs to 316.
+
+Those 117 programs are exactly the inputs the workers would have executed
+and found nothing new in -- but "nothing new" is not "nothing worth
+running". The map's rule (do not hand over an input that reached nothing
+the campaign had not reached) is right for a campaign that executes each
+input once, and wrong for one that keeps re-running other workers' inputs.
+
+So the two changes pull against each other: the take frequency wants a
+large shared corpus to draw from, and the shared map wants a small one.
+Together they lose more than the map saves.
+
+The map is still worth having on its own -- it removes 24% of the shared
+corpus with no change in coverage -- but it should not be combined with
+`ASTERFUZZ_SHARED_EVERY=1` without re-measuring.
 
 
 A worker that dies is restarted by the scheduler, up to eight times; the

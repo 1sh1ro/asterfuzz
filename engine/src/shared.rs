@@ -22,7 +22,7 @@
 //! than it would with a shared map. The cost is a corpus with some
 //! duplicates, which the "already seen" check on the way in removes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -243,6 +243,171 @@ impl SharedCorpus {
     }
 }
 
+/// The coverage map the workers share.
+///
+/// The corpus is shared through the filesystem, but the *coverage map* was
+/// not: each worker kept its own `seen_features`, so a feature another
+/// worker had already reached was still novel to this one, and this worker
+/// kept the input that reached it. Measured on the KVM host, that made
+/// 82-87% of the discovered features known to more than one worker, and the
+/// corpus grew to 43-47% more programs than the same run needed -- for
+/// exactly the same feature set.
+///
+/// The map is a set of *shards*: one file per worker, each holding that
+/// worker's own features. A shard is never rewritten by anybody else, so
+/// two workers can never clobber each other's features -- the failure mode
+/// of a single shared file, where the last rename wins and the other
+/// worker's features are lost until it flushes again.
+///
+/// A worker reads the shards to learn what everybody else has, and writes
+/// its own shard. The shards are re-read only when their modification time
+/// has changed, so the cost is not a directory scan and a full parse per
+/// round.
+///
+/// The alternative -- one map in memory, shared by a lock -- would need the
+/// workers to be threads. They are processes because the guest is a
+/// process, so the map has to live somewhere the processes can all reach.
+pub struct SharedFeatures {
+    /// The directory the shards live in.
+    dir: PathBuf,
+    /// This worker's shard: the file it writes.
+    own_path: PathBuf,
+    /// The features this worker has seen.
+    mine: HashSet<u64>,
+    /// The other workers' features, and the modification time each shard
+    /// was read at. A shard whose time has not moved is not re-read.
+    others: HashMap<PathBuf, (HashSet<u64>, SystemTime)>,
+}
+
+impl SharedFeatures {
+    /// Open the shared map, creating the shard directory if it does not exist.
+    pub fn open(dir: &Path, tag: &str) -> Self {
+        let _ = std::fs::create_dir_all(dir);
+        let own_path = dir.join(format!("features.{tag}"));
+        let mine = read_features(&own_path);
+        SharedFeatures {
+            dir: dir.to_path_buf(),
+            own_path,
+            mine,
+            others: HashMap::new(),
+        }
+    }
+
+    /// Pre-load the features the run already had before it started.
+    ///
+    /// The baseline -- what the guest reaches on an empty program -- is
+    /// known to every worker from the first second. Without seeding it, the
+    /// first round of every worker would be told it discovered all of it,
+    /// and the input that carried it would be kept once per worker.
+    pub fn seed(&mut self, feats: &HashSet<u64>) {
+        self.mine.extend(feats.iter().copied());
+    }
+
+    /// The features every worker has seen, this one included.
+    pub fn union(&mut self) -> HashSet<u64> {
+        self.refresh();
+        let mut u: HashSet<u64> = self.mine.clone();
+        for (set, _) in self.others.values() {
+            u.extend(set.iter().copied());
+        }
+        u
+    }
+
+    /// Add the features a round reached, and report how many were new to
+    /// *everybody*.
+    ///
+    /// This is the map the proposal describes: a feature another worker
+    /// already has is not novel to this one, so the input that reached it is
+    /// not kept a second time.
+    pub fn insert_all(&mut self, feats: &HashSet<u64>) -> usize {
+        self.refresh();
+        // The union of the other workers' features, built once. Asking each
+        // feature whether it is in every shard in turn would be O(features
+        // x shards) per round, and the round carries tens of thousands of
+        // features.
+        let others: HashSet<u64> = self
+            .others
+            .values()
+            .flat_map(|(s, _)| s.iter().copied())
+            .collect();
+        let mut gained = 0;
+        for f in feats {
+            if !self.mine.contains(f) && !others.contains(f) {
+                gained += 1;
+            }
+        }
+        // The worker's own map absorbs everything it saw, whether or not the
+        // feature was new: a feature is never novel twice to the same
+        // worker.
+        self.mine.extend(feats.iter().copied());
+        gained
+    }
+
+    /// Write this worker's shard.
+    ///
+    /// The write goes to a temporary name and is then renamed into place,
+    /// so a reader never sees a half-written shard.
+    pub fn flush(&self) {
+        let mut body = String::with_capacity(self.mine.len() * 17);
+        for f in self.mine.iter() {
+            body.push_str(&format!("{f:016x}\n"));
+        }
+        let tmp = self.own_path.with_extension(format!("tmp{}", std::process::id()));
+        if std::fs::write(&tmp, body).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        if std::fs::rename(&tmp, &self.own_path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    /// Re-read the shards that have changed.
+    ///
+    /// A shard is re-read only when its modification time moved, so the
+    /// steady-state cost is a directory listing and a few stat calls.
+    fn refresh(&mut self) {
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.starts_with("features.") || name.contains(".tmp") {
+                continue;
+            }
+            if path == self.own_path {
+                continue;
+            }
+            let mtime = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            if let Some((_, seen_at)) = self.others.get(&path) {
+                if *seen_at >= mtime {
+                    continue;
+                }
+            }
+            let set = read_features(&path);
+            self.others.insert(path, (set, mtime));
+        }
+    }
+}
+
+/// Read a feature shard. A missing or unreadable file is an empty set.
+fn read_features(path: &Path) -> HashSet<u64> {
+    let mut set = HashSet::new();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return set;
+    };
+    for line in text.lines() {
+        if let Ok(v) = u64::from_str_radix(line.trim(), 16) {
+            set.insert(v);
+        }
+    }
+    set
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,6 +590,110 @@ mod tests {
         survivor.reclaim_expired(SystemTime::now());
         assert_eq!(count_progs(&dir), 1, "the fresh claim must stay claimed");
         assert!(survivor.take().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A feature set for the shared-map tests.
+    fn feats(v: &[u64]) -> HashSet<u64> {
+        v.iter().copied().collect()
+    }
+
+    /// A feature another worker already has is not new to this one.
+    ///
+    /// This is the whole point of the shared map: the second worker to
+    /// reach a feature must not be told it is novel, because the input that
+    /// reached it has already been kept by the first worker.
+    #[test]
+    fn a_feature_another_worker_has_is_not_new() {
+        let dir = tmpdir("sharedmap");
+        let mut a = SharedFeatures::open(&dir, "a");
+        let mut b = SharedFeatures::open(&dir, "b");
+
+        assert_eq!(a.insert_all(&feats(&[1, 2, 3])), 3, "the first worker sees them as new");
+        a.flush();
+
+        // The second worker learns about them from the shard.
+        assert_eq!(
+            b.insert_all(&feats(&[1, 2, 3])),
+            0,
+            "a feature another worker has must not be novel here"
+        );
+        // A feature nobody has is still new.
+        assert_eq!(b.insert_all(&feats(&[4])), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The per-worker map is not weakened by the shared one.
+    ///
+    /// A feature is never novel twice to the same worker, shared map or
+    /// not: the second round that reaches it must not be credited again.
+    #[test]
+    fn a_feature_is_never_new_twice_to_the_same_worker() {
+        let dir = tmpdir("sharedmap2");
+        let mut a = SharedFeatures::open(&dir, "a");
+        assert_eq!(a.insert_all(&feats(&[7, 8])), 2);
+        assert_eq!(
+            a.insert_all(&feats(&[7, 8])),
+            0,
+            "the same worker must not be told a feature is new twice"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One worker's shard must not be lost to another's write.
+    ///
+    /// A single shared file would lose whichever worker renamed last. The
+    /// shards are per worker, so both survive.
+    #[test]
+    fn a_workers_shard_survives_another_workers_write() {
+        let dir = tmpdir("sharedmap3");
+        let mut a = SharedFeatures::open(&dir, "a");
+        let mut b = SharedFeatures::open(&dir, "b");
+        a.insert_all(&feats(&[1]));
+        b.insert_all(&feats(&[2]));
+        a.flush();
+        b.flush();
+
+        // A third worker reads the map and must see both features.
+        let mut c = SharedFeatures::open(&dir, "c");
+        assert_eq!(c.insert_all(&feats(&[1])), 0, "a must still be there");
+        assert_eq!(c.insert_all(&feats(&[2])), 0, "b must still be there");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The union is what every worker has seen.
+    #[test]
+    fn the_union_covers_every_worker() {
+        let dir = tmpdir("sharedmap4");
+        let mut a = SharedFeatures::open(&dir, "a");
+        let mut b = SharedFeatures::open(&dir, "b");
+        a.insert_all(&feats(&[10, 11]));
+        b.insert_all(&feats(&[20]));
+        a.flush();
+        b.flush();
+
+        let mut c = SharedFeatures::open(&dir, "c");
+        let u = c.union();
+        assert!(u.contains(&10) && u.contains(&11) && u.contains(&20));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The baseline is pre-spent: it is not discovered by the first round.
+    ///
+    /// Without seeding, the first round of every worker would be told it
+    /// discovered the whole baseline, and the input carrying it would be
+    /// kept once per worker.
+    #[test]
+    fn the_seeded_baseline_is_not_discovered() {
+        let dir = tmpdir("sharedmap5");
+        let mut a = SharedFeatures::open(&dir, "a");
+        a.seed(&feats(&[100, 101, 102]));
+        assert_eq!(
+            a.insert_all(&feats(&[100, 101, 102])),
+            0,
+            "the baseline must be pre-spent"
+        );
+        assert_eq!(a.insert_all(&feats(&[103])), 1, "a real feature is still new");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

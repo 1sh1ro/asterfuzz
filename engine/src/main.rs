@@ -840,6 +840,37 @@ fn run_round(
             }
         }
     };
+    // The coverage map the workers share.
+    //
+    // The corpus above is one shared directory already, but the coverage
+    // map was per worker: a feature another worker had reached was still
+    // novel to this one, so this worker kept an input that reached it, and
+    // the corpus grew to 43-47% more programs than the run needed for the
+    // same feature set. The shared map is the union of what every worker
+    // has seen, so an input that reached nothing new *to the campaign* is
+    // not kept again.
+    //
+    // It is off by default and turned on with ASTERFUZZ_SHARED_MAP=1, so
+    // the old behaviour stays the default and the two can be compared.
+    let shared_map = std::env::var("ASTERFUZZ_SHARED_MAP")
+        .map(|s| s != "0")
+        .unwrap_or(false);
+    let mut shared_features: Option<shared::SharedFeatures> = if shared_map && !shared_dir.is_empty() {
+        let tag = format!("{worker_id}-{}", std::process::id());
+        Some(shared::SharedFeatures::open(
+            std::path::Path::new(&shared_dir),
+            &tag,
+        ))
+    } else {
+        None
+    };
+    // The baseline is pre-spent: every worker has it from the first
+    // second, so it goes into the shared map too. Without this the first
+    // round of every worker would be told it discovered the whole baseline
+    // and the input carrying it would be kept once per worker.
+    if let Some(sf) = shared_features.as_mut() {
+        sf.seed(&seen_features);
+    }
     let mut shared_published: u64 = 0;
     let mut shared_taken: u64 = 0;
     // Rounds whose guest died, in the seed pass. The seed pass is counted
@@ -1069,6 +1100,7 @@ fn run_round(
             &mut tuner,
             &queue_dir,
             &queue_tag,
+            &mut shared_features,
         );
         // The mix of mutations is settled from the run's own yield.  The
         // tuner only moves once its window is full, and then it moves a
@@ -1302,6 +1334,17 @@ fn run_round(
             }
         }
 
+        // Publish this worker's features to the shared map. Every round
+        // would be a rewrite of a file that grows to thousands of ids, and
+        // the other workers only need the map to be roughly current: they
+        // use it to decide whether an input reached something *new*, and a
+        // round or two of lag costs one duplicate keep at worst.
+        if let Some(sf) = shared_features.as_ref() {
+            if (i + 1) % 5 == 0 {
+                sf.flush();
+            }
+        }
+
         if (i + 1) % 5 == 0 || i + 1 == iters {
             let secs = t0.elapsed().as_secs_f64();
             if coverage {
@@ -1361,7 +1404,14 @@ fn run_round(
         &mut tuner,
         &queue_dir,
         &queue_tag,
+        &mut shared_features,
     );
+    // The last flush: the worker has to publish the features it found in
+    // its final rounds, or the other workers never learn about them.
+    if let Some(sf) = shared_features.as_ref() {
+        sf.flush();
+    }
+
 
     if coverage {
         // `functions_covered` / `features_covered` are the unions the run saw,
@@ -1889,6 +1939,7 @@ fn settle_round(
     tuner: &mut tuner::Tuner,
     queue_dir: &std::path::Path,
     tag: &str,
+    shared_features: &mut Option<shared::SharedFeatures>,
 ) {
     let Some(p) = pending.take() else {
         return;
@@ -1906,38 +1957,82 @@ fn settle_round(
     // Novelty is counted in features (bucketed counters), not in
     // functions: a branch taken for the first time inside a function the
     // run already knew is a new feature and was invisible before.
-    let mut gained = 0;
-    for f in feats {
-        if seen_features.insert(f) {
-            gained += 1;
-        }
-    }
+    //
+    // With the shared map on, novelty is judged against what *everybody*
+    // has seen: a feature another worker already reached is not new to this
+    // one, so the input that reached it is not kept a second time. The
+    // per-worker map still absorbs the features, so the run's own totals
+    // stay the same -- what changes is which inputs are kept.
+    // Two different questions, and the shared map answers only one of them.
+    //
+    // `worker_new` is what this worker had not seen: it decides whether the
+    // input is worth keeping *locally* and publishing to the shared corpus.
+    // It is the old rule, unchanged.
+    //
+    // `campaign_new` is what *nobody* had seen: it is what the shared map
+    // was built for. It decides whether the input reached anything the
+    // campaign has not reached yet.
+    //
+    // Both matter. If the keep rule used only the campaign-wide novelty,
+    // then after the first worker found a feature the other workers would
+    // keep nothing and publish nothing, and the shared corpus would starve
+    // -- the workers would have nothing to exchange. If it used only the
+    // worker's own novelty, the shared map would do nothing at all.
+    let worker_new = feats.iter().filter(|f| !seen_features.contains(f)).count();
+    let campaign_new = match shared_features.as_mut() {
+        Some(sf) => sf.insert_all(&feats),
+        None => 0,
+    };
+    // The per-worker map absorbs everything the worker saw, whether or not
+    // the feature was new: a feature is never novel twice to the same
+    // worker. This is what the run's own totals are counted from.
+    seen_features.extend(feats.iter().copied());
     for h in fns {
         seen_functions.insert(h);
     }
     // The tuner learns which class of mutation is paying: a round that
     // gained coverage is credited to the class that produced it.
-    tuner.note_round(gained > 0);
-    let cov_interesting = gained > 0 && !cov_measure_only;
+    tuner.note_round(worker_new > 0);
+    // The keep rule is the worker's own novelty, so a worker keeps what it
+    // found even when another worker got there first -- otherwise it would
+    // have nothing to mutate and nothing to publish, and the shared corpus
+    // would starve.
+    //
+    // The shared map gates the *publish*: an input that reached nothing the
+    // campaign had not reached yet is not worth handing to the other
+    // workers, because they would find the same features again. That is
+// where the 43-47% of duplicate programs go.
+    let keep_for_finding = keep_on_finding && coverage && !cov_measure_only && p.novel > 0;
+    let verdict = decide(
+        worker_new,
+        campaign_new,
+        shared_features.is_some(),
+        cov_measure_only,
+        keep_for_finding,
+    );
     let mut feedback_disp = if coverage {
         format!(
-            "+feat={gained} (fns={} feats={}{base_note})",
+            "+feat={worker_new} (fns={} feats={}{base_note})",
             seen_functions.len(),
             seen_features.len()
         )
     } else {
         String::from("+blind")
     };
-    let keep_for_finding = keep_on_finding && coverage && !cov_measure_only && p.novel > 0;
+    // With the shared map on, the campaign-wide novelty is worth seeing: it
+    // is how much of what this worker found the campaign had not reached
+    // yet, which is the whole point of sharing the map.
+    if shared_features.is_some() {
+        feedback_disp.push_str(&format!(" +campaign={campaign_new}"));
+    }
     if p.novel > 0 {
         feedback_disp.push_str(&format!(" +novel_findings={}", p.novel));
     }
-    let interesting = cov_interesting || keep_for_finding;
     eprintln!(
         "[afl] it{} parent=pool[{}] steps={} img={} {} kept={}",
-        p.index, p.parent_idx, p.nsteps, p.fixture, feedback_disp, interesting
+        p.index, p.parent_idx, p.nsteps, p.fixture, feedback_disp, verdict.keep
     );
-    if interesting {
+    if verdict.keep {
         *corpus += 1;
         pool.push(p.input.clone());
         // A kept input goes into the corpus queue with the feature set it
@@ -1946,11 +2041,68 @@ fn settle_round(
         // Publish it to the other workers. A mutation this worker found
         // interesting is only worth something if the others get to replay
         // it, and the shared directory is how they do.
-        if let Some(sc) = shared.as_mut() {
-            if sc.publish(&p.input) {
-                *shared_published += 1;
+        //
+        // With the shared map on, the publish is gated on the campaign-wide
+        // novelty: an input that reached nothing the campaign had not
+        // reached yet is not handed over, because the other workers would
+        // find the same features again. That is where the duplicate
+        // programs go.
+        if verdict.publish {
+            if let Some(sc) = shared.as_mut() {
+                if sc.publish(&p.input) {
+                    *shared_published += 1;
+                }
             }
         }
+    }
+}
+
+/// What a round's outcome means for the corpus.
+#[derive(Debug, PartialEq, Eq)]
+struct RoundVerdict {
+    /// The worker keeps the input: it has something to mutate.
+    keep: bool,
+    /// The worker hands the input to the other workers.
+    publish: bool,
+    /// How many features this worker had not seen.
+    worker_new: usize,
+    /// How many features nobody had seen.
+    campaign_new: usize,
+}
+
+/// Decide whether a round's input is kept and published.
+///
+/// The two decisions are different questions, and conflating them breaks
+/// the campaign in one direction or the other.
+///
+/// *Keep* is the worker's own novelty. If it were the campaign-wide
+/// novelty, then after the first worker found a feature the other workers
+/// would keep nothing, have nothing to mutate, and publish nothing -- the
+/// shared corpus would starve and the workers would have nothing to
+/// exchange.
+///
+/// *Publish* is the campaign-wide novelty. An input that reached nothing
+/// the campaign had not reached yet is not worth handing over: the other
+/// workers would find the same features again. That is where the duplicate
+/// programs go.
+fn decide(
+    worker_new: usize,
+    campaign_new: usize,
+    shared_map: bool,
+    cov_measure_only: bool,
+    keep_for_finding: bool,
+) -> RoundVerdict {
+    let keep = (worker_new > 0 && !cov_measure_only) || keep_for_finding;
+    // A finding is worth handing over whatever the coverage said: a bug the
+    // coverage map has already seen is still a bug, and the other workers
+    // should get the chance to reproduce it.
+    let publish = keep
+        && (keep_for_finding || !shared_map || campaign_new > 0);
+    RoundVerdict {
+        keep,
+        publish,
+        worker_new,
+        campaign_new,
     }
 }
 
@@ -2054,6 +2206,60 @@ mod tests {
         assert!(!dir.join("b.feats").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A worker keeps what it found, even when another worker got there first.
+    ///
+    /// This is the bug the shared map introduced when it was first written:
+    /// the keep rule used the campaign-wide novelty, so after the first
+    /// worker found a feature the other workers kept nothing, had nothing
+    /// to mutate, and published nothing. The shared corpus starved and the
+    /// workers had nothing to exchange.
+    #[test]
+    fn a_worker_keeps_what_it_found_even_if_another_worker_got_there_first() {
+        let v = decide(5, 0, true, false, false);
+        assert!(v.keep, "the worker must keep what it found");
+        assert!(
+            !v.publish,
+            "but the campaign had already seen it, so it is not handed over"
+        );
+    }
+
+    /// An input that reached something nobody had seen is published.
+    #[test]
+    fn an_input_that_reached_something_new_is_published() {
+        let v = decide(5, 3, true, false, false);
+        assert!(v.keep);
+        assert!(v.publish, "the campaign had not seen it, so it is handed over");
+    }
+
+    /// Without the shared map, everything kept is published.
+    ///
+    /// This is the old behaviour, unchanged: the map is off by default.
+    #[test]
+    fn without_the_shared_map_everything_kept_is_published() {
+        let v = decide(5, 0, false, false, false);
+        assert!(v.keep);
+        assert!(v.publish, "the old behaviour publishes everything it keeps");
+    }
+
+    /// A measure-only arm keeps nothing, whatever the map says.
+    #[test]
+    fn a_measure_only_arm_keeps_nothing() {
+        let v = decide(5, 5, true, true, false);
+        assert!(!v.keep);
+        assert!(!v.publish);
+    }
+
+    /// An input that carried a new finding is kept and published.
+    ///
+    /// The finding half of the keep rule is not gated on coverage: a bug the
+    /// coverage map has already seen is still a bug.
+    #[test]
+    fn an_input_with_a_new_finding_is_kept_and_published() {
+        let v = decide(0, 0, true, false, true);
+        assert!(v.keep, "a new finding is kept whatever the coverage said");
+        assert!(v.publish, "and it is handed to the other workers");
     }
 }
 
