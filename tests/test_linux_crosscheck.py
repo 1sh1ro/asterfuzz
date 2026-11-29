@@ -26,6 +26,7 @@ from oracle.program import (  # noqa: E402
     LONG, STRING, Arg, Program, Syscall, Variable)
 from tools.linux_crosscheck import (  # noqa: E402
     LINUX_NR, NR_TO_NAME, PATH_ARGS, Replayer, errname, parse_detail)
+from tools.reference_kernel import HostKernel, XATTR_NAME_IDX  # noqa: E402
 
 
 def verdict(model_want, guest_got, linux_got):
@@ -120,7 +121,7 @@ def test_a_literal_argument_keeps_its_sign():
                               Arg(index=0, is_variable=1),
                               Arg(value=0), Arg(value=0)],
                              ret_index=-1)]
-    r = Replayer(prog, "/tmp")
+    r = Replayer(prog, "/tmp", HostKernel())
     val, _ = r.resolve(prog.syscalls[0].args[0])
     assert val == -100
 
@@ -137,7 +138,7 @@ def test_a_variable_starts_with_the_value_the_wire_carried():
                              [Arg(index=0, is_variable=1),
                               Arg(index=1, is_variable=1),
                               Arg(value=0)], ret_index=-1)]
-    r = Replayer(prog, "/tmp")
+    r = Replayer(prog, "/tmp", HostKernel())
     val, vtype = r.resolve(prog.syscalls[0].args[0])
     assert val == b"a/b\x00"
     assert vtype == STRING
@@ -147,22 +148,20 @@ def test_a_variable_starts_with_the_value_the_wire_carried():
 
 
 def test_a_path_argument_is_not_confused_with_an_xattr_name():
-    # `lsetxattr(path, name, value, flags)`: the name is a name, not a path.
-    # Rewriting it into the scratch root would make the kernel look for a
-    # file that does not exist, and answer ENOENT for a call that is fine.
-    assert PATH_ARGS["lsetxattr"] == (0, 1)
-    assert PATH_ARGS["setxattr"] == (0, 1)
-    assert PATH_ARGS["getxattr"] == (0, 1)
-
-
-    # `lsetxattr(path, name, value, flags)`: the name is a name, not a path.
-    # The table lists it, and the name is checked before the path, so the
-    # name is never rewritten into the scratch root -- which would make the
-    # kernel look for a file that does not exist and answer ENOENT for a
-    # call that is fine.
-    assert PATH_ARGS["lsetxattr"] == (0, 1)
-    assert PATH_ARGS["setxattr"] == (0, 1)
-    assert PATH_ARGS["getxattr"] == (0, 1)
+    # `lsetxattr(path, name, value, flags)`: the name is a name, not a
+    # path. Rewriting it into the scratch root would make the kernel
+    # look for a file that does not exist, and answer ENOENT for a call
+    # that is fine.
+    #
+    # The path is the first argument and the name is the second, and the
+    # name is checked before the path, so the name is never rewritten
+    # into the scratch root.
+    assert PATH_ARGS["lsetxattr"] == (0,)
+    assert PATH_ARGS["setxattr"] == (0,)
+    assert PATH_ARGS["getxattr"] == (0,)
+    assert XATTR_NAME_IDX["lsetxattr"] == 1
+    assert XATTR_NAME_IDX["setxattr"] == 1
+    assert XATTR_NAME_IDX["getxattr"] == 1
     assert errname(22) == "EINVAL"
     assert errname(29) == "ESPIPE"
     assert errname(95) == "EOPNOTSUPP"

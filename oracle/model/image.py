@@ -47,7 +47,16 @@ def tree_from_image(img, max_nodes=4000, max_depth=12):
                    mode & 0xF000)
         if typ is None:
             return None
-        node = t._node(typ, uid=uid, mode=mode & 0o7777, size=size, nlink=nlink)
+        # The group is a separate word from the owner, and the permission
+        # check needs it: a caller who does not own the file is allowed
+        # in if their group matches and the group bits say so. Reading
+        # the owner twice put every file in group 0, which is a group no
+        # program runs in.
+        gid = L.inode_gid(ino)
+        if gid is None:
+            gid = 0
+        node = t._node(typ, uid=uid, gid=gid, mode=mode & 0o7777,
+                       size=size, nlink=nlink)
         if typ == "symlink":
             # A symlink short enough to fit -- all of ours are -- stores its
             # target *inline in i_block*, not in a block the i_block array
