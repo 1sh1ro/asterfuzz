@@ -1,21 +1,13 @@
-"""L1 must catch every way the guest can die, and nothing that is not a death.
-
-The failure this guards against is asymmetric: a missed death is a round that
-looks clean, which is the worst thing an L1 can do. A false positive costs a
-boot and a human's attention. The signature list is therefore wide, and the
-false-positive cases below are the ones that actually bit -- a filename
-containing the words "page fault" is a real example from the fuzzer's own
-seed names.
-"""
+"""The L1 console parser recognizes native panic records and fatal diagnostics."""
 import sys
 
 sys.path.insert(0, ".")
 
-from oracle.checks.l1_crash import CrashOracle, PANIC_SIGNS       # noqa: E402
+from oracle.checks.l1_crash import CrashOracle, parse_panic       # noqa: E402
 
 
 class _Round:
-    """Just the one attribute the crash oracle reads."""
+    """The crash oracle receives the console for one round."""
 
     def __init__(self, console):
         self.console = console
@@ -25,16 +17,14 @@ def _caught(console):
     return bool(CrashOracle().check(_Round(console)))
 
 
-# Each of these is a shape the kernel or the CPU really prints.
 DEATHS = [
     ("asterinas oops", "ERROR : Uncaught panic:\n\tboom\n\tat /k/x.rs:1\n"),
     ("divide by zero", "ERROR : Uncaught panic:\n\tattempt to divide by zero\n"),
     ("todo", "ERROR : Uncaught panic:\n\tnot yet implemented\n"),
-    ("alloc slot", "ERROR : Failed to allocate a large slot\n"),
-    ("heap layout", "Heap allocation error, layout =\n"),
-    ("nomemory unwrap",
-     "called `Result::unwrap()` on an `Err` value: NoMemory\n"),
-    ("bare panicked at", "thread 'main' panicked at src/fs.rs:8:5:\n"),
+    ("allocator abort", "ERROR : Heap allocation error, layout = Layout {\n"),
+    ("OSTD panic", "Non-resettable panic! PanicInfo {\n"),
+    ("panic handler panicked", "The panic handler panicked PanicInfo {\n"),
+    ("truncated native header", "Uncaught panic:\n"),
     ("exception double fault", "EXCEPTION: Double Fault\n"),
     ("page fault", "EXCEPTION: Page Fault\n"),
     ("general protection", "General protection fault\n"),
@@ -46,9 +36,15 @@ NOT_DEATHS = [
     ("clean boot", "[SX 0] openat r=3 e=0\n[SXEND]\n[FDONE]\n"),
     ("refused syscall", "[SX 0] openat r=-13 e=13\n[SXEND]\n"),
     ("md5 walk", "[CT_START]\n344f1a2b  /mnt/x\n[CT_END]\n"),
-    # The words appear in a filename the fuzzer itself can create.
     ("ls line naming a file 'page fault notes'",
      "[LS_START]\n-rw-r--r-- 1 0 0 4 Jan 1 00:00 page fault notes\n[LS_END]\n"),
+    ("ls line naming a file 'a-NoMemory.txt'",
+     "[LS_START]\n-rw-r--r-- 1 0 0 4 Jan 1 00:00 a-NoMemory.txt\n[LS_END]\n[FDONE]\n"),
+    ("ls line with panic text in a filename",
+     "-rw-r--r-- 1 0 0 4 Jan 1 00:00 Uncaught panic:\n"),
+    ("allocation error without abort", "ERROR : Failed to allocate a large slot\n"),
+    ("userspace panic", "thread 'main' panicked at src/fs.rs:8:5:\n"),
+    ("Linux-style report", "BUG: KASAN: slab-out-of-bounds\n"),
 ]
 
 
@@ -62,20 +58,19 @@ def test_nothing_else_is_called_a_crash():
     assert not fired, f"L1 false positive on: {fired}"
 
 
-def test_every_signature_has_a_producer_in_this_kernel():
-    """No Linux wording: every entry is printed by something Asterinas runs.
-
-    The list used to carry six Linux strings (Kernel panic, KASAN:, kernel BUG
-    at, ...). Asterinas is no_std Rust with no such macros and no KASAN
-    runtime, so nothing could ever match them -- dead signatures that read as
-    coverage.
-    """
-    for linux_only in ("Kernel panic", "KASAN:", "AddressSanitizer",
-                       "kernel BUG at", "BUG: unable to handle", "BUG: KASAN"):
-        assert linux_only not in PANIC_SIGNS, linux_only
-    for produced in ("Uncaught panic", "Failed to allocate", "panicked at",
-                     "attempt to divide by zero", "Triple fault"):
-        assert produced in PANIC_SIGNS, produced
+def test_native_panic_uses_only_its_own_location():
+    console = (
+        "[   1.000] INFO  : earlier assertion at /build/kernel/unrelated.rs:12\n"
+        "\x1b[32m[   2.000]\x1b[0m \x1b[31mERROR\x1b[0m : Uncaught panic:\n"
+        "\tspawn task failed: NoMemory\n"
+        "\tat kernel/core/src/thread/task.rs:135\n"
+        "\ton CPU 0 by thread Some(Thread)\n"
+    )
+    panic = parse_panic(console)
+    assert panic.location == ("kernel/core/src/thread/task.rs", 135)
+    f = CrashOracle().check(_Round(console))[0]
+    assert f["dedup"] == "crash:kernel/core/src/thread/task.rs:spawn task failed"
+    assert "task.rs:135" in f["detail"]
 
 
 def test_a_fault_carries_its_own_dedup_key():

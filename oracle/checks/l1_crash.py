@@ -1,132 +1,103 @@
-"""L1: did the guest die or hang?
+"""L1 diagnostics from the guest console and the executor's timeout."""
 
-Two defect classes in one module because they share an evidence source (the
-console and the wall clock) and a consequence: the boot never reached umount,
-so every later layer must stay silent.
-
-The panic signature is `file + error class`, never the line number. Upstream
-moved `parse_gpt` down a few lines without fixing any of its three bugs, and a
-line-keyed baseline then reported every case as both new and vanished at once.
-The line is still recorded in the detail, because that is what a human needs
-in order to look.
-"""
 import re
+from dataclasses import dataclass
 
 from .. import config
 from ..base import Oracle
 
-# Every way the guest can report that it died.
-#
-# Each entry below is traceable to a producer that exists in THIS kernel, and
-# the ones that are not were deleted: `Kernel panic`, `AddressSanitizer`,
-# `KASAN:`, `kernel BUG at`, `BUG: unable to handle` and `BUG: KASAN` are Linux
-# wording -- Asterinas is no_std Rust with no `panic("Kernel panic - not
-# syncing")` macro and no KASAN runtime (`osdk` has no sanitizer option), so
-# those strings could never appear. Keeping them meant six signatures that no
-# input could ever match, which reads as coverage and is not.
-#
-# Three groups remain, each with the producer named:
-#
-#   1. Asterinas's own panic printer (kernel/core/src/thread/oops.rs:101):
-#        "Uncaught panic:" is its prefix, printed for EVERY caught panic.
-#   2. Messages rustc generates, which arrive under that prefix or alone if a
-#      task aborts before oops runs:
-#        "attempt to divide by zero"  core/src/panicking.rs (panic_const_div_by_zero)
-#        "not yet implemented"        core/src/panicking.rs (todo!())
-#        "panicked at"                core/src/panicking.rs (default hook format)
-#   3. The allocator and the CPU, which report without going through oops:
-#        "Failed to allocate" / "Heap allocation error" / NoMemory / OutOfMemory
-#        Triple fault, and the CPU-fault phrasings in FAULT_PATTERNS below.
-#
-# A signature this list misses is a crash the run reports as a clean boot,
-# which is the worst failure mode an L1 can have -- so the rule is not "only
-# what we have seen", it is "only what has a producer in this kernel".
-PANIC_SIGNS = [
-    # 1. Asterinas's panic printer. This one prefix catches every panic that
-    #    reaches oops; the message-specific entries below are what let two
-    #    different panics get different dedup keys.
+
+# These are emitted by the kernel panic handler and the OSTD fallback handler.
+PANIC_SIGNS = (
     "Uncaught panic",
-    # 2. rustc-generated messages.
-    "not yet implemented",
-    "attempt to divide by zero",
-    "panicked at",
-    "thread panicked",
-    # 3. Allocator failures: the guest prints these and then halts or loops,
-    #    and neither shows up as "Uncaught panic".
-    "Failed to allocate",
-    "Heap allocation error",
-    "out of memory",
-    "OutOfMemory",
-    "NoMemory",
-    # 4. Boot-level failures that end the machine before any Rust code reports.
-    "Triple fault",
-    "unhandled signal",
-    "RUST_BACKTRACE",
-]
+    "Non-resettable panic!",
+    "The panic handler panicked",
+)
 
-PANIC_AT_RE = re.compile(r"\bat (/\S+?\.rs):\d+")
+_ANSI_COLOR = re.compile(r"\x1b\[[0-9;]*m")
+_LOG_PREFIX = r"[ \t]*(?:\[[ \t]*\d+(?:\.\d+)?\][ \t]*)?(?:ERROR[ \t]*:[ \t]*)?"
+_EARLY_HEADERS = "|".join(re.escape(marker) for marker in PANIC_SIGNS[1:])
+_PANIC_HEADER = re.compile(
+    rf"^{_LOG_PREFIX}(?:(?P<main>{PANIC_SIGNS[0]}):[ \t]*\r?$"
+    rf"|(?P<early>{_EARLY_HEADERS})(?=[ \t\r\n]|$))",
+    re.MULTILINE,
+)
+_PANIC_LOCATION = re.compile(r"at (.+\.rs):(\d+)(?::\d+)?")
 
-# CPU-level faults, anchored to the phrasing the CPU and the kernel use. Case
-# insensitive because Asterinas prints "Page Fault" while other printers use
-# "page fault", and a filename can contain either.
-FAULT_PATTERNS = [
-    re.compile(r"\bEXCEPTION:\s*(Double|Page|General Protection)\s*Fault", re.I),
-    re.compile(r"\bDouble Fault\b", re.I),
-    re.compile(r"\bGeneral protection fault\b", re.I),
-    re.compile(r"\binvalid opcode\b", re.I),
-]
+# The allocator emits this diagnostic immediately before aborting.
+_HEAP_ABORT = re.compile(
+    rf"^{_LOG_PREFIX}Heap allocation error, layout[ \t]*=", re.MULTILINE,
+)
+# Keep standalone machine fault records for cases with no Rust panic report.
+_MACHINE_FAULT = re.compile(
+    rf"^{_LOG_PREFIX}(?P<fault>"
+    r"EXCEPTION:[ \t]*(?:Double|Page|General Protection)[ \t]+Fault"
+    r"|Double Fault|General protection fault|invalid opcode|Triple fault)"
+    r"(?::[^\r\n]*)?[ \t]*\r?$",
+    re.MULTILINE | re.IGNORECASE,
+)
 
 
-def panic_signature(console: str, keyword: str):
-    """(dedup key, detail) for a panic narrowed to what actually went wrong.
+@dataclass(frozen=True)
+class PanicReport:
+    marker: str
+    message: str = ""
+    location: tuple[str, int] | None = None
 
-    A single `crash:Uncaught panic` key for every panic makes five distinct
-    crashes look like one bug, and an out-of-memory task spawn
-    indistinguishable from a divide-by-zero. Asterinas prints the message and
-    an `at <file>:<line>` for every uncaught panic, so the signature uses the
-    file plus the message and drops the line.
 
-    Falls back to the bare keyword when the console does not have the shape (a
-    truncated console, a different panic printer): a coarse signature beats no
-    finding.
-    """
-    at = PANIC_AT_RE.search(console)
-    message = ""
-    if keyword in console:
-        tail = console.split(keyword, 1)[1]
-        for line in tail.splitlines()[1:]:
-            line = line.strip()
-            if not line:
-                continue
-            if line.startswith("at "):
-                break
-            message = line
+def parse_panic(console: str) -> PanicReport | None:
+    """Find a native panic record, including a record cut short by guest exit."""
+    console = _ANSI_COLOR.sub("", console)
+    header = _PANIC_HEADER.search(console)
+    if header is None:
+        return None
+    if header.group("early"):
+        return PanicReport(header.group("early"))
+
+    # The normal handler indents its continuation lines. Keep the source
+    # location within this record and stop at its CPU/thread line.
+    message = []
+    for line in console[header.end():].splitlines()[1:]:
+        if not line.startswith(("\t", " ")):
             break
-    # The kernel root is a build host's path; keep the part that identifies
-    # the source file so two machines' consoles agree.
+        field = line.strip()
+        if field.startswith("on CPU "):
+            break
+        location = _PANIC_LOCATION.fullmatch(field)
+        if location:
+            return PanicReport(
+                header.group("main"), "\n".join(message),
+                (location[1], int(location[2])),
+            )
+        if field:
+            message.append(field)
+    return PanicReport(header.group("main"), "\n".join(message))
+
+
+def _panic_signature(report: PanicReport) -> tuple[str, str]:
+    site = ""
     path = ""
-    if at:
-        path = at.group(1)
-        for root in ("/kernel/", "/ostd/"):
-            if root in path:
-                path = path[path.index(root) + 1:]
-                break
-        else:
-            path = path.rsplit("/", 1)[-1]
-    if not path and not message:
-        return "crash:" + keyword, f"panic signature: {keyword}"
-    narrow = message.split(":", 1)[0] if message else ""
-    key = "crash:" + ":".join(p for p in (path, narrow) if p)
-    detail = f"panic signature: {keyword}"
-    if message:
-        detail += f" -- {message}"
-    if path:
-        detail += f" at {path}"
-    return key, detail
+    if report.location:
+        source, line = report.location
+        root = re.search(r"(?:^|/)((?:kernel|ostd)/.+)$", source)
+        path = root[1] if root else source.rsplit("/", 1)[-1]
+        site = f" at {path}:{line}"
+
+    headline = report.message.partition("\n")[0]
+    narrow = headline.partition(":")[0]
+    identity = ":".join(part for part in (path, narrow) if part)
+    key = "crash:" + (identity or report.marker)
+    description = f" -- {headline}" if headline else ""
+    return key, f"panic signature: {report.marker}{description}{site}"
+
+
+def panic_signature(console: str, keyword: str) -> tuple[str, str]:
+    """Return a stable signature for a panic or a truncated saved log."""
+    return _panic_signature(parse_panic(console) or PanicReport(keyword))
 
 
 class CrashOracle(Oracle):
-    """A panic signature in the console. First one wins; one panic per boot."""
+    """Report a native kernel panic or a standalone fatal diagnostic."""
 
     name = "l1.crash"
     layer = "L1"
@@ -134,18 +105,25 @@ class CrashOracle(Oracle):
     gate = "always"
 
     def check(self, r):
-        for sig in PANIC_SIGNS:
-            if sig in r.console:
-                key, detail = panic_signature(r.console, sig)
-                return [{"kind": "crash", "layer": "L1",
-                         "dedup": key, "detail": detail}]
-        for pat in FAULT_PATTERNS:
-            m = pat.search(r.console)
-            if m:
-                word = m.group(0).strip()
-                return [{"kind": "crash", "layer": "L1",
-                         "dedup": "crash:fault:" + word.lower().replace(" ", "-"),
-                         "detail": f"panic signature: {word}"}]
+        panic = parse_panic(r.console)
+        if panic:
+            key, detail = _panic_signature(panic)
+            return [{"kind": "crash", "layer": "L1",
+                     "dedup": key, "detail": detail}]
+
+        console = _ANSI_COLOR.sub("", r.console)
+        if _HEAP_ABORT.search(console):
+            return [{"kind": "crash", "layer": "L1",
+                     "dedup": "crash:Heap allocation error",
+                     "detail": "guest allocator aborted after allocation failure"}]
+        fault = _MACHINE_FAULT.search(console)
+        if fault:
+            word = fault["fault"]
+            key = "crash:fault:" + word.lower().replace(" ", "-")
+            if word.lower() == "triple fault":
+                key = "crash:Triple fault"
+            return [{"kind": "crash", "layer": "L1",
+                     "dedup": key, "detail": f"machine fault: {word}"}]
         return []
 
 
