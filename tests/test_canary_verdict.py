@@ -97,6 +97,12 @@ def test_a_recognised_panic_suppresses_the_bare_exit_code():
         ["L1:panic:y.rs:other"]
 
 
+def test_a_native_panic_without_location_still_reports():
+    con = ("ERROR : Uncaught panic:\n\tboom\n\ton CPU 0 by thread None\n"
+           "[   3.000] INFO  : later diagnostic at /x/other.rs:92\n")
+    assert canary.l1_findings(con, canary.EXIT_PANIC, False) == ["L1:panic:other"]
+
+
 # ---- L2 ------------------------------------------------------------------
 
 def test_l2_signature_is_name_actual_expected():

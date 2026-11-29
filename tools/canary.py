@@ -33,13 +33,11 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
+from oracle.checks.l1_crash import parse_panic  # noqa: E402
+
 # What the guest prints for each syscall it issued:
 #   [SX 7] openat r=3 e=0
 SX_RE = re.compile(r"\[SX\s+(\d+)\]\s+(\w+)\s+r=(-?\d+)\s+e=(-?\d+)")
-
-# Asterinas prints the panic site: the file, the line, and the message.
-PANIC_RE = re.compile(r"Uncaught panic:(.*?)\n\s*at\s+(\S+)", re.S)
-LOCATION_RE = re.compile(r"([\w./-]+\.rs):(\d+)")
 
 # ...but the file:line is *not* stable either, and this repository has the
 # receipts. The baseline used to key every GPT panic on a line number
@@ -103,15 +101,14 @@ def l1_findings(console, rc, timed_out):
     out = []
     if timed_out:
         out.append("L1:hang")
-    m = PANIC_RE.search(console)
-    if m:
-        loc = LOCATION_RE.search(m.group(2) or "")
-        kind = panic_kind(m.group(1))
-        if loc:
-            out.append("L1:panic:%s:%s" % (os.path.basename(loc.group(1)),
-                                           kind))
+    panic = parse_panic(console)
+    if panic:
+        kind = panic_kind(panic.message)
+        if panic.location:
+            path, _ = panic.location
+            out.append(f"L1:panic:{os.path.basename(path)}:{kind}")
         else:
-            out.append("L1:panic:%s" % kind)
+            out.append(f"L1:panic:{kind}")
     if rc not in (EXIT_OK, EXIT_PANIC) and not out:
         # Neither a clean exit nor a panic we recognised: a triple fault, a
         # reboot loop cut short, a QEMU that refused to start.  Worth its own
@@ -255,11 +252,13 @@ def run_case(rec, ctx):
                 findings.append(sig)
     # The line number is deliberately not part of the signature, but a human
     # reading a red build needs it, so it is recorded next to it.
-    pm = PANIC_RE.search(obs["console"])
-    ploc = LOCATION_RE.search(pm.group(2) or "") if pm else None
+    panic = parse_panic(obs["console"])
+    panic_at = None
+    if panic and panic.location:
+        path, line = panic.location
+        panic_at = f"{path}:{line}"
     obs.update({"findings": findings, "l2": l2,
-                "panic_at": ("%s:%s" % (ploc.group(1), ploc.group(2)))
-                            if ploc else None,
+                "panic_at": panic_at,
                 "unmodelled": unmodelled(notes), "notes": notes[:3],
                 "expect_error": None})
     return obs
