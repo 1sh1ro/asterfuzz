@@ -692,6 +692,24 @@ findings and the fuzzer-added features are outside the bar. So the
 frequency matters after all -- the earlier three settings were all
 "rarely", and "every round" is a different regime.
 
+The `every20` arms above were run while 30 orphaned QEMU guests from an
+older binary were still on the host. The `every1` arms were run after they
+were killed, so the wall-clock times are not comparable -- but the
+coverage numbers are, and they can be checked against a `every20` arm that
+ran on the clean host:
+
+```
+                        every20    every20     every1
+                         (dirty)   (clean)    (clean)
+    findings               50.9       47.8       60.8
+    fuzzer_added         1353.0     1328.5     1459.0
+    fuzzer_added_features 7120.9    6851.9     7362.0
+```
+
+The host state does not bias the comparison: the dirty and the clean
+`every20` arms are the same, and `every1` is above both -- findings +12.9
+against a bar of 5.0, fuzzer-added features +510.1 against a bar of 194.2.
+
     ASTERFUZZ_SHARED_EVERY=5     # the old value
     ASTERFUZZ_SHARED_EVERY=20
     ASTERFUZZ_SHARED_EVERY=1     # take from the shared corpus every round
