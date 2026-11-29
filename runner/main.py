@@ -402,6 +402,7 @@ def main():
         for st in verdict.get("oracles", []):
             row = oracle_totals.setdefault(st["name"], {
                 "layer": st["layer"], "gate": st["gate"],
+                "active": st.get("active", True),
                 "applied": 0, "findings": 0})
             row["applied"] += 1 if st["applied"] else 0
             row["findings"] += st["findings"]

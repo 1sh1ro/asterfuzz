@@ -8,8 +8,9 @@ def print_oracle_registry():
     print(f"[af] {len(rows)} oracles registered:", flush=True)
     for o in rows:
         first = (o.__doc__ or "").strip().splitlines()[0] if o.__doc__ else ""
+        state = "" if o.active else "  (inactive: no live driver satisfies its gate)"
         print(f"[af]   {o.name:<{width}}  {o.layer:<2}  "
-              f"gate: {o.gate:<44} {first}", flush=True)
+              f"gate: {o.gate:<44} {first}{state}", flush=True)
 
 
 def print_oracle_summary(totals, rounds):
@@ -28,5 +29,6 @@ def print_oracle_summary(totals, rounds):
         row = totals[name]
         print(f"[af]   {name:<{width}}  {row['layer']:<2}  "
               f"applied {row['applied']:>3}/{rounds:<3} "
-              f"findings {row['findings']:>3}  gate: {row['gate']}",
+              f"findings {row['findings']:>3}  gate: {row['gate']}"
+              + ("" if row.get("active", True) else "  INACTIVE"),
               flush=True)

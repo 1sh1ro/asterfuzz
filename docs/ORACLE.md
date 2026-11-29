@@ -16,7 +16,7 @@ oracle/checks/       一个缺陷族一个模块（一个模块可以注册多�
 | L3 | 这一轮之后文件系统还活着吗？ | `l3.preserved` / `l3.content` / `l3.readback` / `l3.integrity` / `l3.inode-accounting` / `l3.metadata` |
 | L3 | 有没有越权？ | `l3.privilege`（写向，水平/垂直） / `l3.read-privilege`（读向） |
 | L4 | 文件系统自己的账平了吗？ | `l4.leak` |
-| L5 | 掉电后的状态合法吗？ | `l5.crash-consistency` |
+| L5 | 掉电后的状态合法吗？ | `l5.crash-consistency`（**未激活**，见下） |
 
 每个 oracle 自己声明 `applies()`。**门控属于证据，不属于层编号**：`l3.content` 在任何可挂载镜像上都成立，`l3.readback` 需要模型解析过 guest 挂的那份字节。
 
@@ -226,7 +226,7 @@ root-owned 的 0644 文件被非 root 读是**合法**的——只查属主不�
 | case3 | 未持久 | 已持久 | 名字丢失（`lenient_case3` 可放宽） |
 | case4 | 未持久 | 未持久 | 可以不存在；rename 的两半必须同时成立或同时不成立 |
 
-只在被真正截断的轮次上运行：那一轮带回了同步快照。`crash_state` 只由刻意切断 boot 的驱动构造，两个 live 驱动都不构作它，所以 L5 目前只在离线验收（`tools/crashcheck.sh`）里跑。去重键：`crashcase:<类别>:<路径>`。
+只在被真正截断的轮次上运行：那一轮带回了同步快照。`crash_state` 只由刻意切断 boot 的驱动构造，两个 live 驱动都不构作它，所以 L5 目前只在离线验收（`tools/crashcheck.sh`）里跑。**因此这一层在普通跑里是未激活的**：它在注册表里带着 `active = False`，跑报告里也标成 `INACTIVE`，而不是显示成「跑了但没发现」。判它需要三样东西，现在一个都没有——掉电本身（`crash_state`）、掉电后取的 post image、掉电那一刻的文件系统模型；前两样是 `engine/src/snapshot.rs` 加一个 kill 点，第三样是另一件事。去重键：`crashcase:<类别>:<路径>`。
 
 ## 去重
 

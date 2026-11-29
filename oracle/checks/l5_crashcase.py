@@ -20,6 +20,14 @@ class CrashConsistencyOracle(Oracle):
     layer = "L5"
     kind = "crashcase"
     gate = "power cut + strict image + model"
+    # No live driver builds a `crash_state`, so this gate cannot hold in a
+    # normal run. It is marked inactive rather than left to look like a
+    # check that ran and found nothing: the layer needs a power-cut harness
+    # (a snapshot the guest can be killed from, a post-image taken after the
+    # kill, and a model of the filesystem at the cut), and no live driver has
+    # any of the three. The offline acceptance tool (`tools/crashcheck.sh`)
+    # builds them, which is where the layer is exercised.
+    active = False
 
     def applies(self, r):
         return (r.crash_state is not None and not r.hung and not r.crashed

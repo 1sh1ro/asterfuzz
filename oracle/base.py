@@ -34,6 +34,14 @@ class Oracle:
     layer = ""
     kind = ""
     gate = "always"
+    # Whether any live driver can ever satisfy this oracle's gate.
+    #
+    # A registered oracle whose gate no live driver satisfies is not a check
+    # that found nothing -- it is a check that never ran, and the run report
+    # has to say so. `active = False` marks that at the registry level, where
+    # the report is built, rather than leaving each reader to infer it from a
+    # gate string.
+    active = True
 
     def applies(self, r) -> bool:
         return True
@@ -70,10 +78,13 @@ def run_registry(round_, registry=None, trace=None):
     applied or not -- so a run can report which checks actually spoke instead
     of only which findings came out:
 
-        {"name", "layer", "kind", "gate", "applied", "findings"}
+        {"name", "layer", "kind", "gate", "active", "applied", "findings"}
 
     A gated oracle is evidence, not silence: the row says it was registered,
-    what its gate needed, and whether the gate held this round.
+    what its gate needed, and whether the gate held this round. `active` says
+    whether any live driver can hold that gate at all -- an oracle with
+    `active = False` is registered but unreachable, and a run that reported it
+    as merely "gated" would read as a check that ran and found nothing.
     """
     out = []
     for orc in (registry if registry is not None else REGISTRY):
@@ -82,6 +93,7 @@ def run_registry(round_, registry=None, trace=None):
         if trace is not None:
             trace.append({"name": orc.name, "layer": orc.layer,
                           "kind": orc.kind, "gate": orc.gate,
+                          "active": orc.active,
                           "applied": ok, "findings": len(found)})
         out.extend(found)
     return out
