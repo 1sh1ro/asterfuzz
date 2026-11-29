@@ -53,7 +53,55 @@ these directly (`canary.py`, `cmin.py`, `reach.py`, `select_cases.py`,
 | `minimize.py` | Shrink one finding's program in two phases, split the way syz-repro splits them: syntactic (drop unreferenced variables, no boot) then semantic (halving-granularity chunk deletion, then single-op passes in both directions, one boot per candidate). 40 → 3 ops and 49 → 3 variables on a real fchmodat case in 49 boots, then re-read from disk and booted once more |
 | `repro.sh` | Boot a single program and keep the console |
 | `smoke.sh` / `mksmoke.py` | Smoke tests: does a guest boot, does the oracle still agree with itself |
-| `linux_crosscheck.py` | Replay a run's findings against **real Linux** and say which ones are true positives. The oracle's verdict is a claim about the kernel, and a symbolic model can be wrong in either direction: this replays each finding's own `.prog` on the host kernel and compares three answers -- the model's, the guest's, and Linux's. Linux agreeing with the guest is a real divergence; Linux agreeing with the model means the *model* is the thing that is wrong. The programs carry Asterinas' syscall numbers, so every call is renumbered for Linux on the way out, and the paths are replayed against a mount of the same seed image |
+| `linux_crosscheck.py` | Replay a run's findings against **real Linux** and say which ones are true positives. The oracle's verdict is a claim about the kernel, and a symbolic model can be wrong in either direction: this replays each finding's own `.prog` on the reference kernel and compares three answers -- the model's, the guest's, and the kernel's. The kernel agreeing with the guest is a real divergence; the kernel agreeing with the model means the *model* is the thing that is wrong. The programs carry Asterinas' syscall numbers, so every call is renumbered on the way out, and the paths are replayed against a mount of the same seed image. `--kernel lkl` asks LKL instead of the host |
+| `reference_kernel.py` | The shared machinery of the differential: the Linux syscall numbers, which argument of which call is a path, and the two backends a replay runs against -- the host's own kernel, and LKL. The two differential tools used to carry their own copies of the syscall tables and the replay machinery; two copies drift, and the drift shows up as a divergence that is not one |
+| `probe_model_vs_linux.py` | Ask Linux the questions the oracle's model answers, and put the model's answer next to it. A row that disagrees is a rule the model has wrong. `--kernel lkl` asks the second kernel instead, which says whether a disagreement is a rule the model got wrong or a kernel the model was never calibrated against |
+
+### The two reference kernels
+
+The differential asks a kernel what it would answer. It can ask the host's
+own Linux, or LKL.
+
+**LKL** (github.com/lkl/linux) is the Linux kernel built as an object file
+that links into a userspace program. It runs the kernel's own VFS, its own
+ext2 driver and its own permission checks, with the host supplying the I/O.
+So it answers a syscall the way a real kernel does, on a real filesystem
+image, without a virtual machine.
+
+It is worth having here for two reasons: it is a kernel the project does not
+otherwise test against, so it is a third opinion; and it is a *fixed* kernel,
+so its answers do not move when the host is updated.
+
+```sh
+git clone https://github.com/lkl/linux.git
+make -C linux/tools/lkl            # about two minutes; builds liblkl.so
+
+python3 tools/probe_model_vs_linux.py --kernel lkl \
+    --lkl-lib linux/tools/lkl/lib/liblkl.so --lkl-image fixtures/fix0.img
+
+python3 tools/linux_crosscheck.py --kernel lkl \
+    --lkl-lib linux/tools/lkl/lib/liblkl.so --lkl-image fixtures/fix0.img \
+    findings.json progdir
+```
+
+Three things differ from the host kernel, and each one is a way to get a
+wrong answer rather than an error:
+
+- **The syscall numbers.** LKL is numbered the asm-generic way, so
+  `openat` is 56 there and 257 on x86-64. A call issued under the wrong
+  number reaches a different call.
+- **The calls it does not have.** The asm-generic table folded `chown` into
+  `fchownat`, and LKL's kernel is old enough not to have the vector forms
+  and the inotify calls. Those are aliased onto the calls it does have.
+- **Its errno convention.** LKL returns the errno as a raw 64-bit word, not
+  as a negative number: `ENOENT` comes back as `0xfffffffffffffffe`. Read as
+  an unsigned number it is a huge positive value, and a check for "is it
+  negative" would miss every error and treat it as a successful call.
+
+LKL's kernel cannot be restarted inside a process and cannot go back to root
+once its saved uid is dropped -- the same rule Linux has. The guest mounts
+the seed afresh for every round and its program starts as root every round,
+so each LKL replay runs in a child process over a fresh kernel.
 
 ## Deployment — is this copy older than the code?
 

@@ -26,6 +26,7 @@ from oracle.program import (  # noqa: E402
     LONG, STRING, Arg, Program, Syscall, Variable)
 from tools.linux_crosscheck import (  # noqa: E402
     LINUX_NR, NR_TO_NAME, PATH_ARGS, Replayer, errname, parse_detail)
+from tools.reference_kernel import HostKernel  # noqa: E402
 
 
 def verdict(model_want, guest_got, linux_got):
@@ -120,7 +121,7 @@ def test_a_literal_argument_keeps_its_sign():
                               Arg(index=0, is_variable=1),
                               Arg(value=0), Arg(value=0)],
                              ret_index=-1)]
-    r = Replayer(prog, "/tmp")
+    r = Replayer(prog, "/tmp", HostKernel())
     val, _ = r.resolve(prog.syscalls[0].args[0])
     assert val == -100
 
@@ -137,7 +138,7 @@ def test_a_variable_starts_with_the_value_the_wire_carried():
                              [Arg(index=0, is_variable=1),
                               Arg(index=1, is_variable=1),
                               Arg(value=0)], ret_index=-1)]
-    r = Replayer(prog, "/tmp")
+    r = Replayer(prog, "/tmp", HostKernel())
     val, vtype = r.resolve(prog.syscalls[0].args[0])
     assert val == b"a/b\x00"
     assert vtype == STRING
