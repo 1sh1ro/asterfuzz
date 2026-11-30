@@ -3,6 +3,22 @@
 from .errors import E_LOOP, E_NOENT, MAX_SYMLINK_HOPS
 from .paths import canon, norm
 
+# How far the guest's file size may differ from the model's expectation
+# before L3 calls it a mismatch.
+#
+# An expectation the model knows outright -- a `truncate` states the length
+# -- is compared exactly: any difference is a bug.
+EXACT_SIZE_TOLERANCE = 0
+
+# An expectation the model can only estimate gets a block of slack. One
+# byte covers a short write, where the kernel moved fewer bytes than the
+# program asked for.
+NEAR_EXACT_SIZE_TOLERANCE = 1
+
+# A length the model has no good reason to know -- one inherited from the
+# seed image, or one that came from a transfer whose size the model could
+# not work out -- gets a whole block.
+ESTIMATED_SIZE_TOLERANCE = 512
 
 class Tree:
     """The filesystem the guest mounts, keyed by relative path.
@@ -20,7 +36,23 @@ class Tree:
     def _node(typ, **kw):
         n = {"type": typ, "size": 0, "mode": 0o644, "uid": 0, "gid": 0,
              "nlink": 1, "target": None, "pos": 0, "flags": None,
-             "xattrs": {}}
+             "xattrs": {},
+             # How far the guest's size may differ from `size` before L3
+             # calls it a mismatch.
+             #
+             # The model's expectation of a file's length is not always
+             # equally good. A `truncate` states the length outright, so
+             # the expectation is exact and any difference is a bug. A
+             # `write` of a known buffer at a known offset states the
+             # extent, so it is near-exact -- one byte of slack for a short
+             # write. A length inherited from the seed image, or one that
+             # came from a transfer whose size the model could not work
+             # out, is an estimate, and an estimate gets a block of slack.
+             #
+             # A single tolerance applied to all three hides a
+             # wrong-length write of less than a block, which is a real
+             # persistence bug the oracle then never reports.
+             "size_tol": ESTIMATED_SIZE_TOLERANCE}
         n.update(kw)
         return n
 
