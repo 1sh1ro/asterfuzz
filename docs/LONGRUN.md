@@ -52,6 +52,9 @@ bridge 需要 Python ≥ 3.10（oracle 用了 `X | None` 注解）。engine 在 
 kernel 打完 `[FDONE]` 才算活着：boot 说了话但没到 `[FDONE]`、也没超时，就是死了。
 以前这里无条件报 `dead: false`，于是 40 次 boot、40 次 panic 的 campaign 报 `deaths=0`。
 
+三个计数器分相位：`baseline_deaths`（baseline 阶段）、`seed_deaths`（seed pass）、`loop_deaths`（mutation loop），
+加起来是 `deaths`。
+
 ### 启动失败要报真正的原因
 
 QEMU 启动失败时 stderr 第一行往往是加速器的 feature warning（`host doesn't support requested feature: CPUID...`），

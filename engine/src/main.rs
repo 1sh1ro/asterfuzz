@@ -1110,6 +1110,9 @@ fn run_round(
     );
 
     let mut hangs = 0u64;
+    // Deaths in the mutation loop, counted separately from the baseline and
+    // seed phases so that the three add up to the executor's total.
+    let mut loop_deaths = 0u64;
     // Rounds whose guest died are counted by the executor, which sees every
     // phase of the run: the baseline phase, the seed pass and the mutation
     // loop. A death is not a hang: the guest is gone rather than stuck, and
@@ -1328,6 +1331,7 @@ fn run_round(
             // The next round recovers it by relaunching QEMU with
             // `-loadvm`, so the campaign goes on.
             eprintln!("[afl] it{i}: the guest died during the round");
+            loop_deaths += 1;
         }
         // The coverage of this round is parsed on a background thread while
         // the next round's guest works; the bookkeeping that depends on it
@@ -1545,7 +1549,7 @@ fn run_round(
         eprintln!(
             "\n[afl] done: boots={} corpus={} distinct_findings={} functions_covered={} \
              fuzzer_added={} features_covered={} fuzzer_added_features={} filtered_total={} \
-             baseline={} baseline_features={} coverage_dumps={}/{} hangs={} deaths={} seed_deaths={} baseline_deaths={} recoveries={} \
+             baseline={} baseline_features={} coverage_dumps={}/{} hangs={} deaths={} seed_deaths={} baseline_deaths={} loop_deaths={} recoveries={} \
              wall_s={:.1} exec_per_s={:.2} fuzzer_added_features_per_s={:.1}",
             exec.boots,
             corpus,
@@ -1563,6 +1567,7 @@ fn run_round(
             exec.guest_deaths,
             seed_deaths,
             baseline_deaths,
+            loop_deaths,
             exec.guest_recoveries,
             wall_s,
             exec_per_s,
