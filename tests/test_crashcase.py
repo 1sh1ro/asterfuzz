@@ -234,7 +234,7 @@ def test_case2_missing_name_is_a_violation():
     p.syscalls += [
         Syscall(258, "mkdirat", [Arg.lit(-100), Arg.var(d), Arg.lit(0o755)],
                 ret_index=-1),
-        Syscall(257, "openat", [Arg.lit(-100), Arg.var(p.new_path_str("")),
+        Syscall(257, "openat", [Arg.lit(-100), Arg.var(p.new_path_str(".")),
                                 Arg.lit(0o0), Arg.lit(0)], ret_index=rootfd),
         Syscall(74, "fsync", [Arg.var(rootfd)], ret_index=-1),
     ]

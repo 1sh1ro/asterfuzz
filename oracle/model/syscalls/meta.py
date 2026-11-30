@@ -251,9 +251,18 @@ class _MetaOps:
         if flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH
                      | 0x6000):
             return E_INVAL
-        path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
+        path = self._str(self._a(sc, 1))
+        if path == "" and (flags & AT_EMPTY_PATH):
+            # AT_EMPTY_PATH operates on the descriptor itself and never
+            # resolves a name, so an empty path is not an error here.
+            # Measured on Linux 5.15: statx(AT_FDCWD, "", AT_EMPTY_PATH) is
+            # 0, while the same call without the flag is ENOENT.
+            return self._check_buf(sc, 4)
+        path = self._abs(self._a(sc, 0), path)
         e, _, _ = self._lookup(path, not (flags & AT_SYMLINK_NOFOLLOW))
-        return e
+        if e:
+            return e
+        return self._check_buf(sc, 4)
     def sc_faccessat2(self, sc):
         path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         mode = self._int(self._a(sc, 2))
@@ -302,18 +311,24 @@ class _MetaOps:
     def sc_stat(self, sc):
         path = self._path_of(self._a(sc, 0))
         e, _, _ = self._lookup(path)
-        return e
+        if e:
+            return e
+        return self._check_buf(sc, 1)
     def sc_lstat(self, sc):
         path = self._path_of(self._a(sc, 0))
         e, _, _ = self._lookup(path, False)
-        return e
+        if e:
+            return e
+        return self._check_buf(sc, 1)
     def _stat_fd(self, sc):
         k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
         if fd.kind == "char":
             return E_OK
-        return E_OK if fd.path in self.t.nodes else E_BADF
+        if fd.path not in self.t.nodes:
+            return E_BADF
+        return self._check_buf(sc, 1)
     def sc_fstat(self, sc):
         return self._stat_fd(sc)
     def sc_fstatfs(self, sc):
@@ -323,11 +338,21 @@ class _MetaOps:
         # The kernel validates the flag word before it looks at the path.
         if flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH):
             return E_INVAL
-        path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
+        path = self._str(self._a(sc, 1))
+        if path == "" and (flags & AT_EMPTY_PATH):
+            # AT_EMPTY_PATH operates on the descriptor itself: an empty name
+            # is not an error. Measured on Linux 5.15, fstatat(AT_FDCWD, "",
+            # AT_EMPTY_PATH) is 0, and without the flag it is ENOENT.
+            return self._check_buf(sc, 2)
+        path = self._abs(self._a(sc, 0), path)
         e, _, _ = self._lookup(path, not (flags & AT_SYMLINK_NOFOLLOW))
-        return e
+        if e:
+            return e
+        return self._check_buf(sc, 2)
     def sc_statfs(self, sc):
         path = self._path_of(self._a(sc, 0))
         e, _, _ = self._lookup(path)
-        return e
+        if e:
+            return e
+        return self._check_buf(sc, 1)
 
