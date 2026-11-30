@@ -223,18 +223,111 @@ class Generator:
         return path or "n"
 
     # --- argument construction ----------------------------------------------
-    def _fd_arg(self, p: Program, kind):
+    def _fd_arg(self, p: Program, kind, before=None):
         """A descriptor argument: always a variable reference.
 
         Hydra's rule, and the reason the model can keep a descriptor table --
         a raw integer would be indistinguishable from any other literal, so
         there would be nothing to track between one syscall and the next.
+
+        `before` is the position in the program the argument is being built
+        for. Without it the choice is drawn from the descriptors the program
+        ends up with, which for a call in the middle means a descriptor it
+        opens dozens of calls later -- a reference to something that does not
+        exist yet at the point the call runs. With it, only the descriptors
+        open *before* that position are eligible.
         """
         cands = p.fds(kind) if kind != FD_NONE else p.any_fds()
+        if before is not None:
+            live = self._fds_open_at(p, before)
+            cands = [c for c in cands if c[0] in live]
         if not cands:
             return None, None
         var_index, path, k = self.rng.choice(cands)
         return Arg.var(var_index), (var_index, path, k)
+
+    def _fds_open_at(self, p: Program, pos: int):
+        """The descriptor variables open right before call `pos`.
+
+        Replaying the prefix is the honest way to answer this: the program's
+        own calls say which descriptors exist at which point, and the only
+        way to know is to walk them. The walk is O(n) with n bounded by
+        MAX_SYSCALLS and keeps no state, which is the same thing the oracle's
+        fd table does.
+        """
+        live = set()
+        for sc in p.syscalls[:pos]:
+            spec = S.SYSCALLS.get(sc.name)
+            if spec is None:
+                continue
+            if sc.ret_index >= 0 and spec.ret in ("fd_any", "fd_file",
+                                                  "fd_dir"):
+                live.add(sc.ret_index)
+            elif sc.name == "close":
+                for j, a in enumerate(sc.args):
+                    if j < len(spec.args) and a.is_variable \
+                            and spec.args[j].kind in ("FD_ANY", "FD_FILE",
+                                                      "FD_DIR"):
+                        live.discard(a.index)
+                        break
+        return live
+
+    def _drop_fd_var(self, p: Program, var_index: int) -> int:
+        """Re-point the users of a descriptor variable that no longer exists.
+
+        A call that produced a descriptor was removed, so every call that
+        named that descriptor now names something nothing opened. Each such
+        user is re-pointed at another descriptor that is open *at that
+        user's position*.
+
+        When there is no such descriptor, the call is removed instead. The
+        alternative -- the literal -1 -- would leave a descriptor argument
+        with no descriptor behind it, and a literal is exactly what the
+        mutator must never produce for one: it names a number, not a file,
+        so the call would answer EBADF every time and test nothing.
+        """
+        n = 0
+        drop = set()
+        for k, sc in enumerate(p.syscalls):
+            spec = S.SYSCALLS.get(sc.name)
+            if spec is None:
+                continue
+            for j, a in enumerate(sc.args):
+                if j >= len(spec.args) or not a.is_variable \
+                        or a.index != var_index:
+                    continue
+                kind = spec.args[j].kind
+                if kind not in ("FD_ANY", "FD_FILE", "FD_DIR"):
+                    continue
+                fd_kind = {"FD_FILE": FD_FILE, "FD_DIR": FD_DIR}.get(
+                    kind, FD_NONE)
+                fresh, _ = self._fd_arg(p, fd_kind, before=k)
+                if fresh is None:
+                    drop.add(k)
+                    continue
+                sc.args[j] = fresh
+                n += 1
+        if drop:
+            p.syscalls = [sc for k, sc in enumerate(p.syscalls)
+                          if k not in drop]
+        return n
+
+    def _forget_fd(self, p: Program, sc: Syscall):
+        """Forget a call's descriptor: the call is gone from the program.
+
+        The generator's belief about which descriptors are live is a list
+        that only `track()` adds to, so a deleted call has to be taken out
+        of it explicitly. Otherwise the generator keeps building on a
+        descriptor the program no longer opens, and the next edit compounds
+        it.
+        """
+        if sc.ret_index < 0:
+            return
+        spec = S.SYSCALLS.get(sc.name)
+        if spec is None or spec.ret not in ("fd_any", "fd_file", "fd_dir"):
+            return
+        p.close_fd(sc.ret_index)
+        self._drop_fd_var(p, sc.ret_index)
 
     def _draw_uid(self, rng):
         """Most ids are ordinary roles; sometimes probe the unsigned boundary.
@@ -247,9 +340,14 @@ class Generator:
             return rng.choice(S.HIGH_UIDS)
         return rng.choice(S.ROLES)
 
-    def _operand(self, p: Program, spec):
-        """Build one argument from its ArgSpec, or return None if a
+    def _operand(self, p: Program, spec, before=None):
+        """Build one argument from an ArgSpec, or None if a
         precondition is unmet (no live fd of that class, no usable path).
+
+        `before` is the position the call will sit at. A descriptor argument
+        built for it may only name a descriptor that is open at that
+        position -- otherwise the call refers to something the program has
+        not opened yet.
 
         Returning None is Hydra's `createTarget() -> NULL`: the caller drops
         this syscall rather than inventing a plausible-looking 0.
@@ -267,13 +365,13 @@ class Generator:
             # use, so a later read saw whatever statx left behind.
             return Arg.var(p.new_var(None, PUCHAR, 256, bytes(256)))
         if kind == "FD_FILE":
-            a, _ = self._fd_arg(p, FD_FILE)
+            a, _ = self._fd_arg(p, FD_FILE, before=before)
             return a
         if kind == "FD_DIR":
-            a, _ = self._fd_arg(p, FD_DIR)
+            a, _ = self._fd_arg(p, FD_DIR, before=before)
             return a
         if kind == "FD_ANY":
-            a, _ = self._fd_arg(p, FD_NONE)
+            a, _ = self._fd_arg(p, FD_NONE, before=before)
             return a
         if kind == "DIRFD":
             # Mostly AT_FDCWD, as Hydra does.
@@ -456,7 +554,7 @@ class Generator:
                 # it, so it must be present and correct.
                 args.append(Arg.lit(a.value))
                 continue
-            arg = self._operand(p, a)
+            arg = self._operand(p, a, before=len(p.syscalls))
             if arg is None:
                 return None
             # openat's mode is only meaningful with O_CREAT; passing it anyway
@@ -819,13 +917,28 @@ class Generator:
             k = max(1, round(len(p.syscalls) * DELETE_FRACTION))
             k = min(k, len(p.syscalls) - MIN_SYSCALLS)
             for _ in range(k):
-                p.syscalls.pop(rng.randrange(len(p.syscalls)))
+                i = rng.randrange(len(p.syscalls))
+                popped = p.syscalls.pop(i)
+                # A call that produced a descriptor is gone, and so is the
+                # descriptor it produced. Every call that named that
+                # descriptor now names something nothing opened, so they are
+                # re-pointed -- and the generator's own belief about what is
+                # live is corrected too.
+                self._forget_fd(p, popped)
             return f"delete-{k}"
         if pick == "split":
             return self._split(p, rng.randrange(len(p.syscalls)))
         if pick == "dup":
             i = rng.randrange(len(p.syscalls))
-            self._insert(p, i + 1, p.syscalls[i].clone())
+            sc = p.syscalls[i]
+            # Duplicating a call that produces a descriptor would give two
+            # calls the same `ret_index`: the second descriptor overwrites
+            # the first, the first leaks in the guest and vanishes from the
+            # model's table. The clone copies `ret_index` verbatim, so the
+            # call is skipped instead.
+            if sc.ret_index >= 0:
+                return "dup-skip"
+            self._insert(p, i + 1, sc.clone())
             return "dup"
         return self._reorder(p)
 
@@ -845,7 +958,11 @@ class Generator:
         spec = S.SYSCALLS.get(sc.name)
         if spec is None:
             return "split-skip"
-        # Prefer a length-like argument to halve.
+        # Splitting a call that produces a descriptor would leave two calls
+        # with the same `ret_index` -- the clone copies it verbatim. The
+        # call is skipped instead.
+        if sc.ret_index >= 0:
+            return "split-skip"
         for j, a in enumerate(spec.args):
             if a.kind in ("LEN", "OFF") and not sc.args[j].is_variable:
                 half = max(0, sc.args[j].value // 2)
@@ -862,7 +979,7 @@ class Generator:
         for j, a in enumerate(spec.args):
             if a.kind == "CONST":
                 continue
-            fresh = self._operand(p, a)
+            fresh = self._operand(p, a, before=i + 1)
             if fresh is not None and repr(fresh) != repr(sc.args[j]):
                 second.args[j] = fresh
                 ok = True
@@ -937,7 +1054,8 @@ class Generator:
         if within_range is None:
             within_range = rng.random() < ARG_WITHIN_RANGE_P
         for _ in range(8):
-            sc = p.syscalls[rng.randrange(len(p.syscalls))]
+            pos = rng.randrange(len(p.syscalls))
+            sc = p.syscalls[pos]
             spec = S.SYSCALLS.get(sc.name)
             if spec is None:
                 continue
@@ -946,8 +1064,23 @@ class Generator:
             if not candidates:
                 continue
             j = rng.choice(candidates)
+            kind = spec.args[j].kind
+            if kind in ("FD_ANY", "FD_FILE", "FD_DIR"):
+                # A descriptor argument is never a literal. There is nothing
+                # to havoc about it -- what it names is the whole point --
+                # and a literal here would be a descriptor number with no
+                # descriptor behind it. It is re-pointed at another
+                # descriptor that is open *at this call's position*, which
+                # is what the argument is supposed to name.
+                fd_kind = {"FD_FILE": FD_FILE, "FD_DIR": FD_DIR}.get(
+                    kind, FD_NONE)
+                fresh, _ = self._fd_arg(p, fd_kind, before=pos)
+                if fresh is None:
+                    continue
+                sc.args[j] = fresh
+                return (sc.name, j, "fd")
             if within_range:
-                fresh = self._operand(p, spec.args[j])
+                fresh = self._operand(p, spec.args[j], before=pos)
                 if fresh is None:
                     continue
                 # A fresh path argument allocates a new variable; the old one
@@ -982,8 +1115,8 @@ class Generator:
         """Apply a few edits, each class drawn with its own weight.
 
         Returns the labels, for the coverage log -- knowing which operator
-        produced an interesting round is the difference between a run
-        that can be tuned and one that cannot.
+        produced an interesting round is the difference between a run that
+        can be tuned and one that cannot.
         """
         rng = self.rng
         n = n_edits if n_edits is not None else rng.randint(1, 4)
@@ -999,7 +1132,47 @@ class Generator:
                 labels.append(f"arg:{r[0]}#{r[1]}:{r[2]}" if r else "arg:none")
             else:
                 labels.append("role:" + self.mutate_role(p))
+        self._repair_fds(p)
         return labels
+
+    def _repair_fds(self, p: Program) -> int:
+        """Re-point every descriptor argument that names a dead descriptor.
+
+        A descriptor dies when the program closes it, and the calls after
+        that `close` still name it. The kernel answers EBADF for each of
+        them, so the program spends its later calls testing nothing -- and
+        the run cannot tell that from a program that meant to test a
+        missing descriptor.
+
+        Each such argument is re-pointed at a descriptor that is open at
+        that call's position. When there is none, the call is dropped: a
+        descriptor argument is never a literal.
+        """
+        drop = set()
+        for k, sc in enumerate(p.syscalls):
+            spec = S.SYSCALLS.get(sc.name)
+            if spec is None:
+                continue
+            live = self._fds_open_at(p, k)
+            for j, a in enumerate(sc.args):
+                if j >= len(spec.args) or not a.is_variable:
+                    continue
+                kind = spec.args[j].kind
+                if kind not in ("FD_ANY", "FD_FILE", "FD_DIR"):
+                    continue
+                if a.index in live:
+                    continue
+                fd_kind = {"FD_FILE": FD_FILE, "FD_DIR": FD_DIR}.get(
+                    kind, FD_NONE)
+                fresh, _ = self._fd_arg(p, fd_kind, before=k)
+                if fresh is None:
+                    drop.add(k)
+                    continue
+                sc.args[j] = fresh
+        if drop:
+            p.syscalls = [sc for k, sc in enumerate(p.syscalls)
+                          if k not in drop]
+        return len(drop)
 
 
 # --- mutation: CROSSOVER ----------------------------------------------------
@@ -1032,13 +1205,19 @@ class Generator:
         n = min(n, room)
         if n <= 0:
             return "splice-full"
+        run = donor.syscalls[i:i + n]
+        # A `close` in the pasted run would close a descriptor the receiver
+        # opened, and the receiver's own state would not know. The run is
+        # dropped instead of pasted.
+        if any(sc.name == "close" for sc in run):
+            return "splice-skip"
 
         # Map every donor variable this run actually mentions onto a receiver
         # variable of the same type. A type mismatch would make the executor
         # read a buffer variable's address where a long belongs, which is a
         # syscall bug the run would then report as a kernel bug.
         need = {}
-        for sc in donor.syscalls[i:i + n]:
+        for sc in run:
             spec = S.SYSCALLS.get(sc.name)
             if spec is None:
                 continue
@@ -1047,17 +1226,36 @@ class Generator:
                     continue
                 kind = spec.args[k].kind if k < len(spec.args) else None
                 need.setdefault(a.index, kind)
+
+        # A descriptor the run opens needs a variable of its own, because the
+        # receiver's descriptors are the receiver's: pasting the run's
+        # `openat` into a variable that already holds one would overwrite
+        # it. The variable is allocated up front, so the calls that use it
+        # and the call that produces it agree.
+        fd_vars = {}
+        for sc in run:
+            spec = S.SYSCALLS.get(sc.name)
+            if spec is None or sc.ret_index < 0:
+                continue
+            if spec.ret not in ("fd_any", "fd_file", "fd_dir"):
+                continue
+            fd_vars[sc.ret_index] = p.new_long(0)
+
         mapping = {}
         for dvi, kind in need.items():
             if dvi >= len(donor.variables):
                 continue
             dvar = donor.variables[dvi]
-            target = self._same_typed_var(p, dvar, kind)
+            target = self._same_typed_var(p, dvar, kind, at=at)
             if target is not None:
                 mapping[dvi] = target
+        # A donor descriptor variable that the run produces maps to the
+        # variable allocated for it above.
+        for dvi, target in fd_vars.items():
+            mapping[dvi] = target
 
         inserted = []
-        for sc in donor.syscalls[i:i + n]:
+        for sc in run:
             spec = S.SYSCALLS.get(sc.name)
             if spec is None:
                 continue
@@ -1069,8 +1267,8 @@ class Generator:
             for a in new.args:
                 if a.is_variable:
                     a.index = mapping[a.index]
-            if spec.ret in ("fd_any", "fd_file", "fd_dir"):
-                new.ret_index = p.new_long(0)
+            if new.ret_index >= 0:
+                new.ret_index = fd_vars.get(new.ret_index, new.ret_index)
             inserted.append(new)
 
         if not inserted:
@@ -1083,13 +1281,21 @@ class Generator:
             self.track(p, sc)
         return f"splice+{len(inserted)}@{at}"
 
-    def _same_typed_var(self, p: Program, dvar, kind):
-        """An existing receiver variable that can stand in for `dvar`."""
+    def _same_typed_var(self, p: Program, dvar, kind, at=None):
+        """An existing receiver variable that can stand in for `dvar`.
+
+        `at` is the position the call will sit at. A descriptor substituted
+        here has to be open *at that position*: the receiver's descriptors
+        are the whole program's, and one that opens later is not there yet.
+        """
         if kind in ("FD_ANY", "FD_FILE", "FD_DIR"):
             fd_kind = {"FD_FILE": FD_FILE, "FD_DIR": FD_DIR}.get(kind, FD_NONE)
             live = p.fds(fd_kind)
+            if at is not None:
+                open_at = self._fds_open_at(p, at)
+                live = [f for f in live if f[0] in open_at]
             if live:
-                return live[0][0]
+                return self.rng.choice(live)[0]
             return None
         if kind == "PATH" or kind == "PATH_EXIST" or kind == "PATH_NEW":
             existing = self._known_paths(p)
