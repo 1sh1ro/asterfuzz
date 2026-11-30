@@ -136,9 +136,15 @@ def test_open_fd_is_reachable_by_its_kernel_number():
         ("openat", [AT_FDCWD, P("d1/a_rw"), O_RDWR, 0o644]),
         ("fchmod", [3, 0o600]),
     ])
-    fd_var = opens[0][1]
     assert rep.expects[1] == E_OK
-    assert p.variables[fd_var].value == (3).to_bytes(8, "little")
+    # The replay runs against a private copy of the program, so the caller's
+    # variables still hold their initial bytes. What the open produced is
+    # visible in the replay's own descriptor table, not in the caller's
+    # program: a replay that wrote the number back would have changed the
+    # program the oracle is about to judge.
+    replay = SysReplay(p, base=_tree())
+    replay.replay()
+    assert replay.by_num[3].path == "d1/a_rw"
 
 
 # -- openat ---------------------------------------------------------------------

@@ -1,4 +1,5 @@
 """Descriptor table, argument coercion, path resolution, and the driver."""
+import copy
 
 from ...program import PUCHAR, PVOID, STRING
 from ..errors import (
@@ -8,6 +9,7 @@ from ..errors import (
 from ..image import Arg_lit
 from ..paths import canon, join, norm
 from ..perms import can
+from ..mutators import is_mutating
 from ..state import CrashState, Replay, _FdFault
 from ..tree import Fd, Tree
 
@@ -16,7 +18,16 @@ class _BaseOps:
     """The state every handler runs against."""
 
     def __init__(self, prog, base: "Tree | None" = None):
-        self.p = prog
+        # The replay writes a call's return value into the variable the call
+        # records it in, so it needs a program it may change. The caller's
+        # program is not that program: the bridge and the Python runner both
+        # hand the same object to the replay and then to the oracle, and a
+        # replay that edited it in place left the oracle judging a program
+        # whose variables no longer held their initial bytes -- a benign
+        # write followed by a call that reuses the buffer variable for its
+        # result then read back a mismatch that was never a kernel fact.
+        self.p = prog.clone() if hasattr(prog, "clone") \
+            else copy.deepcopy(prog)
         # The untouched starting tree. The oracle's shadow replay needs it:
         # after an L2 divergence the replayed tree (.t) is fiction, and the
         # shadow rebuilds from here using the kernel's own answers.
@@ -436,11 +447,16 @@ class _BaseOps:
                              for i, f in self.fds.items())),
                 self.ids, self.gids)
     def replay(self) -> Replay:
-        expects, enabled, stateful = [], [], []
+        expects, enabled, stateful, mutating = [], [], [], []
         euids = []          # euid BEFORE each op
         for sc in self.p.syscalls:
             before = self.fingerprint()
             euids.append(self.euid)
+            # The call's character, independent of what either side did with
+            # it: a `mkdirat` that diverges may have created a directory on
+            # one side and not the other, and every later prediction is then
+            # arithmetic on a fiction.
+            mutating.append(is_mutating(sc.name))
             handler = getattr(self, "sc_" + sc.name, None)
             if handler is None:
                 # No semantics encoded. Report success and mark the op
@@ -479,7 +495,8 @@ class _BaseOps:
         return Replay(expects=expects, final_tree=self.t.nodes,
                       base=self.base,
                       notes=self.notes, enabled=enabled, stateful=stateful,
-                      crash=self.crash, euid_timeline=euids)
+                      crash=self.crash, euid_timeline=euids,
+                      mutating=mutating)
 
     def _write_ret(self, sc, err: int) -> None:
         """Write a call's return value into the variable it records it in."""

@@ -4,7 +4,7 @@ The model replays the program and derives an expected errno per call; a call
 the kernel answered differently is a finding. This is the layer that carries
 the run: every confirmed bug so far is an errno divergence.
 
-Deliberately fussy about when it may speak -- three silent cases, each of
+Deliberately fussy about when it may speak -- four silent cases, each of
 which would otherwise report every round:
 
   * the model has no handler for the call (no claim to judge);
@@ -13,6 +13,13 @@ which would otherwise report every round:
   * a previous divergence already moved the tree, the descriptor table or the
     uid state (`stop_at`). Every prediction after that is arithmetic on a
     fiction, so the first divergence is kept and the cascade dropped.
+
+The cutoff counts effects on *either* side. A call the model predicted to
+fail and the guest performed moves the guest's filesystem and not the
+model's, and the two have then diverged even though the model's own
+fingerprint never changed. The model's `mutating` flag says which calls
+could have changed state if they had succeeded, so a divergence on one of
+those cuts the run off even when neither side's fingerprint noticed.
 """
 from ..model import E_NOSYS, E_PERM
 from ..base import Oracle
@@ -48,6 +55,7 @@ def find_divergence(r):
         return [], -1
     enabled = model.enabled
     stateful = model.stateful
+    mutating = getattr(model, "mutating", [])
     expects = model.expects
     stop_at = -1
     findings = []
@@ -60,12 +68,26 @@ def find_divergence(r):
         if not enabled[i]:
             continue    # no model for this syscall, so no claim to judge
         if row["errno"] == E_NOSYS:
-            continue    # unimplemented call: a gap, not a wrong answer
+            # An unimplemented call is a gap, not a wrong answer -- but it is
+            # also a call the guest did not perform while the model did, so
+            # the two sides may already have diverged. The model has to stop
+            # claiming about the state that follows.
+            if mutating[i] if i < len(mutating) else False:
+                stop_at = i
+            continue
         want = expects[i]
         if row["errno"] == want:
             continue
         moved = stateful[i] if i < len(stateful) else True
         if sc.name in ATTRIBUTE_MUTATORS:
+            moved = True
+        # A call that could have changed state, and did so on one side only,
+        # desynchronises the model from the kernel even when the model's own
+        # fingerprint never moved. The model predicted EACCES and the guest
+        # created the directory anyway: the guest's filesystem now has a name
+        # the model's does not, and every later prediction is arithmetic on a
+        # fiction.
+        if not moved and (mutating[i] if i < len(mutating) else False):
             moved = True
         kind = ("permission" if want == E_PERM or row["errno"] == E_PERM
                 else "errno")

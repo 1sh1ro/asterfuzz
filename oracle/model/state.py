@@ -31,6 +31,16 @@ class Replay:
     # produces a correct timeline as long as it applies the uid transitions
     # the program asked for. Length == len(expects), or None for old callers.
     euid_timeline: list | None = None
+    # Per-syscall: could this call have changed the filesystem or the
+    # descriptor table if it had succeeded?
+    #
+    # `stateful` says whether the *model's* state moved. It is the wrong
+    # question on its own: a call the model predicted to fail but the guest
+    # performed moves the guest's state and not the model's, and the two
+    # have then diverged even though the model's fingerprint never changed.
+    # `mutating` is the call's character, independent of what either side
+    # did, so a divergence on such a call can cut the run off.
+    mutating: list = field(default_factory=list)
 
 
 class CrashState:

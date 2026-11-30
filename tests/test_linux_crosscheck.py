@@ -25,7 +25,8 @@ sys.path.insert(0, ".")
 from oracle.program import (  # noqa: E402
     LONG, STRING, Arg, Program, Syscall, Variable)
 from tools.linux_crosscheck import (  # noqa: E402
-    LINUX_NR, NR_TO_NAME, PATH_ARGS, Replayer, errname, parse_detail)
+    LINUX_NR, NR_TO_NAME, PATH_ARGS, Replayer, errname, evidence_problem,
+    image_id, parse_detail)
 from tools.reference_kernel import HostKernel, XATTR_NAME_IDX  # noqa: E402
 
 
@@ -210,3 +211,53 @@ def test_the_seed_tree_is_rebuilt_with_its_types():
         assert made == 3
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+# -- the evidence a verdict needs ----------------------------------------------
+
+def test_a_verdict_needs_the_fixture_the_finding_named():
+    """The finding records the image the guest mounted. A reference kernel
+    asked about a different image is answering about a filesystem the guest
+    never saw, so it cannot settle anything."""
+    seed = b"the image the cross-check has"
+    finding = {"fixture": "/tmp/other.img",
+               "image_id": image_id(b"a different image")}
+    problem = evidence_problem(finding, seed, [], 1)
+    assert problem is not None
+    assert "fixture" in problem
+
+
+def test_a_matching_fixture_and_an_equivalent_prefix_still_say():
+    """The guard is not a blanket refusal: when the evidence lines up, the
+    cross-check speaks."""
+    seed = b"the image the cross-check has"
+    finding = {"fixture": "/tmp/mine.img", "image_id": image_id(seed)}
+    assert evidence_problem(finding, seed, [], 1) is None
+
+
+def test_a_skipped_call_before_the_target_blocks_the_verdict():
+    """A call the reference skipped may have changed the state the target
+    call reads."""
+    seed = b"the image"
+    finding = {"image_id": image_id(seed)}
+    problem = evidence_problem(
+        finding, seed, [("read", None, "skipped"), ("statx", 0, None)], 1)
+    assert problem is not None
+    assert "read" in problem
+
+
+def test_a_skipped_call_after_the_target_is_fine():
+    """The target's answer is about the state the target saw, so what
+    happens afterwards is not its problem."""
+    seed = b"the image"
+    finding = {"image_id": image_id(seed)}
+    results = [("statx", 0, None), ("read", None, "skipped")]
+    assert evidence_problem(finding, seed, results, 0) is None
+
+
+def test_a_finding_without_a_fixture_keeps_the_prefix_guard():
+    """An old findings file names no fixture. The prefix guard still
+    applies."""
+    seed = b"the image"
+    problem = evidence_problem({}, seed, [("read", None, "skipped")], 1)
+    assert problem is not None
