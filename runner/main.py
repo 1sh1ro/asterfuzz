@@ -109,8 +109,13 @@ if /bin/busybox mount -t "$AFASTYPE" /dev/vda /mnt; then
   /bin/busybox find /mnt -type f -exec /bin/busybox md5sum {} ';'
   echo "[CT_END]"
   /bin/busybox umount /mnt
+  # The round's evidence is complete: the program ran, the filesystem was
+  # written back, and the post-program state was read out of a fresh mount.
+  # A round that dies or hangs before this point leaves the image on the
+  # host holding an earlier round's bytes, and the host must not treat that
+  # as this round's post-state.
+  echo "[FDONE]"
 fi
-echo "[FDONE]"
 /bin/busybox poweroff -f
 /bin/busybox sleep 300
 '''
@@ -146,6 +151,29 @@ def build_sysexec() -> Path:
         return None
     return out
 
+
+def _post_image_for(console, timed_out, ex):
+    """The image this round produced, or None if it produced none.
+
+    The post-image is evidence about the state the program left behind, and
+    it only is that when the program ran to completion and the guest's
+    post-program remount succeeded. The guest's `sync` and `umount` write
+    the image back; a guest that died or hung before them leaves the file
+    on disk holding whatever an earlier round left there.
+
+    The guest says so itself: `[FDONE]` is printed only after the remount
+    and the listing succeeded. A round without it has no post-state
+    evidence, and the checks that need post-state evidence must stay silent
+    rather than compare against a stale image.
+    """
+    if timed_out:
+        return None
+    if "[FDONE]" not in console:
+        return None
+    try:
+        return ex.target_image().read_bytes()
+    except OSError:
+        return None
 
 def build_guest_iso(sysexec: Path, fstype: str = "ext2"):
     workdir = str(config.WORKDIR)
@@ -388,13 +416,21 @@ def main():
         booted.add(prog_key)
 
         replay = model.replay(prog, base=base_tree)
+        # The post-image is evidence about *this* round, so it has to be
+        # this round's image. The guest writes it back only if the program
+        # ran to completion and the post-program remount succeeded; when
+        # the guest died, hung, or the remount failed, the file on disk is
+        # whatever an earlier round left there. Handing that to the oracle
+        # as "the state after this program" compares the program against a
+        # filesystem it never saw.
+        post_image = _post_image_for(console, timed_out, ex)
         verdict = oracle.check(console, prog, replay,
                                strict_image=(not image_dirty
                                              and drv.MODEL),
                                dur=dur, timeout_s=config.BOOT_TIMEOUT_S,
                                timed_out=timed_out,
                                base_image=bytes(img_data),
-                               post_image=config.TARGET_IMAGE.read_bytes())
+                               post_image=post_image)
 
         # Per-oracle status: a check whose gate did not hold did not read this
         # round, and a report that only lists findings cannot tell that apart

@@ -68,6 +68,14 @@ class Executor:
     def write_image(self, data: bytes):
         config.TARGET_IMAGE.write_bytes(data)
 
+    def target_image(self):
+        """Where the guest writes the disk image back.
+
+        The path is a property of the executor's configuration, so it is
+        asked for rather than assumed by the caller.
+        """
+        return config.TARGET_IMAGE
+
     def write_workload(self, blob: bytes):
         """Write the serialized syscall program to vdb.
 

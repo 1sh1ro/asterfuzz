@@ -295,7 +295,7 @@ fn main() {
         eprintln!("[afl] seed image: {}", exec.cfg.seed_image.display());
     }
     let mut oracle = Oracle::new(&oracle_script, &out_dir);
-    oracle.set_post_image(exec.cfg.target_image.clone());
+    oracle.set_post_image(Some(exec.cfg.target_image.clone()));
     let mut dedup = Dedup::default();
     let mut all_findings: Vec<Finding> = Vec::new();
 
@@ -787,12 +787,20 @@ fn run_round(
             let r = exec.run_snapshot(snap, input)?;
             // The oracle judges the round against the filesystem as it was
             // *after* the program ran, so the export has to be the one this
-            // round produced.
-            oracle.set_post_image(snap.post_image().to_path_buf());
+            // round produced. A round that timed out, whose guest died, or
+            // whose export failed has none, and the post-state checks have
+            // to stay silent rather than read an earlier round's bytes.
+            oracle.set_post_image(snap.fresh_post_image().map(|p| p.to_path_buf()));
             return Ok(r);
         }
     }
     // No snapshot for this image: stage it and boot it.
+    //
+    // The cold boot writes the image the guest mounted back to the target
+    // image, so the post-state checks read that file. It has to be named
+    // here: the snapshot path above set the oracle's post-image to the
+    // snapshot's export, and that pathname would otherwise survive into a
+    // round that ran cold and produced no export at all.
     let stage_src = pool
         .as_ref()
         .and_then(|p| p.image(fixture))
@@ -800,6 +808,7 @@ fn run_round(
         .unwrap_or_else(|| exec.cfg.seed_image.clone());
     exec.stage_image(&stage_src)
         .map_err(|e| format!("cannot stage {}: {e}", stage_src.display()))?;
+    oracle.set_post_image(Some(exec.cfg.target_image.clone()));
     exec.run(input)
 }
 

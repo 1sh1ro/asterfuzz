@@ -250,6 +250,15 @@ pub struct SnapshotExec {
     mon_sock: PathBuf,
     /// The raw export of the filesystem disk, refreshed after every round.
     post_image: PathBuf,
+    /// Whether the last round actually produced the export.
+    ///
+    /// The export is what the post-state checks read. A round that timed
+    /// out, or whose guest died, or whose `qemu-img convert` failed, leaves
+    /// the file on disk holding an earlier round's bytes -- and the file is
+    /// removed before the export is attempted, so a failed export leaves
+    /// nothing there at all. Either way the path must not be handed to the
+    /// oracle as "the state after this program".
+    post_image_fresh: bool,
     /// The running QEMU, once it is up.
     child: Option<Child>,
     /// The snapshot has been taken and the guest is ready for rounds.
@@ -293,6 +302,7 @@ impl SnapshotExec {
             qmp_sock: qmp_sock.to_path_buf(),
             mon_sock: mon_sock.to_path_buf(),
             post_image: console.with_file_name("snapshot_post.img").to_path_buf(),
+            post_image_fresh: false,
             child: None,
             ready: false,
             expect_coverage: false,
@@ -322,6 +332,20 @@ impl SnapshotExec {
     /// restore rewinds the disk.
     pub fn post_image(&self) -> &Path {
         self.post_image.as_path()
+    }
+
+    /// The post image, but only if the last round actually produced one.
+    ///
+    /// `None` means this round has no post-state evidence: the guest died,
+    /// the round timed out, or the export failed. The checks that read the
+    /// state after the program have to stay silent rather than read a file
+    /// that holds an earlier round's bytes.
+    pub fn fresh_post_image(&self) -> Option<&Path> {
+        if self.post_image_fresh {
+            Some(self.post_image.as_path())
+        } else {
+            None
+        }
     }
 
     /// The HMP monitor socket, for the coverage blob.
@@ -568,9 +592,16 @@ impl SnapshotExec {
         // The post-program filesystem, before the next round rewinds it.
         // A round that crashed the guest has no post state worth reading,
         // and the export of a broken disk is no better.
+        //
+        // The export is published only when it succeeded. A round that timed
+        // out, or whose guest died, or whose `qemu-img convert` failed, has
+        // no post-state evidence, and the path must not reach the oracle:
+        // the file on disk is either an earlier round's bytes or nothing at
+        // all, and either way it is not "the state after this program".
         let t_export = Instant::now();
+        self.post_image_fresh = false;
         if !timed_out && !died && !text.trim().is_empty() {
-            let _ = self.export_post_image();
+            self.post_image_fresh = self.export_post_image().is_ok();
         }
         let t_export = t_export.elapsed().as_secs_f64();
 
