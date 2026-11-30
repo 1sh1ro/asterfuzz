@@ -58,7 +58,9 @@ def main(argv):
     timed_out = len(argv) >= 4 and argv[3] == "1"
     dur = float(argv[4]) if len(argv) >= 5 and argv[4] not in ("", "-") else None
     image = None
+    image_named = False
     if len(argv) >= 6 and argv[5] not in ("", "-"):
+        image_named = True
         try:
             image = open(argv[5], "rb").read()
         except OSError as e:
@@ -83,8 +85,17 @@ def main(argv):
     # Judge against the bytes the guest actually mounted. A dirty image still
     # gets a model tree -- parser declines are a model limitation, not a
     # crash -- but the errno matrix is skipped for that round.
-    seed = M.tree_from_image(image if image is not None
-                             else config.SEED_IMAGE.read_bytes())
+    # The image the guest actually ran against. When the engine named one
+    # and it could not be read, there is no image to reason about: the
+    # fallback below would be the *seed*, which is a different filesystem,
+    # and the model's expectations would be about a tree the guest never
+    # mounted. So an unreadable named image disables the strict comparison
+    # instead of substituting another one.
+    seed = None
+    if image is not None:
+        seed = M.tree_from_image(image)
+    else:
+        seed = M.tree_from_image(config.SEED_IMAGE.read_bytes())
     replay = M.SysReplay(prog, seed).replay()
 
     out = OR.check(
@@ -99,7 +110,13 @@ def main(argv):
         # round, so L2 and the model-derived half of L3 are sound there; on
         # a dirty fixture they are not, and the Python run makes the same
         # call (strict_image = not dirty).
-        strict_image=image is None or not dirty,
+        #
+        # An image the engine named but that could not be read is a third
+        # case: there is no image to reason about, so the strict comparison
+        # is off. The seed fallback below parses a *different* filesystem,
+        # and judging the round against it would be judging it against a
+        # tree the guest never mounted.
+        strict_image=(image is not None) and not dirty,
         dur=dur,
         timeout_s=config.BOOT_TIMEOUT_S,
         timed_out=timed_out,

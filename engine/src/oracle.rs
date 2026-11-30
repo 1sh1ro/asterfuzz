@@ -195,8 +195,8 @@ impl Oracle {
     /// config is resolved: the path doubles as the L4 post side for every
     /// later round, because the executor re-stages it from the fixture at
     /// the start of each boot and the oracle runs before the next staging.
-    pub fn set_post_image(&mut self, p: std::path::PathBuf) {
-        self.post_image = Some(p);
+    pub fn set_post_image(&mut self, p: Option<std::path::PathBuf>) {
+        self.post_image = p;
     }
 
     /// Run the bridge over one program + console.
