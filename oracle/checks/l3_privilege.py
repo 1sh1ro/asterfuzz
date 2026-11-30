@@ -149,7 +149,16 @@ class FDTable:
             self.map[row["ret"]] = path
             return path
         if sc.name == "close" and row is not None and row["errno"] == 0:
-            self.map.pop(row["ret"], None)
+            # The closed descriptor is the call's *argument*. `close` returns
+            # 0 on success, so popping the return value would remove
+            # descriptor 0 (the console) and leave the descriptor that was
+            # actually closed in the table.
+            fd = self.fd_of(sc)
+            if fd is not None:
+                self.map.pop(fd, None)
+                for index, number in list(self.var_fd.items()):
+                    if number == fd:
+                        del self.var_fd[index]
         return None
     def fd_of(self, sc):
         """The descriptor number a call's first argument names, or None.

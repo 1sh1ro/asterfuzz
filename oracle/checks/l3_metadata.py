@@ -11,24 +11,81 @@ created path, is expected; a change on an untouched pre-existing path is not.
 Both ends are the kernel's output, so this is sound on any mountable image.
 """
 from ..base import Oracle, digests
-from ..checks.l3_privilege import path_of_arg
+from ..checks.l3_privilege import FDTable, path_of_arg, s64
 
-# Calls whose explicit purpose is to change a path's mode or ownership.
+# Calls whose explicit purpose is to change a path's mode or ownership, and
+# the argument slot that names the path.
 _META_CALLS = {
     "chmod": (0,), "fchmodat": (1,), "fchmodat2": (1,),
     "chown": (0,), "lchown": (0,), "fchownat": (1,),
 }
 
+# Calls whose explicit purpose is to change a path's metadata, and whose
+# target is a descriptor rather than a pathname. The descriptor names the
+# file just as well as a path does -- it is the same inode -- and a program
+# that opens a file and then chmods it has touched that path even though no
+# pathname appears in the call.
+_FD_META_CALLS = frozenset({
+    "fchmod", "fchown", "fsetxattr",
+})
+
 
 def _touched(r):
-    """Paths the program explicitly targeted with a metadata call."""
+    """Paths the program explicitly targeted with a metadata call.
+
+    A pathname call names its path directly. A descriptor call names the file
+    the descriptor was opened on, which the fd table carries: the trace's
+    own return values are kernel facts, so the mapping from descriptor number
+    to path is the guest's own answer and not the model's guess.
+
+    Without this, a program that opened a file and then chmodded it looked
+    like it had never touched that path, and the oracle reported the
+    program's own change back as an unexplained one.
+    """
     out = set()
-    for sc in r.ops:
+    table = FDTable()
+    trace = getattr(r, "trace", None) or []
+    for i, sc in enumerate(r.ops):
+        row = trace[i] if i < len(trace) else None
+        table.fold(sc, row, r.prog)
         for idx in _META_CALLS.get(sc.name, ()):
             p = path_of_arg(sc, r.prog, idx)
             if p:
                 out.add("/" + p.lstrip("/"))
+        if sc.name in _FD_META_CALLS:
+            # Only a call that actually succeeded changed anything.
+            if row is None or row["errno"] != 0:
+                continue
+            p = _fd_path(r.prog, sc, table)
+            if p:
+                out.add("/" + p.lstrip("/"))
     return out
+
+
+def _fd_path(prog, sc, table):
+    """The path a descriptor-targeted metadata call names, if it names one.
+
+    The lookup is strict: the descriptor has to resolve to a path the fd
+    table actually holds. `fd_target()` falls back to the table's most
+    recent entry when the descriptor does not resolve, which is the right
+    default for a write (a wrong path still means the program wrote
+    something) but the wrong one here: exempting a path the program never
+    touched is exactly the false positive this oracle exists to avoid.
+    """
+    if not sc.args:
+        return None
+    a = sc.args[0]
+    fd = None
+    if a.is_variable:
+        if a.index in table.var_fd:
+            fd = table.var_fd[a.index]
+        elif 0 <= a.index < len(prog.variables):
+            raw = prog.variables[a.index].value or b"\x00" * 8
+            fd = int.from_bytes(raw[:8].ljust(8, b"\x00"), "little",
+                                signed=False) & 0xffffffff
+    else:
+        fd = s64(a.value)
+    return table.map.get(fd)
 
 
 def metadata_drift(r):
