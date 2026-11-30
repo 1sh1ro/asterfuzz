@@ -10,6 +10,8 @@ from ..errors import (
 )
 from ..paths import canon
 from ..perms import can
+from ..tree import (ESTIMATED_SIZE_TOLERANCE, EXACT_SIZE_TOLERANCE,
+                    NEAR_EXACT_SIZE_TOLERANCE)
 
 
 class _IoOps:
@@ -66,6 +68,10 @@ class _IoOps:
             if fd.flags & O_APPEND:
                 fd.pos = node["size"]
             node["size"] = max(node["size"], fd.pos + eff)
+            # A write of a known number of bytes at a known offset makes the
+            # resulting length near-exact: the file is exactly `pos + eff`
+            # bytes long unless a later write extends it.
+            node["size_tol"] = NEAR_EXACT_SIZE_TOLERANCE
             fd.pos += eff
             self.crash.touch(canon(fd.path))
             return E_OK, fd, eff
@@ -120,6 +126,9 @@ class _IoOps:
         eff = min(count if count is not None else 0, BUF_MAX)
         base = off if off is not None else fd.pos
         node["size"] = max(node["size"], base + max(0, eff))
+        # A pwrite at an explicit offset of a known number of bytes makes
+        # the resulting length near-exact.
+        node["size_tol"] = NEAR_EXACT_SIZE_TOLERANCE
         self.crash.touch(canon(fd.path))
         return E_OK
     def sc_pread64(self, sc):
@@ -208,6 +217,9 @@ class _IoOps:
         # ftruncate succeeds where a path-based truncate would say EACCES.
         # Measured on the control kernel; this was the ftruncate:13:0 finding.
         node["size"] = length
+        # A truncate to an explicit length makes the size exact: the file is
+        # exactly that many bytes long.
+        node["size_tol"] = EXACT_SIZE_TOLERANCE
         self.crash.touch(canon(fd.path))
         return E_OK
     def sc_truncate(self, sc):
@@ -223,6 +235,7 @@ class _IoOps:
         if length < 0:
             return E_INVAL
         node["size"] = length
+        node["size_tol"] = EXACT_SIZE_TOLERANCE
         self.crash.touch(canon(path))
         return E_OK
     def sc_fallocate(self, sc):
@@ -409,6 +422,12 @@ class _IoOps:
         n = min(count, avail)
         if n:
             onode["size"] = max(onode["size"], out.pos + n)
+            # The transfer length is exact only if the source's length is:
+            # `n` is how much of the source was left to read.
+            onode["size_tol"] = min(onode.get("size_tol",
+                                     ESTIMATED_SIZE_TOLERANCE),
+                                  inode.get("size_tol",
+                                            ESTIMATED_SIZE_TOLERANCE))
             out.pos += n
             inp.pos += n
             self.crash.touch(canon(out.path))

@@ -4,6 +4,8 @@ from ..program import Arg, STRING
 from .errors import (AT_FDCWD, AT_SYMLINK_FOLLOW, O_APPEND, O_CREAT,
                      O_NOFOLLOW, O_TRUNC, _s64)
 from .paths import canon
+from .tree import (ESTIMATED_SIZE_TOLERANCE, EXACT_SIZE_TOLERANCE,
+                    NEAR_EXACT_SIZE_TOLERANCE)
 
 
 class ShadowReplay:
@@ -188,6 +190,9 @@ class ShadowReplay:
                     ent[2] = node["size"]
                 base = ent[2]
             node["size"] = max(node["size"], base + max(0, ret))
+            # A write of a known number of bytes at a known offset makes the
+            # resulting length near-exact.
+            node["size_tol"] = NEAR_EXACT_SIZE_TOLERANCE
             if name not in ("pwrite64", "pwritev"):
                 ent[2] += max(0, ret)
             return True
@@ -211,6 +216,7 @@ class ShadowReplay:
             if node is None:
                 return False
             node["size"] = length
+            node["size_tol"] = EXACT_SIZE_TOLERANCE
             return True
         if name == "truncate":
             path = self._s(self._a(sc, 0))
@@ -230,6 +236,7 @@ class ShadowReplay:
             if node is None:
                 return False
             node["size"] = length
+            node["size_tol"] = EXACT_SIZE_TOLERANCE
             return True
         if name == "sendfile":
             out = self._fd(self._a(sc, 0))
@@ -243,6 +250,15 @@ class ShadowReplay:
             if node is None:
                 return False
             node["size"] = max(node["size"], out[2] + max(0, ret))
+            # The transfer length is exact only if the source's length is:
+            # `ret` is how many bytes were left to read from the source.
+            src_ent = self._fd(self._a(sc, 1))
+            src = self.t.nodes.get(src_ent[0]) if src_ent else None
+            if src is not None:
+                node["size_tol"] = min(node.get("size_tol",
+                                               ESTIMATED_SIZE_TOLERANCE),
+                                       src.get("size_tol",
+                                               ESTIMATED_SIZE_TOLERANCE))
             out[2] += max(0, ret)
             return True
         if name == "mkdirat":

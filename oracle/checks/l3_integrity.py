@@ -20,8 +20,27 @@ from ..base import Oracle, digests
 from ..model import shadow_tree
 from ..roundctx import ROOT_PATHS
 
-# One block. Anything larger hides a wrong-length write.
+# One block. Anything larger hides a wrong-length write -- but only for a
+# size the model could not predict exactly.
+#
+# The tolerance exists for the sizes the model estimates rather than knows:
+# a file inherited from the seed image, or one whose length came from a
+# transfer whose size the model could not work out. Applied to an *exact*
+# expectation it hides a wrong-length write, which is a real persistence bug
+# the oracle then never reports.
+#
+# The tolerance therefore travels with the expectation. Each tree node
+# carries the slack its own size deserves (`size_tol`), and the model's
+# syscall handlers set it: a `truncate` states the length outright, so its
+# expectation is compared exactly, while a length the model inherited or
+# guessed keeps the block.
 SIZE_TOLERANCE = 512
+
+
+def _size_tolerance(node):
+    """How far the guest's size may differ from the model's expectation."""
+    tol = node.get("size_tol")
+    return SIZE_TOLERANCE if tol is None else tol
 
 
 def tree_mismatches(r, real=None, want_tree=None, shadowed=False):
@@ -53,8 +72,10 @@ def tree_mismatches(r, real=None, want_tree=None, shadowed=False):
         if got["type"] != node["type"]:
             mism.append(f"type {p}: {got['type']} != {node['type']}")
         elif node["type"] == "file" \
-                and abs(got["size"] - node["size"]) > SIZE_TOLERANCE:
-            mism.append(f"size {p}: {got['size']} != {node['size']}")
+                and abs(got["size"] - node["size"]) > _size_tolerance(node):
+            mism.append(f"size {p}: {got['size']} != {node['size']}"
+                         + ("" if _size_tolerance(node) == 0
+                            else f" (tolerance {_size_tolerance(node)}B)"))
     for p in real:
         if p not in want_tree and p not in ROOT_PATHS:
             mism.append(f"extra {p}")
