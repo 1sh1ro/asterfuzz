@@ -809,6 +809,41 @@ Against kernel HEAD `54f0ac2f7f56`:
   zero times in §3.2; GPT appears zero times; `chown` appears zero times.
   They were two different bodies of work that were never reconciled.
 
+## 4a. Three model false positives, measured and fixed
+
+§1a listed four signature families that are the *model's* fault rather than
+the kernel's. Two of them are now fixed — the model knows about the three
+inherited descriptors, and it truncates a descriptor argument to 32 bits.
+The other two were still live when this was measured, and are now fixed too:
+
+| family | why it was the model's fault | state |
+|---|---|---|
+| `openat:9:2`, `openat:9:20`, `faccessat2:9:20` | the model answered `EBADF` for a literal dirfd that is not `AT_FDCWD`; the kernel accepts it. It had no notion of the three inherited descriptors. | fixed |
+| `close:9:0`, `fsync:9:22`, `flock:9:22` | same root plus the ABI's width: the model neither truncates an fd to 32 bits nor knows 0/1/2 are open. | fixed (the width part) |
+| `statx:0:14`, `listxattr:0:14`, `openat:0:14` | a literal buffer argument is an unmapped address, so the kernel faults; the model predicted success. | fixed |
+| `utimensat:0:1`, `setresuid:1:0` | two model defects: `utimensat` rejects the empty name, and the `(uid_t)-1` sentinel. | fixed (the uid part, PR #98) |
+
+Three measurements on Linux 5.15, one per defect:
+
+```text
+close(0x100000000)      ->  0          # the low 32 bits are 0: stdin
+statx(path, buf = -7)   -> EFAULT      # when the path exists
+stat(path, buf = -7)    -> ENOENT      # when it does not: the lookup comes first
+stat("")                -> ENOENT      # and so do eleven other path-taking calls
+```
+
+The empty-name case is worth its own line because it is not a Linux corner
+case: the model canonicalised `""` to the mount root, so `stat("")` came back
+0 while the guest said ENOENT, and `openat(99, "")` came back EBADF while the
+guest said ENOENT. The answer comes *before* the dirfd is consulted.
+
+Two calls are the exception, because they never resolve a name:
+`fstatat` and `statx` with `AT_EMPTY_PATH` operate on the descriptor itself,
+and an empty name is not an error there.
+
+The answers are pinned in `tests/test_model_linux_errno_parity.py` (24
+tests; 14 of them fail against the model as it was).
+
 ## 5. Harness faults found while doing this
 
 Not kernel defects. Recorded because each one made a case report "clean" while

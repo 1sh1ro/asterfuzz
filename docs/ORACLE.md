@@ -165,6 +165,18 @@ L2 只在 `strict_image` 为真时运行：镜像由模型完整解析，模型�
 
 `ENOSYS` 也算：内核没实现这次调用，guest 就没有执行模型执行了的事，两边可能已经不同步。
 
+### 模型必须和 Linux 一样才不算误报
+
+L2 报出去的每一条 divergence 都是「模型说 X，guest 说 Y」。如果模型自己错了，那条 divergence 就是**误报**：guest 是对的，被指出来的是模型。三条规则曾经让模型在 Linux 明确有答案的地方给出另一个答案：
+
+**描述符是 `int`，内核截断到 32 位再查表。** 模型原来读整个 64 位字，于是 `close(0x100000000)` 成了 EBADF —— Linux 上那是关掉描述符 0，成功返回 0。参数变异会画出 64 位的字，落在 2^32 以上的描述符并不罕见。
+
+**缓冲区参数是指针，内核要往里写。** 字面量在那个位置就是一个没有映射的地址，写进去就 EFAULT。模型原来根本不看这个指针，预测成功：`statx` 带一个 -7 的缓冲区，模型说 0，guest 说 EFAULT。但不是每个缓冲区参数都会走到拷贝 —— `fcntl` 的那个参数是整数不是指针；属性不存在时内核先回 ENODATA，缓冲区根本没被碰；`readlink` 目标不是符号链接时先回 EINVAL。顺序也有讲究：路径查找在拷贝之前（`stat` 一个不存在的路径得到 ENOENT，不是 EFAULT），而描述符检查又在缓冲区检查之前（`write(99, -7, 10)` 是 EBADF）。
+
+**空路径名不是当前目录，也不是挂载根。** 它根本没有名字，内核回 ENOENT —— 十一个吃路径的调用（`stat`、`access`、`getxattr`、`mkdirat`、`unlinkat`、`readlinkat`、`utimensat`、`truncate`、`chdir`、`statx`、`symlinkat`）实测都是这个答案，而且它在 dirfd 之前：`openat(99, "")` 是 ENOENT，不是 EBADF。模型原来把空名规范化成挂载根，预测成功。只有两个调用例外，因为它们根本不解析名字：`fstatat` 和 `statx` 带 `AT_EMPTY_PATH` 时操作描述符自身，空名不是错误。
+
+这些答案在 Linux 5.15 上实测得到，记在 `tests/test_model_linux_errno_parity.py`。参考内核的对账（`tools/linux_crosscheck.py`）能抓到其中一部分 —— 它拿发现自己的程序在参考内核上重放 —— 但只有发现已经被报出来才轮得到对账，模型错了这一层就已经产生了一条误报。
+
 ## L3 持久与完整性
 
 五个互不依赖的检查，按证据来源分两类。

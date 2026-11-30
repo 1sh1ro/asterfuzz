@@ -298,6 +298,13 @@ class _NamespaceOps:
             return e
         if node["type"] != "symlink":
             return E_INVAL
+        # The buffer is fault-checked only once the kernel has decided to
+        # write into it: `readlink` on a regular file is EINVAL (it is not a
+        # symlink) and never reaches the copy, while `readlink` on a symlink
+        # with an unmapped buffer is EFAULT.
+        e = self._check_buf(sc, 2)
+        if e:
+            return e
         # The bufsiz argument does not change the errno prediction either way:
         # L2 compares errnos only, and the byte count is data the model does
         # not track.

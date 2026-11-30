@@ -21,6 +21,13 @@ class _IoOps:
         k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF, fd, 0
+        # The buffer is fault-checked before the count is: Linux answers
+        # EFAULT for `write(fd, -7, -1)` and for `write(fd, -7, 0)`, and the
+        # count's own EINVAL never gets a chance to fire. The descriptor
+        # check does come first -- `write(99, -7, 10)` is EBADF.
+        e = self._check_buf(sc, 1)
+        if e:
+            return e, fd, 0
         count = self._int(self._a(sc, 2))
         if count < 0:
             return E_INVAL, fd, 0
@@ -109,6 +116,9 @@ class _IoOps:
         k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
+        e = self._check_buf(sc, 1)
+        if e:
+            return e
         off = self._int(self._a(sc, 3))
         if off is not None and off < 0:
             return E_INVAL
@@ -135,6 +145,9 @@ class _IoOps:
         k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
+        e = self._check_buf(sc, 1)
+        if e:
+            return e
         off = self._int(self._a(sc, 3))
         if off is not None and off < 0:
             return E_INVAL
@@ -436,6 +449,9 @@ class _IoOps:
         k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
+        e = self._check_buf(sc, 1)
+        if e:
+            return e
         if fd.kind != "dir":
             return E_NOTDIR
         # Same open-time rule as the file side: a held DIR* keeps listing
