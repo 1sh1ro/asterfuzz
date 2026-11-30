@@ -3,6 +3,30 @@
 from ..errors import E_OK, E_PERM
 
 
+# The u32 all-ones value. `(uid_t)-1` is how "leave this id alone" is
+# spelled, and the kernel compares the argument against it after truncating
+# to 32 bits.
+_UID_MAX = 0xFFFFFFFF
+
+
+def _uid_sentinel(v):
+    """The id as the kernel sees it, with the sentinel folded to -1.
+
+    The model reads arguments as 64-bit words, so `(uid_t)-1` arrives as
+    4294967295. Every check downstream compares against -1, so the value is
+    folded here, once, where the argument is read.
+
+    Only the exact all-ones value is the sentinel. 0xfffffffe is an ordinary
+    uid and stays one -- measured on Linux, as root:
+
+      setresuid(4095, 0xffffffff, 2^31) -> euid=0          (left alone)
+      setresuid(4095, 0xfffffffe, 2^31) -> euid=4294967294 (set to it)
+    """
+    if v == _UID_MAX:
+        return -1
+    return v
+
+
 class _CredOps:
     """SysReplay methods: credentials."""
 
@@ -25,6 +49,21 @@ class _CredOps:
         return self._setres_perm((r, e, -1), 1)
     def _setres_perm(self, want, which):
         cur = list(self.ids if which == 0 else self.gids)
+        # "Leave this id alone" is spelled `(uid_t)-1`, which is the u32
+        # all-ones value 0xffffffff. The model sees the argument as a
+        # 64-bit word, so the sentinel arrives as 4294967295 rather than as
+        # -1, and the comparison `v != -1` did not recognise it: the model
+        # treated 0xffffffff as a real uid and set the effective uid to it.
+        #
+        # Measured on Linux (5.15, as root):
+        #
+        #   setresuid(4095, 0xffffffff, 2^31) -> ruid=4095 euid=0
+        #   setresuid(4095, 0xfffffffe, 2^31) -> ruid=4095 euid=4294967294
+        #
+        # The first leaves the effective uid alone (0xffffffff is the
+        # sentinel); the second sets it. Only the exact all-ones value is
+        # the sentinel -- 0xfffffffe is an ordinary uid.
+        want = [_uid_sentinel(v) for v in want]
         # Whether the process may set the ids arbitrarily is decided by the
         # EFFECTIVE uid, and by nothing else. The capability that grants it
         # (CAP_SETUID / CAP_SETGID) lives in the effective set, so:
