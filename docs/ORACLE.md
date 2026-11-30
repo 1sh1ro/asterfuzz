@@ -137,7 +137,9 @@ CPU 异常用正则锚定（`EXCEPTION:\s*Page Fault`）而不是裸子串：`pa
 
 挂死来自 QEMU 超时；退出码丢失时用墙钟余量兜底。挂死的启动没有走完 `umount`，所以这一轮的 L2 尾部和 L3 重挂结果全部丢弃。
 
-去重键：`crash:<文件>:<类别>`、`crash:fault:<类别>`、`hang:timeout`。
+**内存耗尽不算 crash。** guest 的分配器拿不出内存时会用一个错误值说出来（Asterinas 的 `Error` 枚举有 `NoMemory` 变体，kernel 原样往上带：`spawn task failed: NoMemory`），这是一件关于这一轮的事，不是 kernel 的逻辑 bug。1 GB 的 guest 跑长程序时它会反复出现，算成 crash 就把「跑满了」说成了「发现了 bug」。所以这类 panic 仍然被检出、仍然被上报，但用的是自己的 kind `resource`，crash 计数因此只表示 kernel 逻辑 bug。分界线是**消息的形状**而不是关键词表：panic 发生在 kernel 的分配路径里（`failed to allocate a page table`、`out of memory while mapping the stack`）仍然是 crash —— 一个过度承诺的 kernel，或者一个无界分配的缺页路径，即使字面上提到内存也是 bug。只有**最后一行**是判据，因为 panic 把自己的理由写在最后一行，前面的行是 runtime 追加的注记。
+
+去重键：`crash:<文件>:<类别>`、`crash:fault:<类别>`、`hang:timeout`、`resource:<文件>:<类别>`。`resource` 不进 crash corpus（`runner/main.py` 只收 `CRASH_KINDS`）。
 
 ## L2 errno 对账
 
