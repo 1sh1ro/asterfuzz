@@ -93,6 +93,55 @@ def parse_detail(detail):
                 got = v
     return op, name, want, got
 
+def evidence_problem(finding, seed, results, op):
+    """Why the cross-check cannot say anything about this finding, or None.
+
+    A verdict compares the guest's answer with a reference kernel's. That
+    comparison only means something if the two were asked about the same
+    filesystem in the same state, and two things can break that:
+
+    * the fixture. The finding names the image the guest mounted. If the
+      cross-check replays against a different image, the reference is
+      answering about a filesystem the guest never saw.
+    * the prefix. A call the reference skipped -- anything in `SKIP_CALLS` --
+      may have changed the state the target call reads. A skipped call
+      before the target makes the reference's answer a guess about the
+      state, not an answer about it.
+
+    A skipped call *after* the target is fine: the target's own state is
+    what the target's answer is about.
+    """
+    if finding.get("fixture") or finding.get("image_id"):
+        if seed is None:
+            return ("the finding names a fixture but the cross-check has no "
+                    "image to compare against")
+        want = finding.get("image_id")
+        got = image_id(seed)
+        if want and got and want != got:
+            return ("the finding's fixture (%s) is not the image the "
+                    "cross-check replayed against (%s)" % (want, got))
+    for i, entry in enumerate(results[:op]):
+        name = entry[0]
+        if name in SKIP_CALLS:
+            return ("the reference skipped %s before op%d, so its answer is "
+                    "not about the state the target call saw"
+                    % (name, op))
+    return None
+
+
+def image_id(image_bytes):
+    """The short content hash the engine records for a fixture.
+
+    The same FNV-1a the engine uses (`engine/src/oracle.rs`), so an id
+    written into a findings file can be compared with the id of the image
+    the cross-check is about to replay against.
+    """
+    h = 0xCBF29CE484222325
+    for b in image_bytes:
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return "%016x" % h
+
 
 def remove_tree(root):
     """Remove the scratch tree, even if part of it is read-only.
@@ -394,6 +443,25 @@ def main():
         if linux_e is None:
             print("    -> could not place op%d on Linux (%s)"
                   % (op, note or "not in the program"))
+            skipped += 1
+            continue
+        # A verdict needs comparable evidence. Two things can make the
+        # comparison meaningless:
+        #
+        #  * the fixture. The finding carries the image the guest mounted
+        #    (`fixture`, `image_id`). If the cross-check replays against a
+        #    different image, the reference kernel is answering about a
+        #    filesystem the guest never saw, and its answer says nothing
+        #    about the guest's.
+        #  * the prefix. A call the reference skipped -- `read`, `statfs`,
+        #    anything in `SKIP_CALLS` -- may have changed the state the
+        #    target call reads. A skipped call *before* the target makes
+        #    the reference's answer a guess.
+        #
+        # Neither is a finding. Both mean the cross-check cannot say.
+        guard = evidence_problem(f, seed, res, op)
+        if guard:
+            print("    -> %s; no verdict" % guard)
             skipped += 1
             continue
         # The model and the guest are what the finding already carries. The
