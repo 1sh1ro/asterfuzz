@@ -6,9 +6,22 @@ answer with an independent implementation of the measured Linux rule:
 
   * privileged  <=>  euid == 0, for BOTH calls;
   * unprivileged: every requested value must be one of the three current
-    values of the relevant triple, or -1 ("leave alone");
+    values of the relevant triple, or the sentinel -1 ("leave alone");
   * the saved id afterwards is the new effective id when unprivileged, and
     exactly what was requested when privileged.
+
+The sentinel is `(uid_t)-1`, which is the u32 all-ones value 0xffffffff.
+The model reads arguments as 64-bit words, so it arrives as 4294967295 and
+has to be folded before the comparison. The reference rule here folds it
+too -- measured on Linux (5.15, as root):
+
+    setresuid(4095, 0xffffffff, 2^31) -> ruid=4095 euid=0
+    setresuid(4095, 0xfffffffe, 2^31) -> ruid=4095 euid=4294967294
+
+Only the exact all-ones value is the sentinel. 0xfffffffe is an ordinary
+uid, so folding every large uid would make this reference wrong in the
+other direction -- and the uid boundary is where the Asterinas bug in
+issue #90 lives.
 
 The old rule -- "any of the relevant triple is 0", with the gids for
 setresgid -- disagreed with this on 25 of the 252 credential calls the
@@ -30,10 +43,16 @@ def linux_rule(uid, gid, which, want):
     if uid[1] == 0:
         return E_OK
     # Unprivileged: every requested value must be one of the three CURRENT
-    # values of the relevant triple, or -1 ("leave alone").
+    # values of the relevant triple, or the sentinel ("leave alone").
+    #
+    # The sentinel is the u32 all-ones value. The model receives it as a
+    # 64-bit word, so it is folded here too: only the exact all-ones value
+    # is the sentinel, 0xfffffffe is an ordinary uid.
     cur = uid if which == 0 else gid
     allowed = set(cur)
     for v in want:
+        if v == 0xFFFFFFFF:
+            continue
         if v != -1 and v not in allowed:
             return E_PERM
     return E_OK
