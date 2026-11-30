@@ -1,5 +1,8 @@
 # Findings ledger
 
+> This ledger records past runs, their artifacts and the decisions made from them.
+> Current commands and implementation status are in the [documentation index](README.md).
+
 One place that says what has actually been found, how it was found, and what
 is still only a claim. `docs/DESIGN_AND_ROADMAP.md` §3.2 used to carry a
 headline of 22 defects; this file replaces that number with something that can
@@ -695,7 +698,7 @@ What the table supports:
 The 1 h campaign also produced the decomposition numbers that re-anchored the
 snapshot plan's assumptions (cold boot ~4.6 s, not 7; teardown 0.4-13.9 s and
 load-sensitive; memsave 0.55 s with the single-connection monitor protocol) —
-`tools/exec_decomp.py`, written down in `docs/SNAPSHOT_EXECUTOR.md` §五.
+`tools/exec_decomp.py`. The [snapshot guide](SNAPSHOT.md) links to the measurement record.
 
 Artifacts: `/home/ubuntu/af14/fk10_{on,off}{1..10}/{log,mc,out}` (4,983 blobs,
 ~71 GB), summarizer `tools/findkeep_campaign.sh summarize`; paired

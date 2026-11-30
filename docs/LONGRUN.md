@@ -10,7 +10,9 @@ Rust 引擎的构建和参数见[引擎说明](../engine/README.zh-CN.md)。
 串口日志、monitor socket 和覆盖率输出指定自己的路径。引擎的 `-out` 控制报告
 和语料的输出位置，QEMU 路径通过 `ASTERFUZZ_WORKDIR` 和
 `ASTERFUZZ_MON_SOCK` 等配置。自行构建 fixture 的并发引擎也需要独立的 fixture
-目录。[Rust 配置](../engine/README.zh-CN.md#运行) · [Python 配置](../oracle/config.py)
+目录。内置 `-workers` 调度器只拆分 `-out` 目录，worker 继承相同的 QEMU 工作路径和
+fixture 配置。涉及并发冷启动或快照回退时，要核对这些路径是否存在共享写入。
+[Rust 配置](../engine/README.zh-CN.md#运行) · [Python 配置](../oracle/config.py)
 
 ## 运行日志
 

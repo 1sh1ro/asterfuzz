@@ -19,9 +19,9 @@ generated input tables. In `engine/`, `cargo build --release` produces
 | `-seedimg <path>` | Select the seed image explicitly. If omitted, the engine uses its configured default. Check the path-pool line in the startup log. |
 | `-seeds <dir>` | Load programs generated for the same image. |
 | `-table <path>`, `-operators <path>` | Override the syscall and operator tables shipped in this directory. |
-| `-oracle <path>` | Override the default Python bridge from this checkout. |
+| `-oracle <path>` | Override the Python bridge path, which defaults to the checkout used to build the binary. |
 | `-out <dir>` | Set the engine's output directory. The QEMU working paths are separate. |
-| `-n <rounds>`, `-t <seconds>` | Cap mutation-loop iterations, wall-clock time, or both. Seed and baseline executions can also contribute to the run's execution count. |
+| `-n <rounds>`, `-t <seconds>` | Set a mutation-loop iteration cap, a seconds budget, or both. The deadline is checked between mutation iterations, after setup, baseline and seed processing. |
 | `-snapshot` | Restore a saved guest for each fixture with an available snapshot. The default is a cold boot per case. [VM lifecycle](../docs/SNAPSHOT.md) |
 
 `ASTERFUZZ_WORKDIR` relocates the engine's ISO, image and console paths.
@@ -64,7 +64,10 @@ resource observations and unresolved semantic differences. [Oracle evidence](../
 ## Workers and the corpus
 
 The scheduler creates one output directory per worker under `-out` and
-uses `<out>/shared` for corpus exchange. The shared corpus stores programs.
+uses `<out>/shared` for corpus exchange. QEMU working paths and fixture
+configuration are inherited by workers. A separate `-out` directory alone
+therefore leaves cold-boot disk and monitor paths shared. The shared corpus
+stores programs.
 Each worker accounts for its own coverage. An optional shared feature map
 influences scheduling and publication according to the selected policy.
 [Scheduler](src/main.rs) · [Shared data](src/shared.rs)

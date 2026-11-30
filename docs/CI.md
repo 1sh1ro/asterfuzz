@@ -27,6 +27,8 @@ diff 路由。自托管的 `kb-drift` 对已部署的内核树核对知识库，
 并回放。报告中的 `known` 表示已知签名再次出现，`new` 表示新签名，
 `vanished` 表示已选用例中未观测到的基线签名。一次消失也可能源于判据未生效，
 需要结合用例和证据判断。`harness_errors` 记录执行基础设施失败。
+普通 canary 程序走 L1/L2。带配对程序的留存镜像可调用完整 oracle 入口，
+严格比较关闭，默认清理也会影响轮后镜像的可用性。[留存判定](IMAGE_RETENTION.md)
 [Canary 实现](../tools/canary.py) · [L1 workflow](../.github/workflows/l1.yml)
 
 ## L2 每夜

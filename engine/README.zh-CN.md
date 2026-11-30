@@ -16,9 +16,9 @@ Rust 引擎负责 ext2 用例执行、程序变异、覆盖率反馈和语料管
 | `-seedimg <path>` | 指定种子镜像。省略时使用配置默认值，可在启动日志的路径池一行核对。 |
 | `-seeds <dir>` | 加载与种子镜像匹配的程序。 |
 | `-table <path>`、`-operators <path>` | 覆盖本目录中的系统调用表与算子表。 |
-| `-oracle <path>` | 覆盖仓库中的默认 Python bridge。 |
+| `-oracle <path>` | 覆盖 Python bridge 路径，默认值来自构建该二进制的源码 checkout。 |
 | `-out <dir>` | 指定引擎产物目录。QEMU 的工作路径另行配置。 |
-| `-n <轮数>`、`-t <秒数>` | 限制变异阶段的迭代次数、墙钟时间或两者。种子与基线执行也可能计入总次数。 |
+| `-n <轮数>`、`-t <秒数>` | 设置变异迭代上限、秒数预算或两者。准备、基线和种子阶段之后，才在相邻变异轮之间检查截止时间。 |
 | `-snapshot` | 对已有快照的 fixture 每轮恢复 guest。默认每轮冷启动。[VM 执行方式](../docs/SNAPSHOT.md) |
 
 `ASTERFUZZ_WORKDIR` 调整引擎的 ISO、镜像和串口路径。覆盖率 monitor 的地址另用
@@ -52,8 +52,9 @@ Bridge 返回带版本的 JSON，未知版本记为 bridge 失败。`distinct_fi
 
 ## Worker 与语料
 
-调度器给每个 worker 单独建输出目录，使用 `<out>/shared` 交流语料。各 worker
-各自记账覆盖率。可选的共享特征图按当前策略影响调度和发布。
+调度器给每个 worker 单独建输出目录，使用 `<out>/shared` 交流语料。QEMU 工作路径和
+fixture 配置由子进程继承。`-out` 分开之后，冷启动盘和 monitor 路径仍可能共用。
+各 worker 各自记账覆盖率。可选的共享特征图按当前策略影响调度和发布。
 [调度器](src/main.rs) · [共享数据](src/shared.rs)
 
 入队项以 `<tag>.prog` 和 `<tag>.feats` 写到 `queue/`，供语料蒸馏使用。

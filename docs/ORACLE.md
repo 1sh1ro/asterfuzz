@@ -25,7 +25,8 @@
 
 当前 init 脚本在重挂载成功的分支中打印 `[FDONE]`。扫描命令的退出状态没有单独校验。
 Python runner 依赖 `[FDONE]` 选择轮后盘。快照引擎在超时、进程退出或导出失败时
-不传轮后盘。Rust bridge 在轮前镜像不可读时关闭 `strict_image`。
+不传轮后盘。Rust 冷启动路径会将目标盘路径传给 bridge，轮后状态的可用性还要看各检查
+的门控。Rust bridge 在轮前镜像不可读时关闭 `strict_image`。
 [Guest init](../runner/main.py) · [快照导出](../engine/src/snapshot.rs) ·
 [Bridge](../engine/oracle_bridge.py)
 
