@@ -2,6 +2,62 @@
 
 一次 campaign 的预算是 boot 次数，每轮一次完整 QEMU 启动。实测：14 上约 22 秒一轮（`-accel kvm`），HPCCUBE 上约 40 秒（`-accel kvm`），122 上约 15 秒（`-accel tcg`，该机没有 `/dev/kvm`）。启动耗时取决于机器，无法从加速器直接推断。几个小时就是几百到一千轮。
 
+## 预算是墙钟时间，不是轮数
+
+轮数不是可靠的预算：一轮的长度取决于 guest 会不会挂死（上限 `BOOT_TIMEOUT_S`，150s），也取决于机器。
+定时窗口只有一个截止时间，所以两个入口都接受 `-t <秒>`：
+
+```bash
+# Rust engine
+asterafl -t 3600 -seed 1 -out $WD/out ...
+
+# Python driver
+python3 -m runner.main run -t 3600 --seed 1
+```
+
+`-t` 覆盖**整个**运行，包括 baseline 阶段和 seed pass。这两个阶段以前不计入：
+engine 的 `-t 5` 实测跑了 217 秒然后报 `wall_s=0.0`——因为时钟是在 seed pass 之后才起的。
+现在 `t0` 在进程启动时就起，`wall_s` 与 `-t` 是同一个量纲，可以直接比较。
+
+`-n` 仍然可用：它是确定性的轮数预算，仓库里所有等轮数对比（A/B 覆盖率曲线、冻结语料重放）都依赖它。
+它的墙钟上界是 `N * 150s`（每轮最多一个挂死超时），不是 `N`。
+
+### 预算到点时留下可读的结果
+
+被预算打断的运行必须留下它已经拿到的结果，否则一次定时 campaign 结束时什么也留不下：
+
+* Python driver 每轮写一次 `run_report.json`（`findings` / `unique_bugs` / `rounds` / `elapsed_s` / `oracles`），
+  并在退出前打印 `[af] done` 和逐 oracle 记分板。
+* Rust engine 打印同样的逐 oracle 记分板：
+
+  ```
+  [afl] oracle status over 18 round(s):
+  [afl]   l1.crash             L1  applied  rounds 18   findings 0    gate: always
+  [afl]   l4.leak              L4  skipped  rounds 18   findings 0    gate: boot finished + strict image + both images
+  [afl]   l5.crash-consistency L5  INACTIVE rounds 18   findings 0    gate: power cut + strict image + model
+  ```
+
+  `applied` / `skipped` / `INACTIVE` 三态必须区分：**INACTIVE** 表示这个 oracle 在当前构建里根本不可能触发，
+  `skipped` 表示它这一轮的门没开。两者和「跑了但没发现」在日志里长得一样，就是缺陷本身。
+
+### 引擎的 Python 依赖
+
+bridge 需要 Python ≥ 3.10（oracle 用了 `X | None` 注解）。engine 在 spawn bridge 前检查版本，
+过低就带名字报错退出，而不是让每一轮都报「oracle failed rc=1」。
+需要指定别的解释器时用 `ASTERFUZZ_PYTHON=/path/to/python3.11`。
+
+### `deaths=` 必须是真的
+
+冷启动没有常驻 guest，但「常驻 guest 不存在」不等于「guest 没死」。
+kernel 打完 `[FDONE]` 才算活着：boot 说了话但没到 `[FDONE]`、也没超时，就是死了。
+以前这里无条件报 `dead: false`，于是 40 次 boot、40 次 panic 的 campaign 报 `deaths=0`。
+
+### 启动失败要报真正的原因
+
+QEMU 启动失败时 stderr 第一行往往是加速器的 feature warning（`host doesn't support requested feature: CPUID...`），
+真正的原因在后面几行。engine 现在在 stderr 里找**致命行**（镜像打不开、拿不到锁、选项不认识），
+找不到才退而显示 warning。两个 engine 共享一个工作目录时，真实原因就是 `disk.img` 的写锁争用。
+
 ## 每个实例一份工作目录
 
 并行实例之间只允许共享只读文件（ISO、种子镜像、OVMF）。其余全部跟着 `ASTERFUZZ_WORKDIR` 走：

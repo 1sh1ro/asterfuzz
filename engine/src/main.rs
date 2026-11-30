@@ -71,6 +71,14 @@ fn load_seeds(dir: &str) -> Vec<SysInput> {
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
+    // The clock starts here, at the very top of the run, before the
+    // baseline phase and the seed pass. It used to start after the seed
+    // pass, so `wall_s` measured only the mutation phase: a run that spent
+    // all 217s in the seed pass reported `wall_s=0.0` and 42886 exec/s,
+    // which reads like a spectacularly fast campaign that did nothing.
+    // The budget is a promise about the whole run, so the clock has to
+    // cover the whole run.
+    let t0 = Instant::now();
     let arg = |k: &str, d: &str| -> String {
         a.iter()
             .position(|x| x == k)
@@ -93,8 +101,13 @@ fn main() {
     } else {
         60
     };
+    // The deadline is measured from the same instant as `wall_s`, so the
+    // budget and the reported duration are the same quantity. Otherwise
+    // the run stops at `budget` seconds from the deadline's own origin and
+    // then reports a different (shorter) `wall_s`, and the two numbers
+    // cannot be compared.
     let deadline = if time_budget > 0 {
-        Some(Instant::now() + std::time::Duration::from_secs(time_budget))
+        Some(t0 + std::time::Duration::from_secs(time_budget))
     } else {
         None
     };
@@ -680,6 +693,18 @@ fn main() {
                 // counted in `baseline_deaths` above, so that the report can
                 // account for every recovery.
                 for fx in &targets {
+                    // The baseline phase is part of the run, so the budget
+                    // covers it too.
+                    if let Some(d) = deadline {
+                        if Instant::now() >= d {
+                            eprintln!(
+                                "[afl] time budget {}s reached during the \
+                                 baseline phase, stopping",
+                                time_budget
+                            );
+                            break;
+                        }
+                    }
                     let empty = SysInput::new(prog::Prog::default());
                     let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &empty, *fx) {
                         Ok(r) => r,
@@ -904,6 +929,23 @@ fn run_round(
     // clean run and must say so.
     let mut seed_deaths = 0u64;
     for (si, s) in seeds.into_iter().enumerate() {
+        // The budget covers the whole run, and the seed pass is part of it.
+        // The deadline used to be checked only inside the mutation loop, so
+        // a run with 33 seeds spent the whole seed pass before the clock was
+        // consulted at all: `-t 5` ran for 217s and stopped "after 0 boots",
+        // and `-t 600` overshot by the seed pass's 215s. The overshoot is
+        // unbounded -- it grows with the number of seeds -- and a budget
+        // that can be overrun by 43x is not a budget.
+        if let Some(d) = deadline {
+            if Instant::now() >= d {
+                eprintln!(
+                    "[afl] time budget {}s reached during the seed pass, after \
+                     {} seed(s), stopping",
+                    time_budget, si
+                );
+                break;
+            }
+        }
         // The seed pass runs against the pristine image unless the run
         // pins a fixture, so the fixture index is 0 or the pinned one.
         let seed_fixture = force_fixture.unwrap_or(0);
@@ -1046,6 +1088,15 @@ fn run_round(
         }
     }
     if pool.is_empty() {
+        if deadline.map(|d| Instant::now() >= d).unwrap_or(false) {
+            // The budget ran out before the first seed was booted. That is
+            // not a broken corpus; it is a run that had no time to start.
+            eprintln!(
+                "[afl] time budget {}s reached before any seed was booted",
+                time_budget
+            );
+            return;
+        }
         eprintln!("[afl] FATAL: nothing to mutate");
         std::process::exit(2);
     }
@@ -1058,7 +1109,6 @@ fn run_round(
         }
     );
 
-    let t0 = Instant::now();
     let mut hangs = 0u64;
     // Rounds whose guest died are counted by the executor, which sees every
     // phase of the run: the baseline phase, the seed pass and the mutation
@@ -1329,6 +1379,7 @@ fn run_round(
             }
         };
         let mut novel = 0usize;
+
         for f in &fs {
             if dedup.add(f) {
                 novel += 1;
@@ -1517,6 +1568,7 @@ fn run_round(
             exec_per_s,
             fuzzer_added_features_per_s,
         );
+
         // A run that produced no coverage at all must not report a coverage
         // figure as if it meant something. Exiting non-zero makes it
         // impossible for a caller -- or a person reading a log -- to mistake
@@ -1537,6 +1589,14 @@ fn run_round(
             dedup.distinct()
         );
     }
+
+    // The per-oracle scoreboard: which oracles ran, which were gated off,
+    // and which of them found something. Without it "no findings" is
+    // ambiguous -- it does not say whether the oracles looked at all.
+    //
+    // Printed outside the coverage branch because it is about the oracle,
+    // not about coverage: a blind run has oracles too.
+    oracle::print_oracle_scoreboard(&oracle.status_tally);
 
     // What the shared corpus did for this worker. Reported per worker so
     // the exchange is visible: a worker that published nothing is not

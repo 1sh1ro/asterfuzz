@@ -24,6 +24,65 @@ _PANIC_HEADER = re.compile(
 )
 _PANIC_LOCATION = re.compile(r"at (.+\.rs):(\d+)(?::\d+)?")
 
+
+# What went wrong, independent of where it went wrong.
+#
+# A panic is identified by *what went wrong*, which is a property of the bug
+# rather than of the file it currently lives on. The line number is still
+# recorded in the report, because that is what a human needs in order to look
+# -- but it is not the identity: line numbers move whenever anything is
+# inserted above the panic, and upstream moved parse_gpt a few lines without
+# fixing any of its three bugs, which made a line-keyed baseline report every
+# case both new and vanished at once.
+#
+# Ordered: `unwrap` and `expect` come last because nearly every Rust panic
+# ends in a note mentioning them, and matching those first would file an
+# arithmetic overflow as an unwrapped Option.
+
+PANIC_KINDS = (
+    ("divide by zero", "divide-by-zero"),
+    ("division by zero", "divide-by-zero"),
+    ("attempt to subtract with overflow", "sub-overflow"),
+    ("attempt to add with overflow", "add-overflow"),
+    ("attempt to multiply with overflow", "mul-overflow"),
+    ("index out of bounds", "index-oob"),
+    ("slice index starts at", "slice-oob"),
+    ("range end index", "slice-oob"),
+    ("no entry found", "unwrap-none"),
+    ("unwrap", "unwrap-none"),
+    ("expected", "expect-none"),
+)
+
+# A panic that unwraps a failed Result carries the error value in its
+# message: "called `Result::unwrap()` on an `Err` value: InvalidArgs". Two
+# different failures unwrapped at the same place are two different bugs --
+# a read that failed because the device was too short is not the same defect
+# as a read that failed because the offset was out of range -- so the error
+# value is part of the kind.
+_UNWRAP_ERROR = re.compile(
+    r"(?:unwrap|expect)\(\)[^\n]*?value:\s*(?P<err>[A-Z][A-Za-z0-9]*)"
+)
+
+
+def panic_kind(message: str) -> str:
+    """The stable half of a panic: what went wrong, not where.
+
+    Ordering matters -- `unwrap` and `expect` are last because nearly every
+    Rust panic message ends in a note mentioning them, and matching those
+    first would classify an arithmetic overflow as an unwrapped Option.
+    """
+    low = message.lower()
+    for needle, kind in PANIC_KINDS:
+        if needle in low:
+            break
+    else:
+        kind = "other"
+    if kind in ("unwrap-none", "expect-none"):
+        err = _UNWRAP_ERROR.search(message)
+        if err:
+            kind = "%s:%s" % (kind, err.group("err"))
+    return kind
+
 # The allocator emits this diagnostic immediately before aborting. It is the
 # allocator's own refusal, not a panic, and it carries the same reading as
 # `_RESOURCE_ERROR` below: the guest could not get memory.
@@ -129,9 +188,29 @@ def _panic_signature(report: PanicReport, prefix: str = "crash:",
         path = root[1] if root else source.rsplit("/", 1)[-1]
         site = f" at {path}:{line}"
 
+    # The key is the file plus what went wrong. It used to be the file plus
+    # the headline truncated at its first colon, which filed two different
+    # bugs under one key: "attempt to divide by zero" at partition.rs:223
+    # (entry size 0) and the same message at partition.rs:224 (entry size
+    # 1024) produced the same key, so the second bug was never reported as
+    # new. Truncating at the colon also collapsed `unwrap InvalidArgs` and
+    # `unwrap BadFd` -- different bugs, one key -- and left the key reading
+    # as "called `Result", which names neither.
+    #
+    # `panic_kind` is the classification canary already uses
+    # (tools/canary.py), so both tools file a panic the same way and a
+    # signature means the same thing in the run report and in the baseline.
     headline = report.message.partition("\n")[0]
-    narrow = headline.partition(":")[0]
-    identity = ":".join(part for part in (path, narrow) if part)
+    parts = [path]
+    if report.message:
+        kind = panic_kind(report.message)
+        # "other" means the classifier did not recognise the panic, so the
+        # headline is the only thing left to tell two such panics apart.
+        # It carries no line number, so it stays stable when the code moves.
+        if kind == "other":
+            kind = headline.partition(":")[0].strip() or kind
+        parts.append(kind)
+    identity = ":".join(part for part in parts if part)
     key = prefix + (identity or report.marker)
     description = f" -- {headline}" if headline else ""
     return key, f"{label}: {report.marker}{description}{site}"

@@ -33,7 +33,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
-from oracle.checks.l1_crash import parse_panic  # noqa: E402
+from oracle.checks.l1_crash import parse_panic, panic_kind  # noqa: E402
 
 # What the guest prints for each syscall it issued:
 #   [SX 7] openat r=3 e=0
@@ -49,40 +49,12 @@ SX_RE = re.compile(r"\[SX\s+(\d+)\]\s+(\w+)\s+r=(-?\d+)\s+e=(-?\d+)")
 #
 # So a panic is identified by *what went wrong*, which is a property of the bug
 # rather than of the file it currently lives on. The line number is still
-# recorded, in the report, because it is what a human needs in order to look --
+# recorded, in the report, because that is what a human needs in order to look --
 # but it is not the identity.
 #
-# Ordered: `unwrap` and `expect` come last because nearly every Rust panic ends
-# in a note mentioning them, and matching those first would file an arithmetic
-# overflow as an unwrapped Option.
-PANIC_KINDS = (
-    ("divide by zero", "divide-by-zero"),
-    ("division by zero", "divide-by-zero"),
-    ("attempt to subtract with overflow", "sub-overflow"),
-    ("attempt to add with overflow", "add-overflow"),
-    ("attempt to multiply with overflow", "mul-overflow"),
-    ("index out of bounds", "index-oob"),
-    ("slice index starts at", "slice-oob"),
-    ("range end index", "slice-oob"),
-    ("no entry found", "unwrap-none"),
-    ("unwrap", "unwrap-none"),
-    ("expected", "expect-none"),
-)
-
-
-def panic_kind(message):
-    """The stable half of a panic: what went wrong, not where.
-
-    Ordering matters -- `unwrap` and `expect` are last because nearly every
-    Rust panic message ends in a note mentioning them, and matching those first
-    would classify an arithmetic overflow as an unwrapped Option.
-    """
-    low = message.lower()
-    for needle, kind in PANIC_KINDS:
-        if needle in low:
-            return kind
-    return "other"
-
+# The classification itself lives in the oracle, so the fuzzer's dedup key and
+# the canary's baseline key cannot drift apart: one tool filing a panic under
+# a different name than the other would make a new bug look like a known one.
 
 EXIT_OK = 33            # (ExitCode::Success 0x10 << 1) | 1
 EXIT_PANIC = 65         # (ExitCode::Failure 0x20 << 1) | 1
