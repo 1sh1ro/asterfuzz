@@ -24,8 +24,10 @@ _PANIC_HEADER = re.compile(
 )
 _PANIC_LOCATION = re.compile(r"at (.+\.rs):(\d+)(?::\d+)?")
 
-# The allocator emits this diagnostic immediately before aborting.
-_HEAP_ABORT = re.compile(
+# The allocator emits this diagnostic immediately before aborting. It is the
+# allocator's own refusal, not a panic, and it carries the same reading as
+# `_RESOURCE_ERROR` below: the guest could not get memory.
+_RESOURCE_ABORT = re.compile(
     rf"^{_LOG_PREFIX}Heap allocation error, layout[ \t]*=", re.MULTILINE,
 )
 # Keep standalone machine fault records for cases with no Rust panic report.
@@ -36,6 +38,35 @@ _MACHINE_FAULT = re.compile(
     r"(?::[^\r\n]*)?[ \t]*\r?$",
     re.MULTILINE | re.IGNORECASE,
 )
+
+# The guest's memory manager cannot hand out more memory and says so with an
+# error value rather than with a panic: the Asterinas `Error` enum carries a
+# `NoMemory` variant, and the kernel propagates it verbatim
+# ("spawn task failed: NoMemory"). A panic whose message ends in that error
+# is the guest's allocator refusing -- a fact about the run, not a kernel
+# defect.
+#
+# The shape is the discriminator, and it is what keeps the kernel-crash
+# reading available. A panic raised inside a kernel allocation path reads
+# differently ("failed to allocate a page table", "out of memory while
+# mapping the stack"), and stays a crash: a kernel that over-committed, or a
+# page-fault path that allocates without bound, is a kernel bug even though
+# the words are the same.
+_RESOURCE_ERROR = re.compile(
+    r"(?:^|:[ \t]*)(?:NoMemory|OutOfMemory|out of memory)[ \t]*[.!]?$",
+    re.IGNORECASE,
+)
+
+# The kinds that enter the crash corpus: the guest died, and the console next
+# to it is the evidence that is kept. `resource` is deliberately not one of
+# them -- an exhausted guest allocator is not a kernel crash, and the
+# runner's crash-corpus filter (runner/main.py) keys on these kinds.
+CRASH_KINDS = ("crash", "hang")
+
+# The kind a resource-exhaustion observation carries. It is a finding of its
+# own, not a crash: it says the guest ran out of memory, not that the kernel
+# misbehaved.
+RESOURCE_KIND = "resource"
 
 
 @dataclass(frozen=True)
@@ -74,7 +105,22 @@ def parse_panic(console: str) -> PanicReport | None:
     return PanicReport(header.group("main"), "\n".join(message))
 
 
-def _panic_signature(report: PanicReport) -> tuple[str, str]:
+def is_resource_exhaustion(report: PanicReport) -> bool:
+    """Is this panic the guest's allocator refusing rather than a kernel bug?
+
+    Only the last line of the message decides, because that is the line the
+    panic carries its own reason on; the lines before it are notes the
+    runtime appended.
+    """
+    lines = [line.strip() for line in report.message.splitlines()
+             if line.strip()]
+    if not lines:
+        return False
+    return bool(_RESOURCE_ERROR.search(lines[-1]))
+
+
+def _panic_signature(report: PanicReport, prefix: str = "crash:",
+                     label: str = "panic signature") -> tuple[str, str]:
     site = ""
     path = ""
     if report.location:
@@ -86,9 +132,9 @@ def _panic_signature(report: PanicReport) -> tuple[str, str]:
     headline = report.message.partition("\n")[0]
     narrow = headline.partition(":")[0]
     identity = ":".join(part for part in (path, narrow) if part)
-    key = "crash:" + (identity or report.marker)
+    key = prefix + (identity or report.marker)
     description = f" -- {headline}" if headline else ""
-    return key, f"panic signature: {report.marker}{description}{site}"
+    return key, f"{label}: {report.marker}{description}{site}"
 
 
 def panic_signature(console: str, keyword: str) -> tuple[str, str]:
@@ -97,7 +143,12 @@ def panic_signature(console: str, keyword: str) -> tuple[str, str]:
 
 
 class CrashOracle(Oracle):
-    """Report a native kernel panic or a standalone fatal diagnostic."""
+    """Report a native kernel panic or a standalone fatal diagnostic.
+
+    A panic whose message is the guest's allocator refusing is not a kernel
+    bug, so it is reported under its own kind (`resource`) instead of
+    `crash`. Both are reported; only one of them is a crash.
+    """
 
     name = "l1.crash"
     layer = "L1"
@@ -107,14 +158,19 @@ class CrashOracle(Oracle):
     def check(self, r):
         panic = parse_panic(r.console)
         if panic:
+            if is_resource_exhaustion(panic):
+                key, detail = _panic_signature(
+                    panic, prefix="resource:", label="resource exhaustion")
+                return [{"kind": RESOURCE_KIND, "layer": "L1",
+                         "dedup": key, "detail": detail}]
             key, detail = _panic_signature(panic)
             return [{"kind": "crash", "layer": "L1",
                      "dedup": key, "detail": detail}]
 
         console = _ANSI_COLOR.sub("", r.console)
-        if _HEAP_ABORT.search(console):
-            return [{"kind": "crash", "layer": "L1",
-                     "dedup": "crash:Heap allocation error",
+        if _RESOURCE_ABORT.search(console):
+            return [{"kind": RESOURCE_KIND, "layer": "L1",
+                     "dedup": "resource:Heap allocation error",
                      "detail": "guest allocator aborted after allocation failure"}]
         fault = _MACHINE_FAULT.search(console)
         if fault:

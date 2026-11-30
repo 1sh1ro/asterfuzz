@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 
 from oracle import config, fs as fs_mod, model, oracle
+from oracle.checks.l1_crash import CRASH_KINDS
 from oracle.status import print_oracle_registry, print_oracle_summary
 from . import generator as gen_mod
 from . import fuzzer as fuzzer_mod
@@ -425,7 +426,7 @@ def main():
         # mutation comes out (the run is deterministic under a fixed seed, but
         # a stored artifact beats a re-run as evidence).
         crash_findings = [f for f in verdict["findings"]
-                          if f["kind"] in ("crash", "hang")]
+                          if f["kind"] in CRASH_KINDS]
         if crash_findings:
             cdir = config.WORKDIR / "crashes"
             cdir.mkdir(exist_ok=True)

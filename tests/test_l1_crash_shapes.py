@@ -69,7 +69,10 @@ def test_native_panic_uses_only_its_own_location():
     panic = parse_panic(console)
     assert panic.location == ("kernel/core/src/thread/task.rs", 135)
     f = CrashOracle().check(_Round(console))[0]
-    assert f["dedup"] == "crash:kernel/core/src/thread/task.rs:spawn task failed"
+    # The key still names the panic's own file and category -- the point of
+    # this test. The prefix is `resource` because this particular panic is
+    # the allocator refusing; see test_l1_resource_exhaustion.py.
+    assert f["dedup"] == "resource:kernel/core/src/thread/task.rs:spawn task failed"
     assert "task.rs:135" in f["detail"]
 
 
