@@ -1,5 +1,7 @@
 # Oracle 架构设计：Rust 内核该用什么判据
 
+> 这份提案讨论新的 panic 和 oracle 设计。当前判据和门控见 [ORACLE.md](ORACLE.md)。
+
 本文回答一个问题：**测一个用 Rust 写的内核（Asterinas），和测 C 内核
 （Hydra 测 Linux）相比，判定层（Oracle）应该怎么变。**
 
