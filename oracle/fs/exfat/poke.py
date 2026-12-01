@@ -45,8 +45,9 @@ FAT_OFF_FIELD = fmt.FAT_OFF_FIELD
 SECTORS = 512               # fixture geometry; Layout reads the real shift
 
 # Stream-extension fields inside a 32-byte directory entry (the exFAT spec).
-ST_FIRST_CLUSTER_OFF = 20   # u32
-ST_DATA_LEN_OFF = 24        # u64
+ST_VALID_LEN_OFF = 8       # u64 logical file size
+ST_FIRST_CLUSTER_OFF = 20  # u32
+ST_DATA_LEN_OFF = 24       # u64 allocated size
 
 
 def _slot_offset(layout, clusters, slot):
@@ -188,7 +189,8 @@ BOOT_POKES = frozenset(
     ("boot-signature", "fs-name", "must-be-zero", "num-fats",
      "volume-length"))
 LIVE_POKES = frozenset(
-    ("fat-chain", "first-cluster-zero", "data-length-mismatch"))
+    ("fat-chain", "first-cluster-zero", "file-cluster-one",
+     "data-length-mismatch"))
 
 
 # --- boot-region pokes: geometry fields the mount reads -------------------
@@ -265,19 +267,32 @@ def p_first_cluster_zero(img, targets):
                  "directories")
 
 
+@poke("file-cluster-one")
+def p_file_cluster_one(img, targets):
+    """A regular file's first cluster is 1 (upstream #3803's shape).
+
+    Unlike a zero-cluster directory, this reaches the file read path:
+    inode construction accepts `start_cluster=1`, and `cluster_to_off`
+    subtracts the two reserved clusters without a lower-bound check.
+    """
+    _poke_stream(img, targets, ST_FIRST_CLUSTER_OFF, "<I", lambda _off: 1,
+                 "entries")
+
+
 @poke("data-length-mismatch")
 def p_data_length(img, targets):
-    """A file's data length grows beyond the clusters its chain holds.
+    """A file's valid size grows beyond its allocated cluster chain.
 
-    The kernel sees a valid entry set whose declared length is impossible;
-    the first read past the chain decides the disagreement.
+    `valid_size` (stream +8) is the logical file size used to bound reads;
+    `size` (stream +24) is the allocation size. Increasing the latter
+    leaves EOF unchanged and does not exercise the claimed truncation bug.
     """
     def bigger(off):
         layout = fmt.parse(img)
-        cur = struct.unpack_from("<Q", img, off + ST_DATA_LEN_OFF)[0]
+        cur = struct.unpack_from("<Q", img, off + ST_VALID_LEN_OFF)[0]
         return cur + layout.cluster_bytes
 
-    _poke_stream(img, targets, ST_DATA_LEN_OFF, "<Q", bigger, "entries")
+    _poke_stream(img, targets, ST_VALID_LEN_OFF, "<Q", bigger, "entries")
 
 
 @poke("checksum-only")

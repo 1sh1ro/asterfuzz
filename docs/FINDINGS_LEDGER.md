@@ -770,14 +770,30 @@ and is out of date; the corrected state is:
 
 * The image mutator does build exFAT (`--fs exfat`): boot-region pokes with
   the checksum repaired, live-structure pokes aimed via `live_targets()`
-  (chain self-loop, first-cluster-zero, data-length mismatch), havoc
-  restricted to FAT/directory/bitmap ranges, splice, and a `usable()`
-  mount gate. The two panic-shaped items are reachable by a poked image and
-  detectable by L1 (`gate="always"`), which does not consult the model.
-* The symbolic model still has no exFAT handler (`MODEL = False`), so L2
-  and the model-derived checks stay silent: a `DataLength` divergence that
-  surfaces as wrong bytes rather than a panic would not be judged until an
-  exFAT `SysReplay` exists.
+  (root/chain self-loop, directory first-cluster-zero, regular-file
+  first-cluster-one, valid-size mismatch), havoc restricted to
+  FAT/directory/bitmap ranges, splice, and a `usable()` mount gate. Entry
+  pokes recompute the directory-entry checksum so the kernel reads the
+  malformed structure rather than rejecting the entry set first.
+* Measured on upstream `f540f1254` (2026-11-29) with a real QEMU boot: a
+  root FAT self-loop hangs mount and is reported by L1 as `hang:timeout`;
+  a regular file with `start_cluster=1` reads successfully on this release
+  build (the debug overflow panic from #3803 is not enabled); a zero-cluster
+  directory becomes unreadable (its children disappear); `O_DIRECT` still computes
+  the physical address as
+  `cluster_id * cluster_size`, returning bytes from the wrong disk offset;
+  and a valid size larger than the allocated chain returns `EINVAL` on the
+  first read past the chain.
+* A separate current-kernel defect blocks ordinary `mkfs.exfat` fixtures:
+  the driver computes the stream name hash from the original case even
+  though the on-disk hash covers the uppercase name. Every lowercase entry
+  fails `dentry.rs:402` (`name hash mismatched`), and `visit_sub_inodes`
+  silently truncates the listing at the first failure. The same volume with
+  uppercase names and repaired hashes lists and reads normally. This is not
+  one of the three historical exFAT items, and no oracle reports it.
+* `O_DIRECT` and `DataLength` are visible in the executor's errno/md5 trace,
+  but the current exFAT oracle cannot judge them: there is no exFAT symbolic
+  model (`MODEL = False`), so L2 and the model-derived checks stay silent.
 * No exFAT pattern appears in the operator domain map, so the program
   dimension carries no exFAT-specific knowledge (the syscall vocabulary is
   format-neutral and does run).

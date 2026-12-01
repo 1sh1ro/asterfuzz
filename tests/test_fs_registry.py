@@ -183,7 +183,7 @@ def test_the_live_pokes_aim_at_what_the_volume_actually_uses():
     assert L.fat(targets["root"]) == targets["root"]
     assert list(L.chain(targets["root"])) == [targets["root"]]
 
-    for name in ("data-length-mismatch",):
+    for name in ("file-cluster-one", "data-length-mismatch"):
         d = bytearray(img)
         exfat_poke.POKES[name](d, targets)
         layout = exfat.parse(bytes(d))
@@ -202,11 +202,18 @@ def test_the_live_pokes_aim_at_what_the_volume_actually_uses():
             assert _struct.unpack_from("<H", d, primary_off + 2)[0] == checksum
 
     d = bytearray(img)
-    exfat_poke.POKES["data-length-mismatch"](d, targets)
+    exfat_poke.POKES["file-cluster-one"](d, targets)
     clusters, stream_slot = targets["entries"][0]
     layout = exfat.parse(bytes(d))
     off = layout.cluster_off(clusters[0]) + stream_slot * 32
-    assert _struct.unpack_from("<Q", d, off + 24)[0] == 5 + layout.cluster_bytes
+    assert _struct.unpack_from("<I", d, off + 20)[0] == 1
+
+    d = bytearray(img)
+    exfat_poke.POKES["data-length-mismatch"](d, targets)
+    off = layout.cluster_off(clusters[0]) + stream_slot * 32
+    assert _struct.unpack_from("<Q", d, off + exfat_poke.ST_VALID_LEN_OFF)[0] \
+        == 5 + layout.cluster_bytes
+    assert _struct.unpack_from("<Q", d, off + exfat_poke.ST_DATA_LEN_OFF)[0] == 5
 
 
 def test_first_cluster_zero_aims_at_a_directory_and_repairs_its_checksum():
