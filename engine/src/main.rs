@@ -532,6 +532,13 @@ fn main() {
     // Rounds whose guest died during the auto-baseline phase. That phase
     // runs before the seed pass, so its deaths are counted nowhere else.
     let mut baseline_deaths = 0u64;
+    // A hang is not a death: the guest is stuck rather than gone, and the
+    // executor recovers it. Counted over the whole run -- the baseline and
+    // seed phases hang too (a FIFO the guest never drains, a model that
+    // predicted the wrong blocking call), and a report that said `hangs=0`
+    // while the seed pass had hung three times was describing a different
+    // run than the one that happened.
+    let mut hangs = 0u64;
 
     // Coverage filtering, both optional and both off by default so a run with
     // neither behaves exactly as before.
@@ -727,6 +734,10 @@ fn main() {
                         // this fixture's contribution, so it is said out loud.
                         baseline_deaths += 1;
                         eprintln!("[afl] baseline boot for fixture {fx}: the guest died");
+                    }
+                    if r.timed_out {
+                        hangs += 1;
+                        eprintln!("[afl] baseline boot for fixture {fx}: the guest hung");
                     }
                     if let Some(blob) = &r.minicov_blob {
                         let (fns, feats, t, _) = parse_profraw_features(
@@ -973,6 +984,10 @@ fn run_round(
             seed_deaths += 1;
             eprintln!("[afl] seed{si}: the guest died during the round");
         }
+        if r.timed_out {
+            hangs += 1;
+            eprintln!("[afl] seed{si}: the guest hung during the round");
+        }
         // The previous seed's coverage was parsed on a background thread
         // while this seed's guest ran, so it is ready now.
         //
@@ -1024,8 +1039,31 @@ fn run_round(
         // seed's console overwrite the previous one's, after which no claim
         // about an individual seed can be checked against what it printed.
         let tag = format!("seed{si}");
-        match oracle.check(&s, &r.console, &tag, r.timed_out, r.dur, None, false) {
-            Ok(_) => oracle_failures = 0,
+        // The seed's findings are recorded, not dropped. They used to be
+        // thrown away here (`Ok(_) => ...`), and the seeds are never re-run
+        // -- the mutation loop registers every seed's key up front, so an
+        // input with that key is skipped -- so the loss was permanent. The
+        // seeds are also the only inputs a human wrote, which makes them
+        // the likeliest to trip a real bug.
+        //
+        // The image is passed too. It used to be `None`, which made the
+        // bridge fall back to the pristine seed tree with `strict_image`
+        // off: the errno matrix -- the layer that carries this run --
+        // needs a model and a strict image, so the seed pass could not
+        // report a single errno divergence.
+        match oracle.check(
+            &s,
+            &r.console,
+            &tag,
+            r.timed_out,
+            r.dur,
+            Some(&fixtures[seed_fixture]),
+            seed_fixture != 0,
+        ) {
+            Ok(fs) => {
+                oracle_failures = 0;
+                record_findings(&mut dedup, &mut all_findings, &out_dir, &fs, &s, &tag);
+            }
             Err(e) => {
                 oracle_failures += 1;
                 eprintln!(
@@ -1109,7 +1147,6 @@ fn run_round(
         }
     );
 
-    let mut hangs = 0u64;
     // Deaths in the mutation loop, counted separately from the baseline and
     // seed phases so that the three add up to the executor's total.
     let mut loop_deaths = 0u64;
@@ -1382,27 +1419,7 @@ fn run_round(
                 Vec::new()
             }
         };
-        let mut novel = 0usize;
-
-        for f in &fs {
-            if dedup.add(f) {
-                novel += 1;
-                eprintln!("[afl] FINDING {} :: {}", f.dedup, f.detail);
-            }
-            all_findings.push(f.clone());
-        }
-        if !fs.is_empty() {
-            // Keep the exact input next to the finding.  A Finding carries a
-            // signature and a sentence, and neither says which bytes produced
-            // it: without this file the only way back is to re-run the whole
-            // run and hope.
-            let _ = oracle::write_json(&std::path::Path::new(&out_dir).join("findings.json"), &all_findings);
-            let _ = inp.to_file(std::path::Path::new(&out_dir).join(format!(
-                "{}_{}.prog",
-                dedup.distinct(),
-                inp.prog.syscalls.len()
-            )));
-        }
+        let novel = record_findings(&mut dedup, &mut all_findings, &out_dir, &fs, &inp, &tag);
 
         // The keep rule is applied one round later, when this round's
         // coverage has been parsed. What is decided here is only the
@@ -2426,6 +2443,65 @@ fn write_queue_entry(
         .collect::<Vec<_>>()
         .join("\n");
     let _ = std::fs::write(queue_dir.join(format!("{tag}.feats")), format!("{body}\n"));
+}
+
+/// Record the findings of one round: log the ones that are new to this run,
+/// keep them all in `findings.json`, and save the exact input that produced
+/// them next to the report.
+///
+/// The seed pass and the mutation loop both go through here. They used to
+/// have their own handling, and the seed pass's version threw the findings
+/// away (`Ok(_) => ...`): the seeds are the only inputs the campaign runs
+/// that a human wrote, so they are the likeliest to trip a real bug, and the
+/// results went nowhere. The seeds are also never re-run -- the mutation
+/// loop registers every seed's key up front, so an input with that key is
+/// skipped -- which made the loss permanent rather than merely delayed.
+///
+/// The input file is named after the finding's dedup key, not after the
+/// number of distinct findings so far. The old name was
+/// `{distinct}_{ops}.prog`, so rediscovering the same finding overwrote the
+/// input of its first sighting with the input of a later one: the file was
+/// supposed to be "the exact input that produced this finding" and was
+/// instead "the most recent input that produced it".
+fn record_findings(
+    dedup: &mut oracle::Dedup,
+    all_findings: &mut Vec<oracle::Finding>,
+    out_dir: &str,
+    fs: &[oracle::Finding],
+    input: &SysInput,
+    tag: &str,
+) -> usize {
+    let mut novel = 0usize;
+    for f in fs {
+        if dedup.add(f) {
+            novel += 1;
+            eprintln!("[afl] FINDING {} :: {}", f.dedup, f.detail);
+        }
+        all_findings.push(f.clone());
+    }
+    if fs.is_empty() {
+        return novel;
+    }
+    // Keep the exact input next to the finding.  A Finding carries a
+    // signature and a sentence, and neither says which bytes produced
+    // it: without this file the only way back is to re-run the whole
+    // run and hope.
+    let findings_path = std::path::Path::new(out_dir).join("findings.json");
+    if let Err(e) = oracle::write_json(&findings_path, all_findings) {
+        eprintln!("[afl] WARNING: could not write {}: {e}", findings_path.display());
+    }
+    // One file per finding, named after its dedup key: the key is what
+    // identifies the bug, so a rediscovery overwrites its own file rather
+    // than another finding's.
+    for f in fs {
+        let path = std::path::Path::new(out_dir)
+            .join(format!("{}_{}.prog", f.dedup, input.prog.syscalls.len()));
+        if let Err(e) = input.to_file(&path) {
+            eprintln!("[afl] WARNING: could not write {}: {e}", path.display());
+        }
+        let _ = tag;
+    }
+    novel
 }
 
 /// One coverage feature: which counter of which function, in which bucket.

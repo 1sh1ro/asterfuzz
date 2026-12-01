@@ -350,6 +350,15 @@ def main():
     ap.add_argument("--timeout", type=int, default=150)
     ap.add_argument("--only", default=None,
                     help="comma-separated case ids or prefixes (p0, c1)")
+    ap.add_argument("--queue-dir", default=None,
+                    help="also run every .prog in this directory (the "
+                         "engine's queue). The queue's entries are named "
+                         "after the worker that produced them, not after "
+                         "canary cases, so they cannot be selected with "
+                         "--only: --only matches canary case ids, and the "
+                         "nightly used to pass queue filenames to it, which "
+                         "matched nothing and made the run a no-op that "
+                         "reported no findings and exited 0.")
     ap.add_argument("--update", action="store_true",
                     help="rewrite the baseline from what this run observed")
     ap.add_argument("--no-new-is-fine", action="store_true",
@@ -383,11 +392,57 @@ def main():
     program_cases = [c for c in manifest["cases"] if c["kind"] == "program"]
     manifest["carrier"] = min(program_cases, key=lambda c: c["ops"])
     cases = manifest["cases"]
+    available = len(cases)
 
     if args.only:
         wanted = [w.strip() for w in args.only.split(",") if w.strip()]
         cases = [c for c in cases if any(c["id"] == w or c["id"].startswith(w)
                                          for w in wanted)]
+        if not cases:
+            # --only selects canary case ids. Passing anything else -- the
+            # engine's queue filenames, say -- selects nothing, and a run
+            # that selected nothing must not be mistaken for a run that
+            # found nothing.
+            print("INFRA: --only %s selected none of the %d available cases"
+                  % (",".join(wanted[:8]), available))
+            return 3
+
+    # The engine's queue: the inputs the campaign found. They are named
+    # after the worker that produced them ("0-12345-seed7"), not after
+    # canary cases, which is why they cannot be selected with --only.
+    if args.queue_dir:
+        if not os.path.isdir(args.queue_dir):
+            sys.exit("INFRA: queue directory not found: %s" % args.queue_dir)
+        for name in sorted(os.listdir(args.queue_dir)):
+            if not name.endswith(".prog"):
+                continue
+            path = os.path.join(args.queue_dir, name)
+            if not os.path.isfile(path):
+                continue
+            # The queue lives outside the canary directory, so the path is
+            # absolute: boot_case and predict both join it onto the
+            # manifest's directory, and os.path.join with an absolute
+            # second argument ignores the first.
+            qrec = {
+                "id": "q-" + name[:-len(".prog")],
+                "kind": "program",
+                "domain": "queue",
+                "note": "engine queue entry %s" % name,
+                "ops": 0,
+                "file": path,
+                "sha256": None,
+            }
+            try:
+                from oracle.program import deserialize
+                qrec["ops"] = len(deserialize(open(path, "rb").read(),
+                                             for_execution=True).syscalls)
+            except Exception:
+                # A queue entry the model cannot parse is still worth
+                # booting: it is an input the campaign thought was
+                # interesting, and L1 (a panic, a hang) does not need a
+                # model.
+                pass
+            cases = cases + [qrec]
 
     for path, what in ((args.iso, "ISO"), (args.ovmf, "OVMF")):
         if not os.path.exists(path):
@@ -467,6 +522,8 @@ def main():
               "vanished": verdict["vanished"], "skipped": dropped,
               "cases_no_longer_reproducing": coverage,
               "harness_errors": [o["id"] for o in errors],
+              "cases_selected": len(cases),
+              "cases_run": len(results),
               "results": [{k: o.get(k) for k in
                            ("id", "rc", "secs", "findings", "l2",
                             "panic_at", "unmodelled", "error")}
@@ -501,6 +558,15 @@ def main():
 
     if errors:
         return 2
+    # A run that selected cases and ran none of them is an infrastructure
+    # failure, not a clean run. The nightly used to select the engine's
+    # queue by passing the queue's filenames to --only, which matches canary
+    # case ids and therefore matched nothing: zero cases ran, zero findings
+    # came out, and the run exited 0 -- a green nightly that had evaluated
+    # nothing at all.
+    if len(results) == 0 and len(cases) > 0:
+        print("INFRA: %d cases selected, 0 ran" % len(cases))
+        return 3
     if verdict["new"] and not args.no_new_is_fine:
         return 1
     return 0

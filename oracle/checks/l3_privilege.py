@@ -11,12 +11,20 @@ the remount.
       change itself is the evidence.
 
   HORIZONTAL escalation -- a subject reached another subject's resource.
-      A non-root-owned file changed while the round had no root in it at all:
-      uid A's file was rewritten by uid B, same level, different owner. This
-      is the case the vertical test would excuse as "the owner wrote their
-      file" only if it knew who wrote it -- and it does not need to: if root
-      was never in the round and the owner never became the writer, the change
-      cannot have come from a subject entitled to make it.
+      A non-root-owned file changed while root was *available* in the round:
+      root ran, but no subject entitled to that particular file was ever
+      present, so the change cannot have come from the owner. This is the
+      case the vertical test would excuse as "the owner wrote their file"
+      only if it knew who wrote it -- and it does not need to: if the owner
+      never became the writer, the change cannot have come from a subject
+      entitled to make it.
+
+      "Root was available" means root was a subject of the round: the
+      program ended as uid 0, or it asked for uid 0 along the way. It does
+      not mean the program merely tried and failed: a setresuid(0) that
+      failed leaves no root behind. A program that never mentions a uid at
+      all ran as root from start to end -- the guest starts as root -- and
+      counts as having had root available.
 
 Why this is sound without the trace: the fixture's owner uid is a fact on disk,
 and the two md5 walks are the guest's own output. A model that predicts every
@@ -440,11 +448,38 @@ def escalation_findings(r):
             why = "a write succeeded, but nothing entitled to the file ran"
         else:
             why = "no write to it succeeded"
-        kind = "horizontal" if 0 in uids else "vertical"
+        # Which direction is this? The subject that made the change reached a
+        # resource above its own level (vertical) or another subject's
+        # resource at the same level (horizontal).
+        #
+        # "Root was in the round" is the fact that decides it, and it means
+        # root was *available* as a subject -- not that the program ended as
+        # root. It used to be `0 in uids`, which is only the set of uids the
+        # program asked for, and that set is deliberately not seeded with 0
+        # (`round_uids` says why: seeding it excused every round). So a
+        # program that never called setresuid at all -- which ran as root
+        # from start to end, because the guest starts as root -- was judged
+        # "vertical", and the message it produced ("no root in the round")
+        # was false: root was there for the whole round. The ending uid
+        # knows this: `final_euid` returns 0 for a program that never
+        # switched.
+        #
+        # `root_at_end` is the other half and it is not the same question: a
+        # program that dropped to 999 and stayed there had no root at the
+        # moment the bytes changed, whatever it passed through earlier, and
+        # that is what the exemption above is about.
+        root_available = root_at_end or 0 in uids
+        kind = "horizontal" if root_available else "vertical"
+        if not root_available:
+            why_root = "no root in the round"
+        elif root_at_end:
+            why_root = "root was there but did not write it"
+        else:
+            why_root = "root ran, but no subject entitled to the file was ever present"
         out.append((kind,
                     f"{kind} {abs_path}: owner uid {owner}, content changed "
                     f"{before[:8]}.. -> {after[:8]}.. at euid {end_uid} "
-                    f"({why}; round uids {sorted(uids) or ['root']})"))
+                    f"({why}; {why_root}; round uids {sorted(uids) or ['root']})"))
     return out, exempted
 
 
@@ -477,8 +512,9 @@ class PrivilegeOracle(Oracle):
             detail.append(f"{len(vertical)} vertical (a non-root uid changed a "
                           f"file with no root in the round)")
         if horizontal:
-            detail.append(f"{len(horizontal)} horizontal (root ran, but no "
-                          f"subject entitled to the file was ever present)")
+            detail.append(f"{len(horizontal)} horizontal (root was available "
+                          f"in the round, but no subject entitled to the file "
+                          f"was ever present)")
         return [{
             "kind": "priv-escalation", "layer": "L3",
             "dedup": "priv:" + digests(messages),

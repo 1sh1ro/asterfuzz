@@ -713,13 +713,56 @@ def main():
                 o = old_by.get(r["id"])
                 if o is None:
                     drift.append("new case %s" % r["id"])
-                elif o.get("sha256") != r["sha256"] or \
+                    continue
+                if o.get("sha256") != r["sha256"] or \
                         o.get("ops") != r["ops"]:
                     drift.append("%s changed (%s -> %s)"
                                  % (r["id"], o.get("sha256"), r["sha256"]))
+                    continue
+                # The image cases never get a sha256 unless --write-images
+                # was passed, so for them the recipe is the only thing that
+                # says what the case does -- and it was not compared at
+                # all. Changing a probe's recipe (the entry size it puts in
+                # the partition table, say) left the case doing something
+                # else while the manifest still described the old thing,
+                # and `known-divergences.json` still claimed it reproduced
+                # its divergence.
+                if o.get("image_recipe") != r.get("image_recipe"):
+                    drift.append("%s image recipe changed" % r["id"])
+                    continue
+                # The committed .prog file itself is the case. The manifest
+                # records the hash of the blob the generator produced, but
+                # the file on disk is what canary.py actually runs, and
+                # nothing compared the two: editing a committed .prog (or
+                # corrupting it in a commit) passed this check while the
+                # baseline described a different program. The check is
+                # "is the committed canary reproducible", so it has to read
+                # the committed canary.
+                if r["kind"] == "program":
+                    path = os.path.join(args.out, "cases", r["id"] + ".prog")
+                    if not os.path.exists(path):
+                        drift.append("%s: committed .prog is missing" % r["id"])
+                        continue
+                    with open(path, "rb") as f:
+                        disk = f.read()
+                    if hashlib.sha256(disk).hexdigest()[:16] != r["sha256"]:
+                        drift.append("%s: committed .prog does not match the "
+                                     "manifest" % r["id"])
             for cid in old_by:
                 if cid not in ids:
                     drift.append("case %s was deleted" % cid)
+            # The seed the canary was built against is part of the
+            # baseline. Without a --seed there is nothing to compare it
+            # against, so the check says so instead of passing silently.
+            if args.seed:
+                old_seed = old.get("seed_sha256")
+                new_seed = doc["seed_sha256"]
+                if old_seed != new_seed:
+                    drift.append("seed image changed (%s -> %s)"
+                                 % (old_seed, new_seed))
+            elif old.get("seed_sha256") is not None:
+                drift.append("the canary was built against a seed image, but "
+                             "this check did not get one (--seed)")
         else:
             drift.append("manifest.json does not exist yet")
         if drift:
