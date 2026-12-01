@@ -49,6 +49,29 @@ CONTENT_MUTATORS = frozenset({
     "fallocate", "sendfile", "copy_file_range", "splice",
 })
 
+# An open with O_TRUNC empties the file as it opens it, so it is a content
+# change like any other: the bytes are gone before the program writes a
+# single one.
+#
+# Leaving it out made the privilege check report the *opposite* of the
+# truth. The guest's `openat("d1/a_ro", O_WRONLY|O_TRUNC)` took a 100-byte
+# file down to 0 bytes, and because no op in the round looked like a write
+# the check said "no write to it succeeded; root was there but did not
+# write it" and raised a horizontal privilege escalation (dedup
+# priv:5776f4b8a748) against a round whose only change was the truncation
+# the check itself had failed to see.
+TRUNCATING_OPENS = frozenset({"openat", "open", "openat2"})
+
+
+def _truncates(sc) -> bool:
+    """Does this open carry O_TRUNC? The flag word is the third argument."""
+    if sc.name not in TRUNCATING_OPENS or len(sc.args) < 3:
+        return False
+    a = sc.args[2]
+    if a.is_variable:
+        return False
+    return bool(a.value & 0o1000)
+
 # A file's mode/owner changing is itself the escalation, independent of bytes.
 META_MUTATORS = frozenset({
     "chmod", "fchmod", "fchmodat", "fchmodat2",
@@ -357,6 +380,17 @@ def _successful_write_paths(r):
     for i, sc in enumerate(r.ops):
         row = r.trace[i] if i < len(r.trace) else None
         opened = table.fold(sc, row, r.prog)
+        # An open with O_TRUNC changes the bytes on disk: the file is
+        # emptied as it opens. It is not in CONTENT_MUTATORS -- the set is
+        # about calls whose *name* means "write" -- so it is handled here,
+        # on the op that carried the flag.
+        if _truncates(sc):
+            if row is not None and row["errno"] == 0 and opened:
+                out.add(opened)
+                tgt = _resolved_in_fixture(r, opened)
+                if tgt and tgt != opened:
+                    out.add(tgt)
+            continue
         if sc.name not in CONTENT_MUTATORS:
             continue
         if row is None or row["errno"] != 0:
@@ -573,13 +607,28 @@ def read_privilege_violations(r, euid_timeline=None):
         opened = table.fold(sc, row, r.prog)
         if opened and r.fixture is not None:
             exp.note_open(opened)
-        if sc.name in CONTENT_MUTATORS and (row is None
+        if _truncates(sc) and row is not None and row["errno"] == 0 \
+                and opened:
+            # The file was emptied by the open itself. A read that lands
+            # after it has to expect nothing, not the fixture's bytes.
+            written.add(opened)
+            exp.note_truncate(opened, 0)
+        elif sc.name in CONTENT_MUTATORS and (row is None
                                             or row["errno"] == 0):
             mp = write_target(sc, r.prog, table.map, table.var_fd)
             if mp is not None:
                 written.add(mp)
                 if sc.name in ("ftruncate", "truncate"):
                     exp.note_truncate(mp, _int_arg(sc, 1))
+                elif sc.name == "fallocate":
+                    # The plain allocate reserves blocks and the file grows
+                    # to cover them; the bytes past the old end read as
+                    # zero. The guest's `fallocate(fd, 0, 0, 4096)` left a
+                    # 100-byte file 4096 bytes long.
+                    off = _int_arg(sc, 2)
+                    length = _int_arg(sc, 3)
+                    if length > 0:
+                        exp.note_truncate(mp, off + length)
                 elif sc.name in ("write", "pwrite64", "writev", "pwritev"):
                     # The buffer, the position and the count are all the
                     # model's: only the bytes it believed it wrote, at the

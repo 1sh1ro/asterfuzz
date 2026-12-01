@@ -238,6 +238,31 @@ class ShadowReplay:
             node["size"] = length
             node["size_tol"] = EXACT_SIZE_TOLERANCE
             return True
+        if name == "fallocate":
+            ent = self._fd(self._a(sc, 0))
+            mode = self._n(self._a(sc, 1))
+            off = self._n(self._a(sc, 2))
+            length = self._n(self._a(sc, 3))
+            if ent is None or mode is None or off is None or length is None:
+                return False
+            if ent[3] != "file":
+                return False
+            node = self.t.nodes.get(ent[0])
+            if node is None:
+                return False
+            # Only the plain allocate changes the length, and only when the
+            # range reaches past the old end. The guest's
+            # `fallocate(fd, 0, 0, 4096)` left a 100-byte file 4096 bytes
+            # long; the shadow kept 100, and the L3 size check reported
+            # "size /d1/a_rw: 4096 != 100" -- a mismatch the kernel never
+            # made.
+            if mode != 0 or length <= 0:
+                return True
+            end = off + length
+            if end > node["size"]:
+                node["size"] = end
+                node["size_tol"] = EXACT_SIZE_TOLERANCE
+            return True
         if name == "sendfile":
             out = self._fd(self._a(sc, 0))
             if out is None:

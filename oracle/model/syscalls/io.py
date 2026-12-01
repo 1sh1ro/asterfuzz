@@ -378,7 +378,28 @@ class _IoOps:
         if mode & (FA_PUNCH_HOLE | FA_ZERO_RANGE | FA_COLLAPSE_RANGE |
                    FA_INSERT_RANGE | FA_UNSHARE_RANGE):
             return E_OPNOTSUPP
-        return E_OK                           # the plain allocate; the size grows
+        # The plain allocate reserves blocks and *the file grows*: the
+        # guest's `fallocate(fd, 0, 0, 4096)` on a 100-byte file left it
+        # 4096 bytes long, and the L3 size check compared the guest's tree
+        # against the model's, which still said 100 -- so every plain
+        # allocate raised a bogus "size /d1/a_rw: 4096 != 100" integrity
+        # finding (dedup integrity:f29bccb07870).
+        #
+        # The reservation is a hole: the bytes past the old end read as
+        # zero, so the *content* does not change, only the length. That is
+        # what the guest's md5 walk sees, and it is why the growth is a
+        # size change and not a content change.
+        node = self.t.nodes.get(fd.path)
+        if node is not None:
+            end = off + length
+            if end > node["size"]:
+                node["size"] = end
+                # The length is now stated exactly, so the L3 size check
+                # compares it exactly rather than with the inherited
+                # block of slack.
+                node["size_tol"] = EXACT_SIZE_TOLERANCE
+            self.crash.touch(canon(fd.path))
+        return E_OK
     def sc_fsync(self, sc):
         k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":

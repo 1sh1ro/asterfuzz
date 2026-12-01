@@ -312,6 +312,30 @@ fn main() {
     let mut dedup = Dedup::default();
     let mut all_findings: Vec<Finding> = Vec::new();
 
+    // The divergences already on record. `canary/known-divergences.json`
+    // lists the signatures where Asterinas answers differently from Linux;
+    // they are real, and they are also *known*, so reporting them as fresh
+    // findings on every run says nothing except that the fuzzer ran. They
+    // are counted separately so the run still reports them.
+    let baseline_path = repo_root
+        .join("canary")
+        .join("known-divergences.json");
+    let baseline = oracle::Baseline::load(&baseline_path);
+    if baseline.entries > 0 {
+        eprintln!(
+            "[afl] known divergences on record: {} (from {})",
+            baseline.entries,
+            baseline_path.display()
+        );
+    } else {
+        eprintln!(
+            "[afl] WARNING: no known-divergence baseline at {}; \
+             every known divergence will be reported as a new finding",
+            baseline_path.display()
+        );
+    }
+    let mut known_findings: Vec<Finding> = Vec::new();
+
     // The image dimension, settled first and then frozen.
     //
     // A test case here is (image, syscall program), and the image comes
@@ -1062,7 +1086,8 @@ fn run_round(
         ) {
             Ok(fs) => {
                 oracle_failures = 0;
-                record_findings(&mut dedup, &mut all_findings, &out_dir, &fs, &s, &tag);
+                record_findings(&mut dedup, &mut all_findings, &mut known_findings,
+                                &baseline, &out_dir, &fs, &s, &tag);
             }
             Err(e) => {
                 oracle_failures += 1;
@@ -1419,7 +1444,8 @@ fn run_round(
                 Vec::new()
             }
         };
-        let novel = record_findings(&mut dedup, &mut all_findings, &out_dir, &fs, &inp, &tag);
+        let novel = record_findings(&mut dedup, &mut all_findings, &mut known_findings,
+                                   &baseline, &out_dir, &fs, &inp, &tag);
 
         // The keep rule is applied one round later, when this round's
         // coverage has been parsed. What is decided here is only the
@@ -1564,13 +1590,14 @@ fn run_round(
         // constant. Features are the keep rule's unit (bucketed counters);
         // functions are reported because every earlier number is one.
         eprintln!(
-            "\n[afl] done: boots={} corpus={} distinct_findings={} functions_covered={} \
+            "\n[afl] done: boots={} corpus={} distinct_findings={} known_divergences={} functions_covered={} \
              fuzzer_added={} features_covered={} fuzzer_added_features={} filtered_total={} \
              baseline={} baseline_features={} coverage_dumps={}/{} hangs={} deaths={} seed_deaths={} baseline_deaths={} loop_deaths={} recoveries={} \
              wall_s={:.1} exec_per_s={:.2} fuzzer_added_features_per_s={:.1}",
             exec.boots,
             corpus,
             dedup.distinct(),
+            known_findings.len(),
             seen_functions.len(),
             seen_functions.len().saturating_sub(baseline_functions),
             seen_features.len(),
@@ -1605,10 +1632,12 @@ fn run_round(
         }
     } else {
         eprintln!(
-            "\n[afl] done: boots={} corpus={} distinct_findings={} (BLIND: no coverage collected)",
+            "\n[afl] done: boots={} corpus={} distinct_findings={} known_divergences={} \
+             (BLIND: no coverage collected)",
             exec.boots,
             corpus,
-            dedup.distinct()
+            dedup.distinct(),
+            known_findings.len()
         );
     }
 
@@ -2466,6 +2495,8 @@ fn write_queue_entry(
 fn record_findings(
     dedup: &mut oracle::Dedup,
     all_findings: &mut Vec<oracle::Finding>,
+    known_findings: &mut Vec<oracle::Finding>,
+    baseline: &oracle::Baseline,
     out_dir: &str,
     fs: &[oracle::Finding],
     input: &SysInput,
@@ -2473,6 +2504,13 @@ fn record_findings(
 ) -> usize {
     let mut novel = 0usize;
     for f in fs {
+        if baseline.is_known(f) {
+            // Already on record: a real divergence from Linux, and also a
+            // known one. It is kept, but it is not announced as a new
+            // finding and it does not count towards the distinct total.
+            known_findings.push(f.clone());
+            continue;
+        }
         if dedup.add(f) {
             novel += 1;
             eprintln!("[afl] FINDING {} :: {}", f.dedup, f.detail);
@@ -2500,6 +2538,21 @@ fn record_findings(
             eprintln!("[afl] WARNING: could not write {}: {e}", path.display());
         }
         let _ = tag;
+    }
+
+    // The known divergences go to their own file. They are kept, not
+    // dropped: a divergence that is on record today can be fixed tomorrow,
+    // and then it stops appearing. But they must not sit in the same list
+    // as the new findings, or "the fuzzer found N things" keeps meaning the
+    // same N no matter what the fuzzer did.
+    if !known_findings.is_empty() {
+        let known_path = std::path::Path::new(out_dir).join("known_divergences.json");
+        if let Err(e) = oracle::write_json(&known_path, known_findings) {
+            eprintln!(
+                "[afl] WARNING: could not write {}: {e}",
+                known_path.display()
+            );
+        }
     }
     novel
 }

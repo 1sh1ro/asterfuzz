@@ -389,6 +389,18 @@
       ]
     },
     {
+      "id": "c30-setxattr-name-before-size",
+      "kind": "program",
+      "domain": "xattr",
+      "note": "setxattr judges the name before the size on an existing path",
+      "ops": 1,
+      "file": "cases/c30-setxattr-name-before-size.prog",
+      "sha256": "397ec57622802f74",
+      "summary": [
+        "setxattr(path=v4, name=v2, value=v3, size=4194304, flags=0)"
+      ]
+    },
+    {
       "id": "p11-ext2-root-inode-deleted",
       "kind": "image",
       "domain": "block",

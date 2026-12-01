@@ -19,7 +19,7 @@ Everything in the second group was previously presented in the first.
 
 ## 1. Reproduced: divergences pinned by the canary
 
-Eleven signatures, all re-runnable with `tools/canary.py`. Linux answers were
+Twelve signatures, all re-runnable with `tools/canary.py`. Linux answers were
 measured on the fuzzing host against the same seed image as uid 1000; the
 Asterinas answers are what the guest printed.
 
@@ -31,15 +31,16 @@ Asterinas answers are what the guest printed.
 | `removexattr:22:0` | removing a POSIX ACL that was never set is an error | 0 | 22 | `p04-removexattr-acl` |
 | `chown:0:1` | an unprivileged user changes a file's owner | 1 | 0 | `c16-chown-other-file-as-user` |
 | `fchmodat:0:1` | an unprivileged user changes another user's file's mode | 1 | 0 | `c26-fchmodat-other-owner` |
-| `utimensat:0:1` | timestamps on a file the caller cannot write are forged | 13 | 0 | `c27-utimensat-other-owner` |
+| `utimensat:0:13` | timestamps on a file the caller cannot write are forged | 13 | 0 | `c27-utimensat-other-owner` |
 | `unlinkat:13:1` | sticky-directory denial answers EACCES instead of EPERM | 1 | 13 | `c28-sticky-rootdir-denial` |
+| `setxattr:95:7` | an unprefixed name on an *existing* path reports the name's problem, and the name wins over the size | 7 | 95 | `c29-setxattr-name-before-size` |
 | `L1:panic:partition.rs:divide-by-zero` | GPT entry size 0 and 1024 | no panic | panic | `p06`, `p07` |
 | `L1:panic:partition.rs:unwrap-none` | entry table past the end; device shorter than two sectors | no panic | panic | `p08`, `p09` |
 | `L1:panic:fs.rs:unwrap-none` | a deleted root inode panics the mount (VFS adapter `unwrap()`) | no panic | panic | `p11-ext2-root-inode-deleted` |
 
-By root cause that is seven causes, not eleven: a capability advertised that
+By root cause that is seven causes, not twelve: a capability advertised that
 ext2 does not have (the two `fallocate` rows are the same rule read from both
-sides), two checks in the wrong order (`setxattr`), one namespace not
+sides), two checks in the wrong order (both `setxattr` rows), one namespace
 recognised (`removexattr`), missing ownership gates across the setattr
 family (`chown`, `fchmodat`, `utimensat`), one parser with no bounds
 checking (both GPT panics), one denial that exists but answers the wrong
@@ -74,6 +75,73 @@ its own:
 * **`removexattr` ACL** — reachable only because a human wrote the two ACL
   names into `oracle/syscalls.py`'s `XATTR_REAL`. Nothing generates them.
 * **`chown`** — reachable from any generated run. This one needed no help.
+
+### How the engine tells a known divergence from a new finding
+
+The table above is what the *canary* pins. The *engine* runs a different
+job: it drives the guest with generated programs and compares the guest's
+answers with the model's. Every row in the table is a shape the engine
+will hit again and again, so every row was being reported as a fresh
+finding on every run -- and a report whose findings are all already known
+says nothing except that the fuzzer ran.
+
+The engine now loads `canary/known-divergences.json` and separates the
+two:
+
+* a finding whose signature is on the record goes to
+  `known_divergences.json` in the run's output directory, and is counted
+  as `known_divergences`;
+* anything else is a new finding, counted as `distinct_findings` and
+  written to `findings.json`.
+
+Nothing is thrown away. A known divergence that stops reproducing is a
+signal that the kernel changed, and it has to stay visible.
+
+The two orderings of the signature are not the same. The canary writes
+`name:kernel_got:model_wants`; the engine's own L2 key is
+`name:model_wants:kernel_got`. The loader reverses the canary's order
+before comparing, and checks both forms, so an entry cannot silently stop
+matching because the two halves were written the other way round.
+
+The engine's baseline is loaded from the *repository root as compiled in*.
+An engine built somewhere else finds no baseline and says so:
+
+```
+[afl] WARNING: no known-divergence baseline at <path>; every known
+divergence will be reported as a new finding
+```
+
+On the `.14` KVM host, with the instrumented upstream `f540f12` image and
+twelve signatures on the record, a twelve-round run reported:
+
+```
+[afl] done: boots=50 corpus=42 distinct_findings=0 known_divergences=7 ...
+```
+
+The seven are `chown:1:0`, `fchmodat:1:0`, `utimensat:13:0`,
+`unlinkat:1:13`, `setxattr:2:95`, `removexattr:0:22` and `setxattr:7:95`
+-- every one of them a row in the table above, read from the other side.
+
+### Two findings that were the fuzzer's own fault
+
+Two findings in that run were not the kernel's. Both were blind spots in
+the harness, and both were fixed:
+
+* **`integrity:f29bccb07870`** -- "size /d1/a_rw: 4096 != 100". The guest's
+  `fallocate(fd, 0, 0, 4096)` left a 100-byte file 4096 bytes long. The
+  model returned success but never grew the file, and the shadow tree
+  that the L3 size check compares against did not either. The plain
+  allocate now grows the file in both.
+* **`priv:5776f4b8a748`** -- "horizontal /d1/a_ro: content changed
+  ecc89d41.. -> d41d8cd9..". The guest's `openat("d1/a_ro",
+  O_WRONLY|O_TRUNC)` truncated the file to 0 bytes. The privilege check
+  asked "did anything write this file" by looking for calls whose *name*
+  means write, and an open with O_TRUNC is not one of them -- so the check
+  reported the opposite of the truth: that nothing had written the file,
+  in a round whose only change was the truncation the check had failed to
+  see. An open with O_TRUNC now counts as the byte-changing call it is.
+
+Both are covered by `tests/test_l3_truncate_and_allocate.py`.
 
 ## 1a. Measured under the corrected harness
 

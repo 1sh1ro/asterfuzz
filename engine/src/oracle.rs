@@ -616,6 +616,81 @@ impl Dedup {
     }
 }
 
+/// The signatures already recorded as known kernel divergences.
+///
+/// `canary/known-divergences.json` is the repository's record of where
+/// Asterinas answers differently from Linux: `chown:0:1` is a chown the
+/// guest accepts where Linux says EPERM, `setxattr:95:2` is an xattr call
+/// that judges the name before the path. Those are real divergences and
+/// they are worth knowing about -- but they are not *new*, and a fuzzer
+/// that reports them as fresh findings every run has nothing to say about
+/// what changed since last time.
+///
+/// The signatures in that file are written the way the canary writes them:
+/// `name:kernel_got:model_wants`. The engine's L2 dedup key is the other
+/// way round, `name:model_wants:kernel_got` (see
+/// `oracle/checks/l2_errno.py`). So an L2 baseline entry has to be
+/// reversed before it can be compared with what the bridge produced.
+#[derive(Default, Debug, Clone)]
+pub struct Baseline {
+    /// Engine-order signatures: `name:model_wants:kernel_got`.
+    l2: std::collections::HashSet<String>,
+    /// Canary-order signatures, for the shapes the engine does not produce
+    /// itself (an L1 panic's `L1:panic:<file>:<kind>`).
+    raw: std::collections::HashSet<String>,
+    /// How many entries the file carried, for the report line.
+    pub entries: usize,
+}
+
+impl Baseline {
+    /// Reads `canary/known-divergences.json`.
+    ///
+    /// A missing file is not an error: an older deployment without one must
+    /// still run, and reporting every known divergence as new is better
+    /// than refusing to run at all. The count is reported so the run says
+    /// out loud that it had no baseline.
+    pub fn load(path: &Path) -> Baseline {
+        let mut b = Baseline::default();
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(_) => return b,
+        };
+        let doc: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => return b,
+        };
+        let entries = match doc.get("entries").and_then(|e| e.as_array()) {
+            Some(e) => e,
+            None => return b,
+        };
+        for e in entries {
+            let sig = match e.get("sig").and_then(|s| s.as_str()) {
+                Some(s) => s,
+                None => continue,
+            };
+            b.entries += 1;
+            b.raw.insert(sig.to_string());
+            // `name:kernel_got:model_wants` -> `name:model_wants:kernel_got`.
+            // The L1 panic signatures carry a colon inside the file name, so
+            // only the two-number shapes are reversed.
+            let parts: Vec<&str> = sig.split(':').collect();
+            if parts.len() == 3
+                && parts[1].parse::<i32>().is_ok()
+                && parts[2].parse::<i32>().is_ok()
+            {
+                b.l2.insert(format!("{}:{}:{}", parts[0], parts[2], parts[1]));
+            }
+        }
+        b
+    }
+
+    /// True when this finding's signature is already on record.
+    pub fn is_known(&self, f: &Finding) -> bool {
+        self.l2.contains(&f.dedup) || self.raw.contains(&f.dedup)
+    }
+}
+
+
 pub fn write_json(path: &Path, findings: &[Finding]) -> std::io::Result<()> {
     let mut s = String::from("[");
     for (i, f) in findings.iter().enumerate() {
@@ -772,5 +847,63 @@ mod tests {
     #[test]
     fn empty_envelope_has_no_phantom_finding() {
         assert!(parse_findings(r#"{"version": 1, "findings": []}"#).is_empty());
+    }
+
+    /// The canary writes `name:kernel_got:model_wants`; the bridge writes
+    /// `name:model_wants:kernel_got`. The baseline has to be reversed
+    /// before it can be compared with what the engine sees, or every known
+    /// divergence is reported as a new finding forever.
+    #[test]
+    fn baseline_reverses_the_l2_signature_order() {
+        let dir = std::env::temp_dir().join(format!("afbase-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known-divergences.json");
+        std::fs::write(
+            &path,
+            r#"{"entries": [{"sig": "chown:0:1", "status": "open"},
+                            {"sig": "setxattr:95:2", "status": "open"}]}"#,
+        )
+        .unwrap();
+        let b = Baseline::load(&path);
+        assert_eq!(b.entries, 2);
+        assert!(b.is_known(&finding("chown", "chown:1:0")));
+        assert!(b.is_known(&finding("setxattr", "setxattr:2:95")));
+        assert!(!b.is_known(&finding("fchmodat", "fchmodat:1:0")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An L1 panic signature carries a colon inside the file name, so it
+    /// must be matched as written and not reversed.
+    #[test]
+    fn baseline_keeps_the_l1_panic_signature_verbatim() {
+        let dir = std::env::temp_dir().join(format!("afbase1-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known-divergences.json");
+        std::fs::write(
+            &path,
+            r#"{"entries": [{"sig": "L1:panic:partition.rs:divide-by-zero"}]}"#,
+        )
+        .unwrap();
+        let b = Baseline::load(&path);
+        assert!(b.is_known(&finding("panic", "L1:panic:partition.rs:divide-by-zero")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A deployment without the file must still run. Reporting every known
+    /// divergence as new is worse than not reporting the baseline at all.
+    #[test]
+    fn a_missing_baseline_is_not_an_error() {
+        let b = Baseline::load(Path::new("/nonexistent/known-divergences.json"));
+        assert_eq!(b.entries, 0);
+        assert!(!b.is_known(&finding("chown", "chown:1:0")));
+    }
+
+    fn finding(kind: &str, dedup: &str) -> Finding {
+        Finding {
+            kind: kind.to_string(),
+            layer: "L2".to_string(),
+            dedup: dedup.to_string(),
+            ..Default::default()
+        }
     }
 }

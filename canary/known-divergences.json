@@ -25,18 +25,20 @@
     {
       "sig": "fallocate:0:95",
       "status": "open",
+      "model_reproduces": false,
       "cases": [
         "p01-fallocate-mode0"
       ],
-      "note": "fallocate(fd, 0, 0, 4096) reports success on ext2 without reserving anything, where Linux answers EOPNOTSUPP. Both sides confirmed on the loop-mounted seed image."
+      "note": "fallocate(fd, 0, 0, 4096) reports success on ext2 without reserving anything, where Linux answers EOPNOTSUPP. Both sides confirmed on the loop-mounted seed image. The model no longer reproduces this one: it follows the guest's fallocate table rather than Linux's (commit dedbb78), so the canary reports this entry as vanished. The divergence from Linux is still real; only the fuzzer's ability to see it was given up, deliberately, to stop a false finding on every fallocate in the corpus."
     },
     {
       "sig": "fallocate:95:0",
       "status": "open",
+      "model_reproduces": false,
       "cases": [
         "c24-fallocate-punch"
       ],
-      "note": "The mirror image: fallocate(fd, PUNCH_HOLE|KEEP_SIZE, 0, 4096) answers EOPNOTSUPP where Linux succeeds. Mode 3 is the one mode the generic path can carry out on ext2."
+      "note": "The mirror image: fallocate(fd, PUNCH_HOLE|KEEP_SIZE, 0, 4096) answers EOPNOTSUPP where Linux succeeds. Mode 3 is the one mode the generic path can carry out on ext2. As with fallocate:0:95, the model now follows the guest's table (commit dedbb78) and no longer reproduces this one; the canary reports it as vanished."
     },
     {
       "sig": "setxattr:95:2",
@@ -45,6 +47,14 @@
         "p03-setxattr-order"
       ],
       "note": "The *xattr calls judge the attribute name before resolving the path. Linux resolves the dentry first, so a missing path is ENOENT whatever the name is. Asterinas parses the name first, so a name with no namespace answers EOPNOTSUPP (95) for a file that is not there, where Linux answers ENOENT (2). The case carries both directions plus a control, because only the mixed shape diverges: missing path with a legal name is 2 on both sides, and an existing path with a namespace-less name is 95 on both sides."
+    },
+    {
+      "sig": "setxattr:95:7",
+      "status": "open",
+      "cases": [
+        "c30-setxattr-name-before-size"
+      ],
+      "note": "The second half of the name-vs-order question, and the one a campaign runs into. On an *existing* path, with a name that has no namespace and a value length past the limit: Linux checks the size before the name and answers E2BIG (7); Asterinas parses the name first and answers EOPNOTSUPP (95). Measured on Linux 5.15 with the same call: errno 7. The model follows Linux here -- it checks the size before the name -- so this entry's third field is the model's own answer, not the guest's."
     },
     {
       "sig": "removexattr:22:0",
@@ -71,12 +81,12 @@
       "note": "After setresuid(1000,1000,1000), fchmodat(d1/a_other, 0777) reports success where Linux reports EPERM: mode changes require the owner or CAP_FOWNER, and d1/a_other is owned by uid 1001. Measured on both sides: Linux 1, Asterinas 0. Found by encoding the audit's permission-gap list as canary cases; same root cause as chown:0:1 (missing ownership gate on the setattr family)."
     },
     {
-      "sig": "utimensat:0:1",
+      "sig": "utimensat:0:13",
       "status": "open",
       "cases": [
         "c27-utimensat-other-owner"
       ],
-      "note": "After setresuid(1000,1000,1000), utimensat(d1/a_other, times=NULL, 0) reports success where Linux reports EACCES (13): NULL times means 'set to now', gated on write access, and a 0644 file owned by uid 1001 gives uid 1000 none. Timestamps on someone else's file can be forged. Two reductions pending: the model predicted EPERM where Linux answers EACCES for this call shape (NULL times go through the write-permission path, not the owner path), and the guest's issue document is not yet written. Measured on both sides: Linux 13, Asterinas 0."
+      "note": "After setresuid(1000,1000,1000), utimensat(d1/a_other, times=NULL, 0) reports success where Linux reports EACCES (13): NULL times means 'set to now', gated on write access, and a 0644 file owned by uid 1001 gives uid 1000 none. Timestamps on someone else's file can be forged. The guest's issue document is not yet written. Measured on both sides: Linux 13, Asterinas 0. This signature was utimensat:0:1 until the model was corrected to answer EACCES for this call shape (NULL times go through the write-permission path, not the owner path). The old entry recorded the model's earlier EPERM, so it no longer matched what the model says and the recorded divergence was reported as a new finding on every run."
     },
     {
       "sig": "unlinkat:13:1",

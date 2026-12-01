@@ -420,6 +420,23 @@ def program_cases():
     c.at("unlinkat", "d3/s2", 0)                      # want 0
     out.append(c)
 
+    # c30: the other half of the setxattr name-vs-size order.
+    #
+    # p03 pins the name-vs-path order. This pins the name-vs-size order,
+    # which is the one that shows up in a campaign: an unprefixed name on
+    # an *existing* path, with a value length past the limit.
+    #
+    # Linux checks the size before the name, so it answers E2BIG (7). The
+    # guest parses the name first and answers EOPNOTSUPP (95) -- the name
+    # wins over the size. Measured on Linux 5.15 with the same call:
+    # errno 7.
+    c = Case("c30-setxattr-name-before-size", "program", "xattr",
+             "setxattr judges the name before the size on an existing path")
+    bad = c.prog.new_str("noDotName")
+    vi = c.prog.new_str("bar")
+    c.call("setxattr", [V(c.p("d1/a_rw")), V(bad), V(vi), L(4194304), L(0)])
+    out.append(c)
+
     # P10: the audited upstream #3866, one struct field away from the seed.
     # The ext2 core answers ESTALE for a deleted root inode; the VFS
     # adapter's infallible root_inode() unwrap() turns that into a panic
