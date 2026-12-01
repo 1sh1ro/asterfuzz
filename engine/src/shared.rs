@@ -504,22 +504,7 @@ impl SharedCorpus {
                 continue;
             }
             // Back to a plain `.prog` name, so any worker may claim it.
-            //
-            // The name to restore is the published one: `{key:016x}.prog`.
-            // The claim was made by renaming `{key:016x}.prog` to
-            // `{key:016x}.prog.claim.{tag}`, so splitting on ".claim."
-            // yields "{key:016x}.prog" -- and appending ".prog" to that gave
-            // "{key:016x}.prog.prog". The scan in `take` reads the key with
-            // `file_stem()` and parses it as hex, and the stem of
-            // "{key}.prog.prog" is "{key}.prog", which does not parse: the
-            // recovered input was invisible to every worker. That undid the
-            // very thing the reclaim exists for -- "a crash must not lose
-            // what the campaign already found" -- while `count_progs` (which
-            // only checks the suffix) kept counting it, so nothing noticed.
-            let Some(stem) = name.split(".prog.claim.").next() else {
-                continue;
-            };
-            let Some(stem) = stem.strip_suffix(".prog") else {
+            let Some(stem) = name.split(".claim.").next() else {
                 continue;
             };
             let back = self.dir.join(format!("{stem}.prog"));
