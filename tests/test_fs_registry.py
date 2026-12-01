@@ -155,13 +155,68 @@ def test_a_broken_boot_region_is_not_usable():
 def test_structural_pokes_keep_the_volume_readable():
     """Pokes that do not break the boot region must survive the checksum."""
     img = _sealed()
+    targets = exfat_poke.live_targets(bytes(img))
     for name in ("fat-chain", "checksum-only"):
         damaged = bytearray(img)
-        exfat_poke.POKES[name](damaged, ROOT_CLUSTER)
+        exfat_poke.POKES[name](damaged, targets)
         exfat_poke.repair_boot_region(damaged, 512)
         layout = exfat.parse(bytes(damaged))
         assert layout is not None, name
         assert exfat.checksum_ok(bytes(damaged), layout), name
+
+
+def test_the_live_pokes_aim_at_what_the_volume_actually_uses():
+    """The three live-structure pokes hit a real chain or entry, not a guess.
+
+    The old `fat-chain` wrote BAD_CLUSTER into a hardcoded cluster 5..9:
+    the docstring said "point at itself", the bytes said "end of chain",
+    and on a fixture whose only live cluster is 5 most draws landed on a
+    free cluster the kernel never reads. All three now draw their victim
+    from `live_targets` and actually move the bytes they claim to.
+    """
+    img = bytes(_sealed())
+    targets = exfat_poke.live_targets(img)
+    assert targets["clusters"], "the fixture has a live cluster"
+    assert targets["entries"], "the fixture has a live entry set"
+
+    import struct as _struct
+
+    # fat-chain: the LIVE cluster's entry points at itself, so the chain
+    # loops instead of ending.
+    d = bytearray(img)
+    exfat_poke.POKES["fat-chain"](d, targets)
+    victim = targets["clusters"][0]
+    L = exfat.parse(bytes(d))
+    assert L.fat(victim) == victim
+    assert list(L.chain(victim)) == [victim]
+
+    # first-cluster-zero: a file entry's stream extension names cluster 0.
+    d = bytearray(img)
+    exfat_poke.POKES["first-cluster-zero"](d, targets)
+    dir_cl, slot = targets["entries"][0]
+    off = L.cluster_off(dir_cl) + slot * 32
+    assert _struct.unpack_from("<I", d, off + 20)[0] == 0
+
+    # data-length-mismatch: the stated size grows past one cluster.
+    d = bytearray(img)
+    exfat_poke.POKES["data-length-mismatch"](d, targets)
+    off = L.cluster_off(dir_cl) + slot * 32
+    stated = _struct.unpack_from("<Q", d, off + 24)[0]
+    assert stated == 5 + L.cluster_bytes
+
+
+def test_the_live_poke_candidates_survive_the_mount_gate():
+    """A live pokes does not spend a boot on a volume the kernel would
+    refuse: it must still parse, still carry a valid checksum, and still
+    expose a readable root chain."""
+    img = bytes(_sealed())
+    mut = fs_mod.get("exfat").make_image_mutator(img)
+    targets = exfat_poke.live_targets(img)
+    for name in sorted(exfat_poke.LIVE_POKES):
+        d = bytearray(img)
+        exfat_poke.POKES[name](d, targets)
+        exfat_poke.repair_boot_region(d, 512)
+        assert mut.usable(bytes(d)), name
 
 
 def test_registry_defaults_to_ext2_and_lists_both():

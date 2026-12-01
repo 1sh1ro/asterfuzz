@@ -764,10 +764,26 @@ repository as it stands.
 directory chain `unwrap()` panic plus dirty-cluster flush panic; `exFAT`
 `DataLength` truncation and `O_DIRECT` offset misalignment. The kernel does
 implement exFAT (`fs/fs_impls/exfat` exists), so these are not fabrications.
-But this harness cannot reach any of it: the image mutator only builds ext2,
-the symbolic model has no exFAT handler, and no exFAT pattern appears in the
-operator domain map. Three of the claimed five family-3 items and two of the
-claimed eleven family-1 items sit here.
+
+The reachability claim below was written before `oracle/fs/exfat/` existed
+and is out of date; the corrected state is:
+
+* The image mutator does build exFAT (`--fs exfat`): boot-region pokes with
+  the checksum repaired, live-structure pokes aimed via `live_targets()`
+  (chain self-loop, first-cluster-zero, data-length mismatch), havoc
+  restricted to FAT/directory/bitmap ranges, splice, and a `usable()`
+  mount gate. The two panic-shaped items are reachable by a poked image and
+  detectable by L1 (`gate="always"`), which does not consult the model.
+* The symbolic model still has no exFAT handler (`MODEL = False`), so L2
+  and the model-derived checks stay silent: a `DataLength` divergence that
+  surfaces as wrong bytes rather than a panic would not be judged until an
+  exFAT `SysReplay` exists.
+* No exFAT pattern appears in the operator domain map, so the program
+  dimension carries no exFAT-specific knowledge (the syscall vocabulary is
+  format-neutral and does run).
+
+Three of the claimed five family-3 items and two of the claimed eleven
+family-1 items sit here.
 
 **SMP deadlock** — `-smp 2` rename/dir-traversal lock inversion. Every
 execution in this harness is single-threaded and single-CPU.
