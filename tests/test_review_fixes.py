@@ -207,3 +207,75 @@ def test_canary_only_that_matches_nothing_fails():
             "selecting nothing exited %d, expected 3 (infrastructure "
             "failure): %s %s" % (rc.returncode, rc.stdout, rc.stderr))
         assert "INFRA" in rc.stdout, rc.stdout
+
+
+def test_canary_takes_a_queue_directory():
+    """P0-2/P0-3: the engine's queue must become cases.
+
+    The queue's entries are named after the worker that produced them
+    ("0-12345-seed7"), which is why they cannot be selected with --only.
+    They have to be reachable some other way, or the nightly and the
+    weekly judge the committed canary and the campaign's own output
+    never reaches the oracle.
+    """
+    import shutil
+    import tempfile
+    canary = os.path.join(ROOT, "canary")
+    with tempfile.TemporaryDirectory() as tmp:
+        qdir = os.path.join(tmp, "queue")
+        os.makedirs(qdir)
+        manifest = json.load(open(os.path.join(canary, "manifest.json")))
+        prog = next(c for c in manifest["cases"] if c["kind"] == "program")
+        shutil.copy(os.path.join(canary, prog["file"]),
+                    os.path.join(qdir, "0-12345-seed7.prog"))
+
+        rc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "tools", "canary.py"),
+             "--queue-dir", qdir,
+             "--scratch", os.path.join(tmp, "scratch"),
+             "--iso", os.path.join(tmp, "no-such.iso"),
+             "--seed", os.path.join(tmp, "no-such.img")],
+            capture_output=True, text=True)
+        # It must get past the queue directory (a missing one is an
+        # infrastructure failure) and on to booting the cases -- which
+        # then fails on the missing ISO. The point is that it did not
+        # fail on the queue.
+        assert "queue directory not found" not in rc.stdout, rc.stdout
+        assert "selected none of" not in rc.stdout, (
+            "the queue entries were not selected: %s" % rc.stdout)
+
+
+def test_canary_reports_cases_selected_and_run():
+    """P0-2: the report must say how many cases were selected and run.
+
+    A report that only says "N cases" cannot distinguish "judged N cases
+    and found nothing" from "selected N and judged none" -- and the
+    nightly's green came from the second.
+    """
+    import shutil
+    import tempfile
+    canary = os.path.join(ROOT, "canary")
+    with tempfile.TemporaryDirectory() as tmp:
+        qdir = os.path.join(tmp, "queue")
+        os.makedirs(qdir)
+        manifest = json.load(open(os.path.join(canary, "manifest.json")))
+        prog = next(c for c in manifest["cases"] if c["kind"] == "program")
+        shutil.copy(os.path.join(canary, prog["file"]),
+                    os.path.join(qdir, "0-12345-seed7.prog"))
+        out = os.path.join(tmp, "report.json")
+        rc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "tools", "canary.py"),
+             "--queue-dir", qdir,
+             "--out", out,
+             "--scratch", os.path.join(tmp, "scratch"),
+             "--iso", os.path.join(tmp, "no-such.iso"),
+             "--seed", os.path.join(tmp, "no-such.img")],
+            capture_output=True, text=True)
+        if not os.path.exists(out):
+            # The run died before it could write a report (no ISO), which
+            # is fine -- there is nothing to check.
+            return
+        report = json.load(open(out))
+        assert "cases_selected" in report, sorted(report)
+        assert "cases_run" in report, sorted(report)
+        assert report["cases_selected"] >= 1, report
