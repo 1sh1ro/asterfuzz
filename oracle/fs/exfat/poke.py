@@ -49,6 +49,37 @@ ST_FIRST_CLUSTER_OFF = 20   # u32
 ST_DATA_LEN_OFF = 24        # u64
 
 
+def _slot_offset(layout, clusters, slot):
+    """Byte offset of one directory slot, following the cluster chain."""
+    per_cluster = layout.cluster_bytes // 32
+    if not 0 <= slot < len(clusters) * per_cluster:
+        raise ValueError("directory slot outside its cluster chain")
+    return layout.cluster_off(clusters[slot // per_cluster]) \
+        + (slot % per_cluster) * 32
+
+
+def _repair_entry_checksum(img, layout, clusters, stream_slot):
+    """Recompute the entry-set checksum after changing its stream extension.
+
+    The exFAT checksum covers the primary entry except bytes 2..4, then
+    every secondary entry. A poke that changes `first_cluster` or
+    `data_len` without this repair is not a malformed image the kernel
+    reads: it is an entry set the kernel rejects at validation time.
+    """
+    primary_slot = stream_slot - 1
+    primary_off = _slot_offset(layout, clusters, primary_slot)
+    secondary = img[primary_off + 1]
+    checksum = 0
+    for slot in range(primary_slot, primary_slot + secondary + 1):
+        off = _slot_offset(layout, clusters, slot)
+        for pos, value in enumerate(img[off:off + 32]):
+            if slot == primary_slot and pos in (2, 3):
+                continue
+            checksum = ((checksum << 15) | (checksum >> 1)) & 0xFFFF
+            checksum = (checksum + value) & 0xFFFF
+    struct.pack_into("<H", img, primary_off + 2, checksum)
+
+
 def repair_boot_region(img: bytearray, bps: int = SECTORS) -> None:
     """Recompute the checksum sector and copy the main boot region to backup.
 
@@ -72,27 +103,27 @@ def fat_entry_offset(img, cluster: int, bps: int = SECTORS) -> int:
 def live_targets(img) -> dict:
     """Where the live structures are, for the pokes that need a real target.
 
-    Walks the volume the same way `format.walk` does and returns:
+    Returns:
 
-      clusters   every cluster some FAT chain or directory really occupies --
-                 poking a free cluster's FAT entry is a no-op the kernel
-                 never reads;
-      entries    [(directory cluster, slot)] for every parsed file entry set,
-                 with the slot addressing the entry's 32-byte stream
-                 extension (the second slot of the set).
+      root        the root cluster, whose FAT chain is walked during mount;
+      clusters    every directory cluster the volume really occupies;
+      entries     [(parent cluster chain, stream slot)] for regular files;
+      directories [(parent cluster chain, stream slot)] for directories.
 
-    The walk is on the HOST's parser, so a volume the host cannot parse has
-    no targets and the caller falls back to a boot-region poke. That is the
-    right degrade: a live-structure poke on an unparseable volume would be
-    aiming blind.
+    A target keeps the parent's whole cluster chain, not just one cluster:
+    an entry set may straddle a cluster boundary, and its checksum covers
+    every slot in that chain. Poking a free cluster's FAT entry is a no-op
+    the kernel never reads, so victims come from this walk rather than
+    from guessed cluster numbers.
     """
     layout = fmt.parse(img)
-    out = {"clusters": [], "entries": []}
+    out = {"root": None, "clusters": [], "entries": [], "directories": []}
     if layout is None:
         return out
+    out["root"] = layout.root_cluster
     clusters = set()
     try:
-        nodes = fmt.walk(img, layout, clusters=clusters)
+        fmt.walk(img, layout, clusters=clusters)
     except ValueError:
         return out
     out["clusters"] = sorted(c for c in clusters
@@ -101,6 +132,7 @@ def live_targets(img) -> dict:
     # Re-walk to record entry positions: walk() gives us the tree, not the
     # slots, so the slot arithmetic is repeated here. Bound by the same caps.
     seen = set()
+
     def visit(cluster_list, depth):
         if depth > 12 or len(seen) > 4000:
             return
@@ -110,26 +142,25 @@ def live_targets(img) -> dict:
         while slot < total:
             es = fmt._entry_set(img, layout, cluster_list, slot)
             if es is None:
-                off = layout.cluster_off(cluster_list[slot // per])
-                if img[off + (slot % per) * 32] == 0x00:
+                off = _slot_offset(layout, cluster_list, slot)
+                if img[off] == 0x00:
                     return
                 slot += 1
                 continue
-            _name, attrs, _first, _len, _nfc, secondary = es
-            if es[0] is not None and attrs & 0x20 and not attrs & 0x10:
-                # A file's stream extension is the slot after the file entry.
-                out["entries"].append((cluster_list[(slot + 1) // per],
-                                       (slot + 1) % per))
-            key = (slot, tuple(cluster_list))
-            slot += 1 + secondary
+            _name, attrs, first, length, no_fat_chain, secondary = es
+            target = (tuple(cluster_list), slot + 1)
             if attrs & fmt.ATTR_DIRECTORY:
+                out["directories"].append(target)
+            elif attrs & 0x20:
+                out["entries"].append(target)
+            slot += 1 + secondary
+            if attrs & fmt.ATTR_DIRECTORY and first not in seen:
+                seen.add(first)
                 try:
-                    sub = layout.dir_clusters(es[2], es[3], es[4])
+                    sub = layout.dir_clusters(first, length, no_fat_chain)
                 except ValueError:
                     continue
-                if es[2] not in seen:
-                    seen.add(es[2])
-                    visit(sub, depth + 1)
+                visit(sub, depth + 1)
 
     try:
         root = list(layout.chain(layout.root_cluster))
@@ -194,61 +225,59 @@ def p_vol_len(img, targets):
 def p_fat_chain(img, targets):
     """Point a LIVE cluster's FAT entry at itself: a chain loop.
 
-    The loop has to be reachable: the kernel only walks FAT entries of
-    clusters some chain enters, so the victim comes from `targets`. Writing
-    BAD_CLUSTER instead (an early version) ends the chain the way a bad
-    cluster should -- it does not loop, and the docstring that claimed it
-    did was wrong about the bytes it wrote (found while auditing MAC-35's
-    exFAT reachability).
+    Prefer the root: its chain is counted during mount, so this is the
+    deterministic hang reproducer. Without a root target, use a directory
+    cluster that lookup/readdir can reach.
     """
-    if not targets["clusters"]:
+    root = targets.get("root")
+    if root is not None:
+        c = root
+    elif targets["clusters"]:
+        c = targets["clusters"][len(targets["clusters"]) // 2]
+    else:
         return
-    c = targets["clusters"][0] if len(targets["clusters"]) == 1 \
-        else targets["clusters"][len(targets["clusters"]) // 2]
     off = fat_entry_offset(img, c)
     img[off:off + 4] = struct.pack("<I", c)
 
 
-@poke("first-cluster-zero")
-def p_first_cluster_zero(img, targets):
-    """A file entry whose first cluster is 0: a chain that starts nowhere.
-
-    Cluster 0 and 1 are reserved by the spec; a kernel that walks `first`
-    without the `2 <= first` guard dereferences FAT[0] (the FAT's reserved
-    head) or treats 0 as an allocation. The claimed zero-cluster directory
-    chain `unwrap()` panic is this shape.
-    """
-    if not targets["entries"]:
-        return
-    dir_cluster, slot = targets["entries"][0]
+def _poke_stream(img, targets, offset, pack, value, prefer):
     layout = fmt.parse(img)
     if layout is None:
         return
-    off = layout.cluster_off(dir_cluster) + slot * 32
-    struct.pack_into("<I", img, off + ST_FIRST_CLUSTER_OFF, 0)
+    candidates = targets[prefer] or targets["entries"] or targets["directories"]
+    if not candidates:
+        return
+    clusters, stream_slot = candidates[0]
+    off = _slot_offset(layout, clusters, stream_slot)
+    struct.pack_into(pack, img, off + offset, value(off))
+    _repair_entry_checksum(img, layout, clusters, stream_slot)
+
+
+@poke("first-cluster-zero")
+def p_first_cluster_zero(img, targets):
+    """A directory entry whose first cluster is 0.
+
+    Cluster 0 and 1 are reserved. A kernel that walks `first` without a
+    `2 <= first` guard can underflow in `cluster_to_off`; the malformed
+    entry itself must carry a valid checksum or the kernel never reads it.
+    """
+    _poke_stream(img, targets, ST_FIRST_CLUSTER_OFF, "<I", lambda _off: 0,
+                 "directories")
 
 
 @poke("data-length-mismatch")
 def p_data_length(img, targets):
-    """A file's data length larger than its chain can hold.
+    """A file's data length grows beyond the clusters its chain holds.
 
-    The stream extension states a size; the FAT chain states how many
-    clusters exist. When they disagree, a read past the chain's end decides
-    the difference -- the claimed DataLength-truncation bug is a kernel
-    trusting one without re-reading the other. One cluster beyond the
-    current chain keeps the volume mountable while making the overshoot
-    the first read hits.
+    The kernel sees a valid entry set whose declared length is impossible;
+    the first read past the chain decides the disagreement.
     """
-    if not targets["entries"]:
-        return
-    dir_cluster, slot = targets["entries"][0]
-    layout = fmt.parse(img)
-    if layout is None:
-        return
-    off = layout.cluster_off(dir_cluster) + slot * 32
-    cur = struct.unpack_from("<Q", img, off + ST_DATA_LEN_OFF)[0]
-    struct.pack_into("<Q", img, off + ST_DATA_LEN_OFF,
-                     cur + layout.cluster_bytes)
+    def bigger(off):
+        layout = fmt.parse(img)
+        cur = struct.unpack_from("<Q", img, off + ST_DATA_LEN_OFF)[0]
+        return cur + layout.cluster_bytes
+
+    _poke_stream(img, targets, ST_DATA_LEN_OFF, "<Q", bigger, "entries")
 
 
 @poke("checksum-only")
