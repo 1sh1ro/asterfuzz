@@ -1332,9 +1332,13 @@ fn run_round(
         for f in &fs {
             if dedup.add(f) {
                 novel += 1;
+                // Only findings this run has not recorded yet are kept.
+                // Pushing every occurrence made `findings.json` grow with
+                // rounds rather than with distinct bugs, and every rewrite
+                // re-serialised the whole growing file.
+                all_findings.push(f.clone());
                 eprintln!("[afl] FINDING {} :: {}", f.dedup, f.detail);
             }
-            all_findings.push(f.clone());
         }
         if !fs.is_empty() {
             // Keep the exact input next to the finding.  A Finding carries a
