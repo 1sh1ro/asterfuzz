@@ -428,8 +428,8 @@
     {
       "id": "c33-fallocate-console",
       "kind": "program",
-      "domain": "io",
-      "note": "fallocate on the console: ENODEV here, ESPIPE on Linux",
+      "domain": "fallocate",
+      "note": "fallocate on the console is ENODEV",
       "ops": 1,
       "file": "cases/c33-fallocate-console.prog",
       "sha256": "0b9489181691dfc0",
