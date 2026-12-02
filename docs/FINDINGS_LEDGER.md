@@ -272,6 +272,53 @@ the guest:            chown(f, 0xfffffffb, -1) -> 22
 The model follows Linux, so the divergence is recorded as `chown:22:0`
 and the case that pins it is `c32-chown-uid-above-i32`.
 
+### Three checks the model had in the wrong order
+
+The next forty-round run produced `ftruncate:9:22`, `unlinkat:2:13`
+and `metadata:53b1e73b1e86`. All three were the model's answer, not the
+kernel's, and all three were about the *order* of the checks.
+
+**The length of a truncate is checked before the descriptor and before
+the path.** Measured on Linux 5.15, raw syscalls:
+
+```text
+ftruncate(999, 100)                 -> EBADF (9)
+ftruncate(999, -1)                  -> EINVAL (22)
+ftruncate(999, 0xffffffffffff0000)  -> EINVAL (22)
+truncate("/no/such/file", -1)       -> EINVAL (22)
+truncate("/no/such/file", 100)      -> ENOENT (2)
+```
+
+Asterinas's `sys_ftruncate` and `sys_truncate` both call
+`check_length()` before they touch the file table or resolve the path,
+so they answer the same way. The model checked the descriptor first and
+the path first, so it answered EBADF and ENOENT where both kernels say
+EINVAL.
+
+**The search permission on the way to a name is checked before the name
+is looked up, and a missing component does not stop the walk.** The
+kernel checks the execute bit on every directory it reaches, and it
+reaches the directories above a missing one before it discovers that the
+missing one is missing. Measured on Linux 5.15, as a user who does not
+own the directory ("/tmp/udA" is mode 0750 and owned by root):
+
+```text
+unlinkat("/tmp/udA/missing/file") -> EACCES (13)
+unlinkat("/tmp/udA/file")         -> EACCES (13)
+```
+
+The model's walk stopped at the missing component, and `unlinkat`,
+`linkat` and `readlinkat` resolved the name before consulting it at
+all.
+
+**A chown changes an inode, and an inode with several names has all of
+them changed.** The metadata check compared the listing path by path, so
+a program that chowned one name of a hardlinked inode had the *other*
+names reported back as drift nobody caused. The model's tree is what
+knows the grouping -- the paths naming one inode share one node object
+-- so the check now expands the touched set over the inode's other
+names.
+
 ### The ISO the runs were booting was not the ISO they were pointed at
 
 Two defects that made every measurement above suspect:
