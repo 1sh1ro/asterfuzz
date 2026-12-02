@@ -143,11 +143,26 @@ class FDTable:
         if (row is not None and row["errno"] == 0 and row["ret"] >= 0
                 and getattr(sc, "ret_index", -1) >= 0):
             self.var_fd[sc.ret_index] = row["ret"]
-        if sc.name == "openat" and row is not None and row["errno"] == 0 \
+        if sc.name in ("openat", "open") and row is not None and row["errno"] == 0 \
                 and row["ret"] >= 0:
-            path = path_of_arg(sc, prog, 1)
+            # `openat` names its path in the second argument, `open` in the
+            # first. A descriptor opened either way names a file, and a
+            # caller that cannot tell which file a descriptor opened is
+            # comparing the wrong things.
+            path = path_of_arg(sc, prog, 1 if sc.name == "openat" else 0)
             self.map[row["ret"]] = path
             return path
+        if sc.name in ("dup", "dup2", "dup3") and row is not None \
+                and row["errno"] == 0 and row["ret"] >= 0:
+            # A duplicate refers to the same file, so the new number names
+            # the same path as the old one.
+            old = self.fd_of(sc)
+            if old is not None:
+                self.map[row["ret"]] = self.map.get(old)
+                for index, number in list(self.var_fd.items()):
+                    if number == old:
+                        self.var_fd[index] = row["ret"]
+            return self.map.get(row["ret"])
         if sc.name == "close" and row is not None and row["errno"] == 0:
             # The closed descriptor is the call's *argument*. `close` returns
             # 0 on success, so popping the return value would remove
