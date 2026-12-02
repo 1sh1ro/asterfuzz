@@ -791,9 +791,12 @@ and is out of date; the corrected state is:
   silently truncates the listing at the first failure. The same volume with
   uppercase names and repaired hashes lists and reads normally. This is not
   one of the three historical exFAT items, and no oracle reports it.
-* `O_DIRECT` and `DataLength` are visible in the executor's errno/md5 trace,
-  but the current exFAT oracle cannot judge them: there is no exFAT symbolic
-  model (`MODEL = False`), so L2 and the model-derived checks stay silent.
+* `O_DIRECT` is now judged without a model: `l3.read-consistency` compares
+  the executor's digests of the same (path, offset, length) read buffered
+  and through O_DIRECT, and reports the exFAT physical-address divergence
+  above as `readdirect:…`. `DataLength` is still unjudged: it surfaces as an
+  `EINVAL` the model would have to predict, and there is no exFAT symbolic
+  model (`MODEL = False`), so L2 stays silent.
 * No exFAT pattern appears in the operator domain map, so the program
   dimension carries no exFAT-specific knowledge (the syscall vocabulary is
   format-neutral and does run).
