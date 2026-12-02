@@ -25,9 +25,18 @@ The two fixtures differ in kind and the distinction is load-bearing:
 what sync+umount left behind.
 """
 import hashlib
+import re
 
 from .imageread import Reader
 from .model import STRING, canon
+
+# BusyBox's umount failure, with the errno text captured. BusyBox prints
+# `umount: can't unmount /mnt: <errno>` (and, in some builds,
+# `umount: /mnt: <errno>`); the script carries on either way. The captured
+# group is the failure reason -- "No space left on device", "Device or
+# resource busy" -- and is the finding's dedup identity.
+_UMOUNT_FAIL = re.compile(
+    r"^umount: (?:can't unmount )?/mnt: (.+?)\s*\r?$", re.MULTILINE)
 
 # Paths parse_ls emits for the mount root and the filesystem's own lost+found;
 # never reported as "extra" by the tree comparison.
@@ -41,7 +50,7 @@ class Round:
                  "base_image", "post_image", "crash_state", "hung", "crashed",
                  "model", "stop_at", "dur", "timeout_s",
                  "_pre_ct", "_post_ct", "_fixture", "_owners", "_paths",
-                 "_real_ls", "_pre_ls")
+                 "_real_ls", "_pre_ls", "_umount_error")
 
     def __init__(self, console, prog, model_replay, strict_image, base_image,
                  post_image, crash_state, hung, crashed, stop_at, trace,
@@ -67,6 +76,7 @@ class Round:
         self._paths = None
         self._real_ls = None
         self._pre_ls = None
+        self._umount_error = None
 
     # --- the two md5 walks, parsed once -------------------------------------
 
@@ -103,8 +113,25 @@ class Round:
         carries on, so this is the only signal that separates a clean round
         from one whose byte evidence is early.
         """
-        return ("can't unmount" in self.console
-                or "umount: /mnt: " in self.console)
+        return self.umount_error != ""
+
+    @property
+    def umount_error(self) -> str:
+        """The errno text of the failed unmount, "" when it unmounted cleanly.
+
+        A gate-off signal is a fact about the round, not only a reason to go
+        quiet: "the kernel could not unmount the filesystem it had just been
+        serving" is its own defect and deserves its own finding. The failure
+        reason travels in the message -- ENOSPC ("No space left on device")
+        says the filesystem refused the writeback, EBUSY says something still
+        held it -- so the finding's identity is the reason, not the bare fact
+        of a failure.
+        """
+        if self._umount_error is None:
+            m = _UMOUNT_FAIL.search(self.console)
+            self._umount_error = (m.group(1).rstrip(".")
+                                  if m is not None else "")
+        return self._umount_error
 
     @property
     def has_walks(self) -> bool:

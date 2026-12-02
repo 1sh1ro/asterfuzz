@@ -14,6 +14,8 @@ oracle/checks/       一个缺陷族一个模块（一个模块可以注册多�
 | L1 | 崩溃或挂死了吗？ | `l1.crash` / `l1.hang` |
 | L2 | 每个调用的 errno 是 Linux 会给的吗？ | `l2.errno` |
 | L3 | 这一轮之后文件系统还活着吗？ | `l3.preserved` / `l3.content` / `l3.readback` / `l3.integrity` / `l3.inode-accounting` / `l3.metadata` |
+| L3 | guest 自己的 `umount` 失败了吗？ | `l3.unmount` |
+| L3 | O_DIRECT 和普通读读到的是同一份字节吗？ | `l3.read-consistency` |
 | L3 | 有没有越权？ | `l3.privilege`（写向，水平/垂直） / `l3.read-privilege`（读向） |
 | L4 | 文件系统自己的账平了吗？ | `l4.leak` |
 | L5 | 掉电后的状态合法吗？ | `l5.crash-consistency`（**未激活**，见下） |
@@ -35,6 +37,7 @@ oracle/checks/       一个缺陷族一个模块（一个模块可以注册多�
 | L3 `l3.privilege` / `l3.read-privilege` | 有没有越权读写 | **能** | 「这个 uid 能不能读这个文件」正是参考内核的权限检查；但判据要换成「参考内核的答案和模型一致吗」，因为 guest 的越权本身已经由 L3 抓到 |
 | L3 `l3.inode-accounting` | 每个路径都能落到一个 inode 上吗 | 否 | 判据是 guest 镜像的字节事实，只有 guest 的镜像有 |
 | L3 `l3.metadata` | 两份 listing 的元数据一致吗 | 否 | 同上，两份 listing 都来自 guest |
+| L3 `l3.read-consistency` | 同一文件同一段，O_DIRECT 与普通读一致吗 | 否 | 两边都是 guest 自己的 digest，不需要期望值 |
 | L4 `l4.leak` | superblock 和位图对得上吗 | 否 | 判据是 guest 镜像的字节事实 |
 | L5 `l5.crash-consistency` | 掉电后的状态合法吗 | 否 | 需要 guest 的掉电快照和模型的期望树 |
 
@@ -110,7 +113,7 @@ L2 的判据全在 `oracle/model/`，按职责分文件，`__init__.py` 只做�
 
 ## 运行时的 oracle 状态
 
-注册表里是 12 个 oracle。`python -m runner.main oracles` 不需要镜像或启动，直接列出每个
+注册表里是 15 个 oracle。`python -m runner.main oracles` 不需要镜像或启动，直接列出每个
 oracle 的 name / layer / gate。
 
 每轮 `check()` 返回的 `oracles` 里，每个**已注册** oracle 都有一行
@@ -228,6 +231,22 @@ L2 报出去的每一条 divergence 都是「模型说 X，guest 说 Y」。如�
 **文件长度的容差随期望值走。** `l3.integrity` 比较文件大小时以前一律用 512 字节的容差（一个块）。那个容差是为模型**只能估算**的长度准备的 —— 从种子镜像继承来的长度，或者来自一次模型算不出长度的传输。但它被用在了**每一个**文件上，包括模型确切知道长度的那些：`truncate`/`ftruncate` 到一个明确的长度，`write`/`pwrite` 写一个已知缓冲区到一个已知偏移。对这些，期望值是精确的，100 字节的差就是一个真的落盘 bug，oracle 却一直看不见 —— 旧注释写的「anything larger hides a wrong-length write」说的正好是反的。
 
 现在容差跟着期望值一起走：树节点自带它自己的长度该有多松（`size_tol`），由模型的 syscall 处理器设置。`truncate` 明确说出长度，期望精确，比对也就是精确的（`size_tol = 0`）；`write`/`pwrite` 说出范围，期望近乎精确，留 1 字节给短写；从镜像继承来的长度是估算，保留一个块（512）。
+
+### umount 失败本身（`l3.unmount`，键 `umount:<errno 文本>`）
+
+init 脚本在列目录前会 `sync`、`umount`、重新 `mount`。umount 失败时，字节证据是提前拍下的快照，所以 `l3.inode-accounting`、`l3.integrity`（树比较）和 `l4.leak` 都对这个信号关门（`Round.umount_failed`）。但「内核没能卸载它刚刚还在服务的文件系统」是这一轮自己的事实，关门不等于不存在——以前整轮就因此被报成 clean（实测：`setxattr` × 4064B × 3 的程序，guest 三次调用都返回 0，console 上两次 `umount: can't unmount /mnt: No space left on device`，findings 为 0）。
+
+`l3.unmount` 独立于上面那些 gate 上报：console 上出现 `umount: can't unmount /mnt: <errno>`（或 `umount: /mnt: <errno>`）就产出一条 finding，去重键取**失败原因的原文**（`umount:No space left on device`、`umount:Device or resource busy`…），同一原因聚成一条，不同原因分开。证据只有 console 这一份，镜像是拍早了的快照，佐证不了也反驳不了它。
+
+
+### O_DIRECT 与普通读一致（`l3.read-consistency`，键 `readdirect:…`）
+
+同一文件、同一偏移、同一字节数，经 O_DIRECT 打开的描述符和普通描述符读回来的字节必须一样。两边都是 guest 自己的 digest（执行器对每次读的前 `min(ret,256)` 字节做 md5），所以这个检查**不需要知道"正确字节是什么"**，也就不需要模型——它是 exFAT（`MODEL=False`）下唯一能说话的内容检查。
+
+来源是上游 `f540f1254` 的实测：exFAT 驱动把 O_DIRECT 块的物理地址算成 `cluster_id * cluster_size` 而不是 `cluster_to_off(cluster_id)`，同一文件的第一页普通读是 `b04b206b..`、O_DIRECT 读是 `348a9791..`，后者精确等于按错误磁盘偏移读出的内容。没有 exFAT 模型时，没有任何 oracle 能报这条。
+
+只比较**覆盖窗口完全相同**的读：digest 是对整个窗口做的，不能截短，所以一次短读和一次长读不是同一个声明，不比。只有 `read`/`pread64` 参与（执行器只给它们做 digest）。打开方式（是否带 `O_DIRECT`）从产生该描述符的 `openat` 的 flags 参数还原，trace 不记录 flags。
+
 ## L3 越权
 
 两个方向，**写向只看首尾状态**，不再依赖逐调用时间线。
@@ -290,7 +309,7 @@ root-owned 的 0644 文件被非 root 读是**合法**的——只查属主不�
 |---|---|
 | L1 | `crash:<文件>:<类别>`、`crash:fault:<类别>`、`hang:timeout` |
 | L2 | `<syscall>:<期望>:<实际>` |
-| L3 | `preserved:…`、`content:…`、`readback:…`、`integrity:…`、`inode:…`、`priv:…`、`privread:…` |
+| L3 | `preserved:…`、`content:…`、`readback:…`、`integrity:…`、`inode:…`、`metadata:…`、`priv:…`、`privread:…`、`umount:<errno 文本>`、`readdirect:…` |
 | L4 | `leak-sb:…`、`leak-bmp:…` |
 | L5 | `crashcase:<类别>:<路径>` |
 

@@ -198,16 +198,29 @@ class FDTable:
         if (row is not None and row["errno"] == 0 and row["ret"] >= 0
                 and getattr(sc, "ret_index", -1) >= 0):
             self.var_fd[sc.ret_index] = row["ret"]
-        if sc.name in ("openat", "creat") and row is not None \
+        if sc.name in ("openat", "open", "creat") and row is not None \
                 and row["errno"] == 0 and row["ret"] >= 0:
-            # `creat` is `open(path, O_WRONLY|O_CREAT|O_TRUNC, mode)`: it
-            # names its path in the *first* argument, where `openat` names
-            # it in the second. A creat that opened the file is a write
-            # the check has to see -- it truncated the file.
-            idx = 0 if sc.name == "creat" else 1
+            # The three ways to open a file name their path in different
+            # arguments: `openat(dirfd, path, ...)` in the second, `open(path,
+            # ...)` and `creat(path, ...)` in the first. A caller that cannot
+            # tell which file a descriptor opened is comparing the wrong
+            # things -- and a creat that opened the file is a write the check
+            # has to see, because it truncated the file.
+            idx = 1 if sc.name == "openat" else 0
             path = path_of_arg(sc, prog, idx)
             self.map[row["ret"]] = path
             return path
+        if sc.name in ("dup", "dup2", "dup3") and row is not None \
+                and row["errno"] == 0 and row["ret"] >= 0:
+            # A duplicate refers to the same file, so the new number names
+            # the same path as the old one.
+            old = self.fd_of(sc)
+            if old is not None:
+                self.map[row["ret"]] = self.map.get(old)
+                for index, number in list(self.var_fd.items()):
+                    if number == old:
+                        self.var_fd[index] = row["ret"]
+            return self.map.get(row["ret"])
         if sc.name == "close" and row is not None and row["errno"] == 0:
             # The closed descriptor is the call's *argument*. `close` returns
             # 0 on success, so popping the return value would remove
