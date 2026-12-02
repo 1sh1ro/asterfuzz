@@ -143,6 +143,97 @@ the harness, and both were fixed:
 
 Both are covered by `tests/test_l3_truncate_and_allocate.py`.
 
+### Four more findings that were the fuzzer's own fault
+
+A longer forty-round run on the same host reported four findings. None was
+the kernel's; all four were the harness's, and all four are fixed:
+
+* **`metadata:ec7854b44dd2`** -- "mode /d1/hub: rw-r--r-- -> --------x",
+  and the same for four other paths the program had never mentioned. The
+  program did `fchmodat2("d2/sub/alias", 0111)`. The six paths are six
+  *names* of one inode (`nlink=6`), and the guest changed the mode of all
+  six. The model gave every path its own node, so it changed one of them
+  and the L3 metadata check reported the other five as drift.
+
+  The loader now gives the paths naming one inode one node, and the copies
+  the shadow replay and the L3 comparison work on preserve that sharing.
+
+* **`metadata:5941f7b9e5ed`** and **`integrity:bd00c1dbd15a`** -- "mode
+  /many/n1/m57: r--r--r-- -> rw-r--r--" and "missing /many/n2/m30". The
+  program did `renameat("many/n2/m30", "many/n1/m57")`. The destination's
+  inode goes away and the source's takes its place, so the destination
+  keeps the *source's* mode -- Linux 5.15 agrees: renaming a 0644 file
+  onto a 0000 file leaves it 0644.
+
+  The model's rename was right. The *shadow tree* was wrong: it handled
+  `renameat2` only, so a rename through `renameat` or `rename` left the
+  shadow tree unchanged, and the L3 comparison reported the source as
+  missing and the destination's new mode as a mismatch. The shadow tree
+  now handles all three renames, and `unlink` as well as `unlinkat`.
+
+* **`metadata:09a92ba4b37a`** -- "mode /d1/a_none: --------- -> rw-r--r--".
+  The same rename, seen from the other side: the destination was a
+  `0000` file and came away `0644`, which is what the source's mode says
+  it should be.
+
+All four are covered by `tests/test_l3_hardlink_and_rename.py`.
+
+### The ISO the runs were booting was not the ISO they were pointed at
+
+Two defects that made every measurement above suspect:
+
+**The engine ignored `ASTERFUZZ_ISO`.** The Python side honours it
+(`oracle/config.py`), the engine did not: it read only `ASTERFUZZ_WORKDIR`
+and always booted `<workdir>/asterfuzz.iso`. So a run pointed at one ISO
+booted another, and said nothing. The engine now honours
+`ASTERFUZZ_ISO`, `ASTERFUZZ_SEED_IMAGE`, `ASTERFUZZ_TARGET_IMAGE` and
+`ASTERFUZZ_WORKLOAD_IMAGE`, and prints the ISO it is booting:
+
+```
+[afl] seed image: /home/ubuntu/afnew122/work/seed_ext2.img
+[afl] guest ISO: /home/ubuntu/afnew122/work/asterfuzz.iso
+```
+
+**The instrumented ISO had no serial console.** Its kernel command line
+was
+
+```
+multiboot2 /boot/asterinas-osdk-bin PATH=/bin:/benchmark -- sh -l
+```
+
+with no `console=ttyS0`. A kernel without one writes to the VGA console,
+which QEMU runs with `-display none`, so the guest booted, worked, and
+printed nothing to the serial log. Every observation drawn from that log
+was an observation of nothing.
+
+The canary reported the result the way it reported any case that did not
+reproduce: **VANISHED -- a fix**. All twelve recorded divergences, on
+every case, in one run. The same three cases against the two ISOs:
+
+```
+asterfuzz.iso       -> 3 known divergences reproduced
+asterfuzz_cov.iso   -> 0 observed, 3 VANISHED
+```
+
+Two things are fixed:
+
+* The runner builds the kernel command line instead of patching it. It
+  used to insert `AFASTYPE=` before `loglevel=` with a `str.replace` that
+  did nothing when the pattern was absent -- a grub.cfg without
+  `loglevel=` got neither, and the ISO was built without a console. The
+  command line is now assembled, and a grub.cfg with no kernel line is an
+  error rather than a silently console-less ISO.
+* The canary notices. A console with neither the kernel's first line nor
+  the init script's is a boot whose output went somewhere else, and it is
+  reported as a harness error:
+
+```
+[af] ERROR p06-gpt-zero-entry-size: the guest produced no output at all
+```
+
+  The old code already had a `HARNESS` state for a case that could not be
+  judged; it just never used it for this. It does now.
+
 ## 1a. Measured under the corrected harness
 
 After the environment defect recorded in §2 was found and fixed, the fuzzer

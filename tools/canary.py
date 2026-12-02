@@ -190,6 +190,19 @@ def boot_case(rec, manifest, seed_bytes, work, env, timeout_s=150):
 # the run
 # --------------------------------------------------------------------------
 
+def _guest_spoke(console: str) -> bool:
+    """Did the guest say anything at all?
+
+    The kernel's first line and the init script's first line are the two
+    markers a working boot always has. A console with neither is a boot
+    whose output went somewhere else -- the VGA console, which QEMU runs
+    with `-display none` -- and every observation drawn from it would be an
+    observation of nothing.
+    """
+    return ("Spawn the first kernel thread" in console
+            or "[X0] up" in console)
+
+
 def run_case(rec, ctx):
     work = os.path.join(ctx["scratch"], rec["id"])
     shutil.rmtree(work, ignore_errors=True)
@@ -207,6 +220,29 @@ def run_case(rec, ctx):
     expects, enabled, notes = [], [], []
     if rec["kind"] == "program":
         expects, enabled, notes = predict(rec_case, ctx)
+    # A guest that never reached userspace has to be a harness error, not
+    # a set of results.
+    #
+    # The canary used to read "the case did not reproduce" as "the
+    # divergence is gone", and printed VANISHED for every one of them. That
+    # is what happened when the ISO's kernel command line had no
+    # `console=ttyS0`: the guest booted fine and printed to the VGA
+    # console, which QEMU runs with `-display none`, so the serial log was
+    # empty, every observation was empty, and the report said the whole
+    # baseline had been fixed.
+    #
+    # Two markers bracket what a working boot looks like: the kernel's own
+    # first line, and the init script's. An image case boots the ISO's
+    # initramfs and a program case the runner's, so only the first marker
+    # is common to both.
+    if not obs["timed_out"] and not _guest_spoke(obs["console"]):
+        return {"id": rec["id"], "error": "the guest produced no output at "
+                "all (no kernel banner and no '[X0] up' on the serial "
+                "console); the ISO's kernel command line probably has no "
+                "console= and everything it printed went to the VGA "
+                "console, so nothing was observed",
+                "findings": [], "l2": [], "unmodelled": [], "notes": [],
+                "secs": obs["secs"]}
     findings = l1_findings(obs["console"], obs["rc"], obs["timed_out"])
     l2 = l2_findings(obs["console"], expects, enabled, notes)
     # A retained case (canary/images.json) carries the program that produced

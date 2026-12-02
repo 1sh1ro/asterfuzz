@@ -134,9 +134,30 @@ impl QemuCfg {
     ///
     /// Unset means exactly the old paths, so the run in progress is
     /// unaffected by this existing at all.
+    ///
+    /// The Python side already honours `ASTERFUZZ_ISO` and
+    /// `ASTERFUZZ_SEED_IMAGE` (`oracle/config.py`), and the two sides have to
+    /// agree: a run whose engine boots a different image from the runner
+    /// measures a different kernel than the one the findings are about.
+    ///
+    /// They used not to. The engine read only `ASTERFUZZ_WORKDIR`, so
+    /// `ASTERFUZZ_ISO` was accepted by the environment and ignored by the
+    /// engine -- the run booted `<workdir>/asterfuzz.iso` while the operator
+    /// watched a different ISO's md5 and drew conclusions from it.
+    ///
+    /// The explicit variables are applied *after* the workdir, so they win.
     pub fn from_env() -> Self {
+        Self::from_env_with(|k| std::env::var(k).ok())
+    }
+
+    /// The resolution itself, with the environment passed in.
+    ///
+    /// The environment is process-wide and the tests run in parallel, so
+    /// the rule is checked against a map rather than against the real
+    /// environment.
+    pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Self {
         let mut cfg = QemuCfg::default();
-        if let Ok(w) = std::env::var("ASTERFUZZ_WORKDIR") {
+        if let Some(w) = get("ASTERFUZZ_WORKDIR") {
             let w = PathBuf::from(w);
             cfg.seed_image = w.join("seed_ext2.img");
             cfg.target_image = w.join("disk.img");
@@ -144,16 +165,28 @@ impl QemuCfg {
             cfg.console = w.join("console.log");
             cfg.iso = w.join("asterfuzz.iso");
         }
-        if let Ok(s) = std::env::var("ASTERFUZZ_ASTERINAS") {
+        if let Some(s) = get("ASTERFUZZ_ISO") {
+            cfg.iso = PathBuf::from(s);
+        }
+        if let Some(s) = get("ASTERFUZZ_SEED_IMAGE") {
+            cfg.seed_image = PathBuf::from(s);
+        }
+        if let Some(s) = get("ASTERFUZZ_TARGET_IMAGE") {
+            cfg.target_image = PathBuf::from(s);
+        }
+        if let Some(s) = get("ASTERFUZZ_WORKLOAD_IMAGE") {
+            cfg.workload_image = PathBuf::from(s);
+        }
+        if let Some(s) = get("ASTERFUZZ_ASTERINAS") {
             cfg.asterinas = PathBuf::from(s);
         }
-        if let Ok(s) = std::env::var("ASTERFUZZ_ACCEL") {
+        if let Some(s) = get("ASTERFUZZ_ACCEL") {
             cfg.accel = s;
         }
-        if let Ok(s) = std::env::var("ASTERFUZZ_MON_SOCK") {
+        if let Some(s) = get("ASTERFUZZ_MON_SOCK") {
             cfg.mon_sock = PathBuf::from(s);
         }
-        if let Ok(s) = std::env::var("ASTERFUZZ_MINICOV") {
+        if let Some(s) = get("ASTERFUZZ_MINICOV") {
             cfg.minicov = Some(PathBuf::from(s));
         }
         cfg
@@ -1008,6 +1041,52 @@ mod tests {
                 cfg.seed_image.display()
             );
         }
+    }
+
+    /// The ISO the operator named is the ISO the guest boots.
+    ///
+    /// `ASTERFUZZ_ISO` used to be read by the Python side and ignored by
+    /// the engine, so a run pointed at one ISO booted another. The operator
+    /// compared md5s of the ISO they *meant* to be running and drew
+    /// conclusions from the wrong kernel -- and the two ISOs in that
+    /// particular case did not even have the same kernel command line, so
+    /// the whole run measured nothing.
+    #[test]
+    fn an_explicit_iso_wins_over_the_workdir() {
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "ASTERFUZZ_WORKDIR" => Some("/w".to_string()),
+                "ASTERFUZZ_ISO" => Some("/explicit/other.iso".to_string()),
+                _ => None,
+            }
+        };
+        let cfg = QemuCfg::from_env_with(env);
+        assert_eq!(cfg.iso, PathBuf::from("/explicit/other.iso"));
+    }
+
+    /// The seed image, likewise, has to be the one that was named.
+    #[test]
+    fn an_explicit_seed_image_wins_over_the_workdir() {
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "ASTERFUZZ_WORKDIR" => Some("/w".to_string()),
+                "ASTERFUZZ_SEED_IMAGE" => Some("/explicit/seed.img".to_string()),
+                _ => None,
+            }
+        };
+        let cfg = QemuCfg::from_env_with(env);
+        assert_eq!(cfg.seed_image, PathBuf::from("/explicit/seed.img"));
+    }
+
+    /// With nothing named, the workdir still decides.
+    #[test]
+    fn the_workdir_still_decides_when_nothing_is_named() {
+        let env = |k: &str| -> Option<String> {
+            (k == "ASTERFUZZ_WORKDIR").then(|| "/w".to_string())
+        };
+        let cfg = QemuCfg::from_env_with(env);
+        assert_eq!(cfg.iso, PathBuf::from("/w").join("asterfuzz.iso"));
+        assert_eq!(cfg.seed_image, PathBuf::from("/w").join("seed_ext2.img"));
     }
 
     /// A boot that never happened has to name the reason, and the reason is

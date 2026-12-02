@@ -196,19 +196,67 @@ def build_guest_iso(sysexec: Path, fstype: str = "ext2"):
                    shell=True, check=True)
     subprocess.run(f"cp {workdir}/initramfs.cpio.gz {iso_root}/boot/initramfs.cpio.gz",
                    shell=True, check=True)
-    # AFASTYPE on the kernel command line picks the filesystem under test.
-    # Written into grub.cfg here rather than patched per run: one ISO per
-    # type (and one workdir per type, see config.use_fs), no in-place edits
-    # of a built image.
+    # The kernel command line has to say two things: which filesystem is
+    # under test (AFASTYPE=), and where the kernel's output goes.
+    #
+    # Both were patched in by a `str.replace` that quietly did nothing when
+    # the pattern was absent: `AFASTYPE=` was inserted before `loglevel=`,
+    # and a grub.cfg without `loglevel=` got neither. A kernel with no
+    # `console=ttyS0` writes to the VGA console, which QEMU runs with
+    # `-display none` -- so the guest booted, printed nothing, and every
+    # oracle that reads the console saw an empty world. The canary then
+    # reported every known divergence as "VANISHED", and the campaign
+    # reported zero findings, because there was nothing in the console to
+    # compare.
+    #
+    # So the command line is now built rather than patched: the filesystem
+    # and the console are added to whatever the grub.cfg already carries,
+    # and a grub.cfg that names no console at all is an error rather than a
+    # silently console-less ISO.
     cfg = (iso_root / "boot/grub/grub.cfg")
-    if cfg.exists():
-        t = cfg.read_text()
-        if "AFASTYPE=" not in t:
-            t = t.replace("loglevel=", f"AFASTYPE={fstype} loglevel=", 1)
-            cfg.write_text(t)
+    if not cfg.exists():
+        raise RuntimeError(
+            f"no grub.cfg under {iso_root}/boot/grub: the ISO would boot "
+            f"without a kernel command line at all"
+        )
+    t = cfg.read_text()
+    if "AFASTYPE=" not in t:
+        t = _add_kernel_arg(t, f"AFASTYPE={fstype}")
+    if "console=" not in t:
+        t = _add_kernel_arg(t, "console=ttyS0")
+    cfg.write_text(t)
     subprocess.run(f"cd {workdir} && grub-mkrescue -o {config.ISO} iso_root "
-                   f">/dev/null 2>&1", shell=True, check=True)
+                   ">/dev/null 2>&1", shell=True, check=True)
     print("[af] guest ISO built")
+
+
+def _add_kernel_arg(grub_cfg: str, arg: str) -> str:
+    """Add one `key=value` to the kernel command line in a grub.cfg.
+
+    The command line is the `linux`/`multiboot2` line's arguments. Adding
+    to the end of it is enough: the kernel does not care about the order,
+    and the line is easier to find than a specific token to insert before.
+
+    An argument the line already carries is left alone. A duplicate
+    `console=ttyS0` is harmless to the kernel but it makes the built ISO
+    differ from the one that was measured, and a grub.cfg that has to be
+    compared against another one is easier to compare when it is the same.
+    """
+    key = arg.split("=", 1)[0]
+    lines = grub_cfg.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith("linux ") or stripped.startswith("multiboot2 "):
+            if any(tok == key or tok.startswith(key + "=")
+                   for tok in stripped.split()):
+                return grub_cfg
+            nl = "\n" if line.endswith("\n") else ""
+            body = line.rstrip("\n")
+            lines[i] = f"{body} {arg}{nl}"
+            return "".join(lines)
+    raise RuntimeError(
+        f"no linux or multiboot2 line in the grub.cfg to add {arg} to"
+    )
 
 
 def build_fixtures(seed_image, image_mut, n=6, base_seed=1013, n_from_corpus=2):

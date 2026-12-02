@@ -305,8 +305,14 @@ fn main() {
     // image it actually read, which is the check that would have caught it.
     if let Some(p) = a.iter().position(|x| x == "-seedimg").and_then(|i| a.get(i + 1)) {
         exec.cfg.seed_image = std::path::PathBuf::from(p);
-        eprintln!("[afl] seed image: {}", exec.cfg.seed_image.display());
     }
+    // The ISO is printed for the same reason the seed image is: it is the
+    // one thing most likely to be silently wrong, and the symptom is a run
+    // that measured a kernel other than the one it was pointed at. The
+    // engine used to read `ASTERFUZZ_ISO` from nowhere, so a run pointed at
+    // one ISO booted `<workdir>/asterfuzz.iso` and said nothing.
+    eprintln!("[afl] seed image: {}", exec.cfg.seed_image.display());
+    eprintln!("[afl] guest ISO: {}", exec.cfg.iso.display());
     let mut oracle = Oracle::new(&oracle_script, &out_dir);
     oracle.set_post_image(Some(exec.cfg.target_image.clone()));
     let mut dedup = Dedup::default();
