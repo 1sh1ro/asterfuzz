@@ -336,19 +336,44 @@ Measured on both sides:
 
 ```text
                          Linux 5.15      the guest
-fallocate(console, mode 0)   29 ESPIPE      19 ENODEV
-fallocate(console, mode 1)   29 ESPIPE      19 ENODEV
+fallocate(console, mode 0)   19 ENODEV      19 ENODEV
+fallocate(console, mode 1)   19 ENODEV      19 ENODEV
 fallocate(console, mode 2)   95 EOPNOTSUPP  95 EOPNOTSUPP
-fallocate(console, mode 3)   29 ESPIPE      19 ENODEV
+fallocate(console, mode 3)   19 ENODEV      19 ENODEV
 fallocate(999, mode 0)        9 EBADF        9 EBADF
 ```
 
-The two kernels disagree about the console -- ENODEV here, ESPIPE on
-Linux, where a character device is simply not seekable -- so that part
-is a divergence, recorded as `fallocate:19:29`. The model follows
-Linux, so the model's EBADF was a bug of its own, and the model now
-answers ESPIPE for the console and keeps EBADF for a descriptor that
-was never opened.
+The two kernels agree, so this was never a divergence -- it was the
+model's answer, and the model now answers ENODEV for the console and
+keeps EBADF for a descriptor that was never opened.
+
+The first measurement of this said Linux answers ESPIPE. That was
+wrong: the measurement ran over a plain ssh, where the descriptor is a
+*socket*, and a socket answers ESPIPE. On a terminal -- which is what
+the console is -- Linux answers ENODEV, like the guest. The case
+`c33-fallocate-console` pins it.
+
+### A rename moves the name, not the file the name points at
+
+The run after that produced `integrity:e326cf2b82f0`: the listing and
+the model disagreed about the *type* of a name the program had renamed
+onto.
+
+The program renamed a symlink onto an existing file. The guest's
+listing said the destination was a symlink; the model said a file.
+The model was following the source's final symlink, so it renamed the
+*target* and left the link behind -- and the destination ended up with
+the target's inode, a file.
+
+Measured on Linux 5.15, with "link -> target" in the directory:
+
+```text
+renameat2(AT_FDCWD, "link", AT_FDCWD, "renamed", 0)
+```
+
+leaves "renamed -> target" in place and "target" untouched. Neither
+the source nor the destination's final symlink is followed: a rename
+replaces the *name*. The model now resolves both without following.
 
 ### The ISO the runs were booting was not the ISO they were pointed at
 
