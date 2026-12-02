@@ -89,6 +89,14 @@
       "note": "After setresuid(1000,1000,1000), fchmodat(d1/a_other, 0777) reports success where Linux reports EPERM: mode changes require the owner or CAP_FOWNER, and d1/a_other is owned by uid 1001. Measured on both sides: Linux 1, Asterinas 0. Found by encoding the audit's permission-gap list as canary cases; same root cause as chown:0:1 (missing ownership gate on the setattr family)."
     },
     {
+      "sig": "chown:22:0",
+      "status": "open",
+      "cases": [
+        "c32-chown-uid-above-i32"
+      ],
+      "note": "A uid is a uid_t -- 32 bits -- and the two kernels read the argument differently. Linux truncates it to an unsigned 32-bit value and takes 0xfffffffb as an ordinary uid, 4294967291. Asterinas reads the argument as a signed 32-bit value, so the same call asks for -5, which is neither a valid id nor the -1 sentinel, and the kernel answers EINVAL (22). Measured on Linux 5.15 as root: chown(f, 0xfffffffb, -1) succeeds and leaves the file owned by uid 4294967291. Measured on the guest: errno 22. The model follows Linux -- it truncates to 32 bits -- so this entry's third field is the model's own answer."
+    },
+    {
       "sig": "utimensat:0:13",
       "status": "open",
       "cases": [

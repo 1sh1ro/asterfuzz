@@ -414,6 +414,18 @@
       ]
     },
     {
+      "id": "c32-chown-uid-above-i32",
+      "kind": "program",
+      "domain": "permission",
+      "note": "chown takes a u32 on Linux and an i32 on Asterinas",
+      "ops": 1,
+      "file": "cases/c32-chown-uid-above-i32.prog",
+      "sha256": "e8fa3a1fd144b63b",
+      "summary": [
+        "chown(path=v2, uid=4294967291, gid=4294967295)"
+      ]
+    },
+    {
       "id": "p11-ext2-root-inode-deleted",
       "kind": "image",
       "domain": "block",

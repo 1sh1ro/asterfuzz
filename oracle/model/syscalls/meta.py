@@ -9,6 +9,7 @@ from ..errors import (
 from ..image import Arg_lit
 from ..paths import canon
 from ..perms import can
+from .cred import _uid32, _UID_LEAVE_ALONE
 
 
 class _MetaOps:
@@ -101,17 +102,39 @@ class _MetaOps:
         The old rule answered EPERM for every non-root call, so the two
         calls that Linux allows were reported as model artifacts. The
         campaign's `chown:1:0` finding was one of them.
+
+        The ids are `uid_t` -- 32 bits -- and the model reads its
+        arguments as 64-bit words, so the value has to be truncated
+        before anything else looks at it. Only the exact all-ones u32 is
+        the "leave this id alone" sentinel; every other value is an
+        ordinary id, including 0xfffffffe.
+
+        Measured on Linux, as root, on a file owned by root:
+
+            chown(f, 0xffffffff, -1)          -> OK, file uid unchanged
+            chown(f, 0xfffffffe, -1)          -> OK, file uid = 4294967294
+            chown(f, 0xffffffff00000000, -1)  -> OK, file uid = 0
+            chown(f, 0x00000001ffffffff, -1)  -> OK, file uid = 4294967291
+
+        Reading the 64-bit word as it stands made every one of those
+        wrong: 0xfffffffe looked like a negative id and was treated as
+        "leave alone", and 0xffffffff00000000 looked like a negative id
+        too. The campaign's `chown:0:22` finding was the same defect.
         """
+        # The ids are unsigned after the truncation, so "leave this one
+        # alone" is spelled 0xffffffff, not -1.
+        uid = _uid32(uid)
+        gid = _uid32(gid)
         if self.uid != 0:
             if self.uid != node["uid"]:
                 # Not the owner: no chown at all.
                 return E_PERM
-            if uid >= 0 and uid != self.uid:
+            if uid != _UID_LEAVE_ALONE and uid != self.uid:
                 # The owner may not hand the file to somebody else.
                 return E_PERM
-        if uid >= 0:
+        if uid != _UID_LEAVE_ALONE:
             node["uid"] = uid
-        if gid >= 0:
+        if gid != _UID_LEAVE_ALONE:
             node["gid"] = gid
         if path is not None:
             self.crash.touch(path)

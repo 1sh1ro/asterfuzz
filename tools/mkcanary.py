@@ -453,6 +453,21 @@ def program_cases():
     c.call("listxattr", [V(c.p("d1/a_rw")), V(c.buf()), L(0xFFFFFFFFFFFFFFFE)])
     out.append(c)
 
+    # c32: a uid above the signed 32-bit range.
+    #
+    # Linux truncates the uid argument to a u32 and takes 0xfffffffb as an
+    # ordinary uid -- 4294967291. Asterinas reads the argument as an i32
+    # and answers EINVAL for anything negative that is not the -1
+    # sentinel, so it rejects the very id Linux accepts.
+    #
+    # Measured on Linux 5.15, as root: chown(f, 0xfffffffb, -1) succeeds
+    # and leaves the file owned by uid 4294967291.
+    # Measured on the guest: errno 22.
+    c = Case("c32-chown-uid-above-i32", "program", "permission",
+             "chown takes a u32 on Linux and an i32 on Asterinas")
+    c.at("chown", "d1/a_rw", 0xFFFFFFFB, 0xFFFFFFFF, dirfd=False)
+    out.append(c)
+
     # P10: the audited upstream #3866, one struct field away from the seed.
     # The ext2 core answers ESTALE for a deleted root inode; the VFS
     # adapter's infallible root_inode() unwrap() turns that into a panic

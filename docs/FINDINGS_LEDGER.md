@@ -213,6 +213,65 @@ same rename, one was a `creat`, and one is a real divergence:
   model's own answer, and the case that pins it is
   `c31-listxattr-list-too-long`.
 
+### A uid is 32 bits, and the model was reading 64
+
+The forty-round run also produced `chown:0:22` twice -- "op1 chown
+expect errno=0 got errno=22". That one is a model defect, and finding
+it took a measurement rather than a reading.
+
+The model reads its arguments as 64-bit words. A uid is a `uid_t`: 32
+bits. The kernel truncates the argument *before* it compares it against
+the "leave this id alone" sentinel, so a model that compares the raw
+word gets the boundary wrong in both directions:
+
+* `0xfffffffe` -- an ordinary uid on Linux -- looked like a negative
+  number and was treated as "leave alone";
+* `0xffffffff00000000` -- uid 0 on Linux -- looked like a negative
+  number too;
+* `0x7fffffffffffffff` -- the sentinel on Linux -- looked like a large
+  positive number and was treated as a real uid.
+
+Measured on Linux 5.15, as root:
+
+```text
+chown(f, 0xffffffff, -1)          -> OK, file uid unchanged
+chown(f, 0xfffffffe, -1)          -> OK, file uid = 4294967294
+chown(f, 0xffffffff00000000, -1)  -> OK, file uid = 0
+chown(f, 0x00000001ffffffff, -1)  -> OK, file uid = 4294967291
+```
+
+The truncation is now done once, where the argument is read
+(`oracle/model/syscalls/cred.py::_uid32`), and `setresuid`/`setresgid`
+share it -- they had the same defect, in the same place, and the
+differential test against the measured Linux rule caught it there.
+
+The reference implementation inside
+`tests/test_model_cred_differential.py` had the same bug -- it compared
+the raw 64-bit word against `0xFFFFFFFF` instead of truncating first --
+so it agreed with the broken model and hid the defect. Both are fixed,
+and the reference now carries the measurements that pin the order.
+
+### Two kernels read the uid differently
+
+The guest's answer to `chown(f, 0xfffffffb, -1)` is **EINVAL (22)**, and
+that is not a model bug: it is a real divergence.
+
+Linux truncates the argument to an *unsigned* 32-bit value, so 0xfffffffb
+is the ordinary uid 4294967291, and the call succeeds. Asterinas reads
+the argument as a *signed* 32-bit value, so the same call asks for -5 --
+which is neither a valid id nor the -1 sentinel -- and the kernel's
+`to_optional_id` answers EINVAL.
+
+Measured on both sides:
+
+```text
+Linux 5.15, as root:  chown(f, 0xfffffffb, -1) -> 0, file uid = 4294967291
+the guest:            chown(f, 0xfffffffb, -1) -> 22
+```
+
+The model follows Linux, so the divergence is recorded as `chown:22:0`
+and the case that pins it is `c32-chown-uid-above-i32`.
+
 ### The ISO the runs were booting was not the ISO they were pointed at
 
 Two defects that made every measurement above suspect:
