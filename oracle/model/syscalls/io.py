@@ -346,6 +346,35 @@ class _IoOps:
         if node is None:
             # A descriptor that is not open onto anything in the tree: the
             # console, or one the program closed.
+            #
+            # The console is a character device, and a character device is
+            # ENODEV -- but the *mode word* is checked before the object
+            # type, so a mode the filesystem does not support still
+            # answers EOPNOTSUPP first.
+            #
+            # Measured on the guest:
+            #
+            #   fallocate(console, mode 0) -> ENODEV (19)
+            #   fallocate(console, mode 1) -> ENODEV (19)
+            #   fallocate(console, mode 2) -> EOPNOTSUPP (95)
+            #   fallocate(console, mode 3) -> ENODEV (19)
+            #
+            # and on Linux 5.15, on a terminal, the same:
+            #
+            #   fallocate(console, mode 0) -> ENODEV (19)
+            #   fallocate(console, mode 2) -> EOPNOTSUPP (95)
+            #
+            # A descriptor the program closed is a different thing: there
+            # is no object behind it at all, and that is EBADF.
+            if fd.kind == "char":
+                if mode & ~FA_SUPPORTED_MASK:
+                    return E_OPNOTSUPP
+                if mode & (FA_PUNCH_HOLE | FA_ZERO_RANGE) == \
+                        (FA_PUNCH_HOLE | FA_ZERO_RANGE):
+                    return E_OPNOTSUPP
+                if (mode & FA_PUNCH_HOLE) and not (mode & FA_KEEP_SIZE):
+                    return E_OPNOTSUPP
+                return E_NODEV
             return E_BADF
         # A descriptor that was not opened for writing is EBADF, not EACCES.
         # Linux rejects it before it ever looks at the inode's mode bits, so

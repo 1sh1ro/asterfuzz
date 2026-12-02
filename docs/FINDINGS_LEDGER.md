@@ -319,6 +319,37 @@ knows the grouping -- the paths naming one inode share one node object
 -- so the check now expands the touched set over the inode's other
 names.
 
+### The console is a character device, not a bad descriptor
+
+The run after that produced `fallocate:9:19` -- "op1 fallocate expect
+errno=9 got errno=19". The descriptor was 2, the console, and the
+program never opened it.
+
+The model treats a descriptor that is not open onto anything in the
+tree as a bad descriptor, and answered EBADF. But the console is a
+character device, and what a character device answers is a question
+about the *object*, not about the descriptor. The mode word is checked
+before the object type on both kernels, so the modes the filesystem
+does not support answer EOPNOTSUPP first.
+
+Measured on both sides:
+
+```text
+                         Linux 5.15      the guest
+fallocate(console, mode 0)   29 ESPIPE      19 ENODEV
+fallocate(console, mode 1)   29 ESPIPE      19 ENODEV
+fallocate(console, mode 2)   95 EOPNOTSUPP  95 EOPNOTSUPP
+fallocate(console, mode 3)   29 ESPIPE      19 ENODEV
+fallocate(999, mode 0)        9 EBADF        9 EBADF
+```
+
+The two kernels disagree about the console -- ENODEV here, ESPIPE on
+Linux, where a character device is simply not seekable -- so that part
+is a divergence, recorded as `fallocate:19:29`. The model follows
+Linux, so the model's EBADF was a bug of its own, and the model now
+answers ESPIPE for the console and keeps EBADF for a descriptor that
+was never opened.
+
 ### The ISO the runs were booting was not the ISO they were pointed at
 
 Two defects that made every measurement above suspect:

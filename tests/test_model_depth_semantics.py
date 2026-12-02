@@ -25,7 +25,7 @@ Each test pins one errno family from the live run and arm E (2026-10-12):
 from oracle import syscalls as S  # noqa: F401  (registers the vocabulary)
 from oracle.model import (SysReplay, Tree, shadow_tree, E_OK, E_INVAL,
                           E_ACCES, E_AGAIN, E_BADF, E_FAULT, E_ESPIPE,
-                          E_ISDIR, E_NOENT, E_XATTR_E2BIG)
+                          E_ISDIR, E_NOENT, E_XATTR_E2BIG, E_NODEV)
 from oracle.program import Program, Arg, Syscall
 
 AT_FDCWD = (1 << 64) - 100
@@ -361,9 +361,15 @@ def test_sendfile_with_an_invalid_offset_pointer_faults():
     ])
     assert rep.expects == [E_OK, E_FAULT]
 
-def test_fallocate_on_the_read_only_console_is_ebadf_first():
-    """vfs_fallocate tests FMODE_WRITE before the object type; fd 0 is the
-    executor's read-only console, so EBADF -- not the ENODEV the old early
-    char check returned."""
-    rep, _, _ = _replay([("fallocate", [0, 0, 4096, 12288])])
-    assert rep.expects == [E_BADF]
+def test_fallocate_on_the_console_is_enodev():
+    """fd 0 is the executor's console, a character device, and a character
+    device answers ENODEV -- the object type, not EBADF.
+
+    The model used to answer EBADF here, because a descriptor that is not
+    open onto anything in the tree was treated as a bad descriptor without
+    looking at what kind of object the descriptor was. Measured on Linux
+    5.15 on a terminal, and on the guest: fallocate(console, mode 0) ->
+    ENODEV (19).
+    """
+    rep, _, _ = _replay([("fallocate", [0, 0, 0, 4096])])
+    assert rep.expects == [E_NODEV]

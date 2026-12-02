@@ -468,6 +468,24 @@ def program_cases():
     c.at("chown", "d1/a_rw", 0xFFFFFFFB, 0xFFFFFFFF, dirfd=False)
     out.append(c)
 
+    # c33: fallocate on the console.
+    #
+    # The console is a character device, and a character device answers
+    # ENODEV. The mode word is checked before the object type, so the
+    # modes the filesystem does not support answer EOPNOTSUPP (95)
+    # first.
+    #
+    # Measured on the guest: mode 0 -> 19, mode 1 -> 19, mode 2 -> 95,
+    # mode 3 -> 19.
+    # Measured on Linux 5.15, on a terminal: mode 0 -> 19, mode 2 -> 95.
+    #
+    # The two kernels agree, so this is not a divergence: the case is
+    # here to keep the model's answer pinned.
+    c = Case("c33-fallocate-console", "program", "fallocate",
+             "fallocate on the console is ENODEV")
+    c.call("fallocate", [Arg.lit(2), Arg.lit(0), Arg.lit(0), Arg.lit(4096)])
+    out.append(c)
+
     # P10: the audited upstream #3866, one struct field away from the seed.
     # The ext2 core answers ESTALE for a deleted root inode; the VFS
     # adapter's infallible root_inode() unwrap() turns that into a panic

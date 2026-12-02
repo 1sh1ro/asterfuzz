@@ -155,8 +155,19 @@ class _NamespaceOps:
             self.crash.touch(self.t.parent_of(src))
             self.crash.touch(self.t.parent_of(dst))
             return E_OK
-        src = self.t.final_path(old)
-        e, snode, src = self._lookup(src)
+        # The *source* is not followed: a rename moves the link itself, not
+        # the file it points at. Measured on Linux 5.15, with "link ->
+        # target" in the directory:
+        #
+        #   renameat2(AT_FDCWD, "link", AT_FDCWD, "renamed", 0)
+        #
+        # leaves "renamed -> target" in place and "target" untouched. The
+        # model followed the link, so it renamed the *target* and left
+        # the link behind -- and then the listing disagreed with the model
+        # about the type of the destination. That was the campaign's
+        # integrity:e326cf2b82f0 finding.
+        src = self.t.final_path(old, follow_final=False)
+        e, snode, src = self._lookup(src, follow_final=False)
         if e:
             return e
         # rename(x, x) is a successful no-op, and POSIX requires it to be
@@ -173,7 +184,10 @@ class _NamespaceOps:
         e, dparent = self._parent(new)
         if e:
             return e
-        dnode, e = self.t.resolve(new)
+        # The destination is not followed either: a rename replaces the
+        # name, so a destination that is a symlink has the link replaced,
+        # not the file it points at.
+        dnode, e = self.t.resolve(new, follow_final=False)
         if e and e != E_NOENT:
             return e
         if flags & RENAME_NOREPLACE and dnode is not None:

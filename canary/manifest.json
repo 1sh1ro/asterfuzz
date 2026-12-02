@@ -426,6 +426,18 @@
       ]
     },
     {
+      "id": "c33-fallocate-console",
+      "kind": "program",
+      "domain": "io",
+      "note": "fallocate on the console: ENODEV here, ESPIPE on Linux",
+      "ops": 1,
+      "file": "cases/c33-fallocate-console.prog",
+      "sha256": "0b9489181691dfc0",
+      "summary": [
+        "fallocate(fd=2, mode=0, offset=0, len=4096)"
+      ]
+    },
+    {
       "id": "p11-ext2-root-inode-deleted",
       "kind": "image",
       "domain": "block",
