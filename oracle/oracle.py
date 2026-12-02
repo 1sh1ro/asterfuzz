@@ -293,10 +293,20 @@ def check(console: str, ops, model_replay, strict_image: bool,
     # need it before anything else can be judged: a hung or crashed boot never
     # reached umount, so every post-remount comparison describes a dirty
     # filesystem. Computed here, once, and carried in the Round.
-    crashed = bool(CrashOracle().check(
+    # Only a real crash counts as `crashed`. The crash oracle also reports
+    # the guest's allocator refusing, and that finding carries kind
+    # "resource", not "crash" -- the two are different classes and the
+    # repository's own test says so (`RESOURCE_KIND not in CRASH_KINDS`).
+    # Taking "the oracle found something" as "the guest crashed" made a
+    # round whose memory ran out look like a kernel panic: the report said
+    # `crashed=true`, and every L3 oracle's gate (`not r.crashed`) switched
+    # itself off, so a whole round's byte facts were dropped for a guest
+    # that never panicked.
+    _crash_findings = CrashOracle().check(
         Round(console, prog, model_replay, strict_image, base_image,
               post_image, crash_state, False, False, -1, trace, dur,
-              timeout_s)))
+              timeout_s))
+    crashed = any(f.get("kind") == "crash" for f in _crash_findings)
     from . import config
     hung = bool(timed_out) or (
         dur is not None and timeout_s
@@ -348,20 +358,58 @@ def check(console: str, ops, model_replay, strict_image: bool,
             prev["occurrences"] = prev.get("occurrences", 1) + 1
     findings = merged
 
+    # The counters below used to be recomputed from the oracle helpers
+    # directly, which meant they counted work the registry had gated off:
+    # `tree_mismatches`, `untouched_mismatches` and `readback_mismatches`
+    # do not know about hung/crashed/strict_image/umount_failed -- those
+    # checks live in each oracle's `applies()`. So a round whose guest
+    # crashed could report `integrity_mismatches > 0` while every `l3.*`
+    # row said SKIPPED, and a round on a perturbed image counted readback
+    # mismatches that `ReadbackOracle` had deliberately not looked at.
+    # The numbers have to mean the same thing the findings mean, so they
+    # are derived from the registry's own per-oracle status instead.
     from .checks.l3_integrity import tree_mismatches
     mism, _want, _shadowed = (tree_mismatches(r) if model_replay is not None
                               and strict_image else ([], None, False))
-    content_count = len(_untouched_raw(r)) + len(_readback_raw(r)) \
-        if (model_replay is not None or base_image is not None) else 0
+    # Only count what the registry actually applied. An oracle whose gate
+    # did not hold produced no verdict, so its mismatches are not part of
+    # what this round established.
+    #
+    # The test is on the oracle's *name*, not on its kind: six oracles
+    # share the kind "integrity", so a kind test cannot say which of them
+    # spoke -- and "content" and "readback" are names, not kinds, so
+    # asking for them as kinds was always false and the two counters were
+    # permanently zero.
+    _applied = {row["name"] for row in oracle_status if row.get("applied")}
+    integrity_mismatches = 0
+    if "l3.integrity" in _applied:
+        integrity_mismatches += len(mism)
+    if "l3.content" in _applied:
+        integrity_mismatches += len(_untouched_raw(r))
+    if "l3.readback" in _applied:
+        integrity_mismatches += len(_readback_raw(r))
+
+    # `l2_skipped` / `l3_skipped` were `not strict_image` and
+    # `hung or crashed`. Neither is the gate: the errno matrix also needs a
+    # model (`r.model is not None`), and the six L3 oracles each gate on
+    # something different (model, strict_image, two listings, a post
+    # image, umount_failed). A report that says "the errno matrix ran"
+    # while the very same report's oracle table says it was SKIPPED is
+    # worse than no field at all, so these are read off the status rows.
+    def _layer_skipped(layer):
+        rows = [row for row in oracle_status if row.get("layer") == layer]
+        if not rows:
+            return True
+        return not any(row.get("applied") for row in rows)
 
     return {"findings": findings,
             "oracles": oracle_status,
             "matrix_divergences": len(matrix),
-            "integrity_mismatches": len(mism) + content_count,
-            "l2_skipped": not strict_image,
+            "integrity_mismatches": integrity_mismatches,
+            "l2_skipped": _layer_skipped("L2"),
             "l2_desynced_at": stop_at if stop_at >= 0 else None,
             "executed_all": executor_reached_end(console),
             "ops_executed": sum(1 for row in trace if row is not None),
             "ops_total": len(op_list),
             "hung": hung, "crashed": crashed,
-            "l3_skipped": hung or crashed}
+            "l3_skipped": _layer_skipped("L3")}

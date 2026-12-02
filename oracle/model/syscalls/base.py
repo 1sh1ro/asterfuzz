@@ -379,6 +379,21 @@ class _BaseOps:
         create therefore resolve with `check_perm=False`, test existence, and
         only then call `_parent_writable`.
         """
+        # The search permission on the directories on the way here is
+        # checked before the parent is even looked up. The kernel walks the
+        # path left to right and checks the execute bit on every directory
+        # it reaches; a missing parent does not stop that walk, so an
+        # unsearchable ancestor answers EACCES even when the name below it
+        # is not there at all.
+        #
+        # Measured on Linux 5.15, as a user who does not own the directory
+        # ("/tmp/udA" is mode 0750 and owned by root):
+        #
+        #   unlinkat("/tmp/udA/missing/file") -> EACCES (13)
+        #   unlinkat("/tmp/udA/file")         -> EACCES (13)
+        e = self._searchable(path)
+        if e:
+            return e, None
         par = self.t.parent_of(path)
         node = self.t.nodes.get(par)
         if node is None:
@@ -419,12 +434,26 @@ class _BaseOps:
         while cur not in ("", "/"):
             par = self.t.parent_of(cur)
             node = self.t.nodes.get(par)
-            if node is None:
-                return E_OK          # reported by resolve() as ENOENT
-            if node["type"] != "dir":
-                return E_OK          # likewise: the walk stops at a non-dir
-            if not self.can(node, "x"):
-                return E_ACCES
+            if node is not None:
+                if node["type"] != "dir":
+                    break             # the walk stops at a non-dir
+                if not self.can(node, "x"):
+                    return E_ACCES
+            # A missing component does NOT end the walk. The kernel checks
+            # the search permission on every directory it *reaches*, and it
+            # reaches the ones above the missing one before it discovers
+            # that the missing one is missing.
+            #
+            # Measured on Linux 5.15, as a user who does not own the
+            # directory:
+            #
+            #   unlinkat("/tmp/udA/missing/file") -> EACCES (13)
+            #   unlinkat("/tmp/udA/file")         -> EACCES (13)
+            #
+            # "/tmp/udA" is mode 0750 and owned by root. The walk stopped
+            # at the missing "missing" component and the model answered
+            # ENOENT where the kernel answers EACCES -- the campaign's
+            # unlinkat:2:13 finding.
             cur = par
         return E_OK
     def _lookup(self, path, follow_final=True):

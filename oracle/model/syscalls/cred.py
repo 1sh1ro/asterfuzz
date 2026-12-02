@@ -7,6 +7,27 @@ from ..errors import E_OK, E_PERM
 # spelled, and the kernel compares the argument against it after truncating
 # to 32 bits.
 _UID_MAX = 0xFFFFFFFF
+_UID_LEAVE_ALONE = 0xFFFFFFFF
+
+
+def _uid32(v):
+    """A uid/gid argument as the kernel sees it: truncated to 32 bits.
+
+    The model reads its arguments as 64-bit words, but a uid is a `uid_t`:
+    32 bits. The kernel truncates before it compares the argument against
+    the "leave this id alone" sentinel, so the model has to truncate too.
+
+    Measured on Linux, as root:
+
+      chown(f, 0xffffffff00000000, -1)  -> file uid 0
+      chown(f, 0x00000001ffffffff, -1)  -> file uid 4294967291
+      setresuid(0xffffffff00000000, ...) -> euid 0
+      setresuid(0x00000001ffffffff, ...) -> euid unchanged
+
+    The result is an ordinary unsigned id. The sentinel is folded
+    separately, by `_uid_sentinel`.
+    """
+    return v & _UID_MAX
 
 
 def _uid_sentinel(v):
@@ -21,7 +42,11 @@ def _uid_sentinel(v):
 
       setresuid(4095, 0xffffffff, 2^31) -> euid=0          (left alone)
       setresuid(4095, 0xfffffffe, 2^31) -> euid=4294967294 (set to it)
+
+    The truncation comes first: 0x00000001ffffffff truncates to
+    0xffffffff, which *is* the sentinel, so it leaves the id alone.
     """
+    v = _uid32(v)
     if v == _UID_MAX:
         return -1
     return v

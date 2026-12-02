@@ -63,6 +63,31 @@ def test_the_build_host_prefix_is_dropped():
         panic_signature(other, "Uncaught panic")[0]
 
 
+
+def test_two_unwrapped_errors_at_one_place_are_two_signatures():
+    """The bug this replaces: the key was the headline cut at its first colon.
+
+    "called `Result::unwrap()` on an `Err` value: InvalidArgs" and the same
+    line with BadFd are different defects -- a device too short to read is
+    not an offset past the end of the device -- but the truncation filed
+    both under "called `Result", so the second one was never reported as
+    new.
+    """
+    invalid = ("ERROR: Uncaught panic:\n"
+               "\tcalled `Result::unwrap()` on an `Err` value: InvalidArgs\n"
+               "\tat /home/ubuntu/asterinas/kernel/core/comps/block/src/"
+               "partition.rs:228")
+    bad_fd = invalid.replace("InvalidArgs", "BadFd")
+    assert panic_signature(invalid, "Uncaught panic")[0] != \
+        panic_signature(bad_fd, "Uncaught panic")[0]
+
+def test_a_panic_key_names_what_went_wrong_not_the_wording():
+    """The key says what went wrong, so the run report reads as a defect
+    class rather than as a fragment of a sentence."""
+    key, _ = panic_signature(DIV_PANIC, "Uncaught panic")
+    assert key == \
+        "crash:kernel/core/comps/block/src/partition.rs:divide-by-zero"
+
 def test_a_truncated_console_falls_back_to_the_keyword():
     key, detail = panic_signature("Uncaught panic", "Uncaught panic")
     assert key == "crash:Uncaught panic"

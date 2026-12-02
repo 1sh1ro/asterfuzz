@@ -20,6 +20,22 @@ _META_CALLS = {
     "chown": (0,), "lchown": (0,), "fchownat": (1,),
 }
 
+# Calls that change a path's metadata without saying so in their name, and
+# the argument slot that names the *destination*.
+#
+# A rename gives the destination the source's inode, so the destination's
+# mode, owner and size become the source's. The guest's
+# `rename("many/m40", "d1/a_none")` left `d1/a_none` with mode 0644 --
+# the source's -- where it had been 0000. The metadata check did not know
+# a rename touches the destination, so it reported the destination's new
+# mode as drift nobody in the round had caused.
+#
+# Measured on Linux 5.15: renaming a 0644 file onto a 0000 file leaves it
+# 0644.
+_RENAME_CALLS = {
+    "rename": (1,), "renameat": (3,), "renameat2": (3,),
+}
+
 # Calls whose explicit purpose is to change a path's metadata, and whose
 # target is a descriptor rather than a pathname. The descriptor names the
 # file just as well as a path does -- it is the same inode -- and a program
@@ -52,6 +68,10 @@ def _touched(r):
             p = path_of_arg(sc, r.prog, idx)
             if p:
                 out.add("/" + p.lstrip("/"))
+        for idx in _RENAME_CALLS.get(sc.name, ()):
+            p = path_of_arg(sc, r.prog, idx)
+            if p:
+                out.add("/" + p.lstrip("/"))
         if sc.name in _FD_META_CALLS:
             # Only a call that actually succeeded changed anything.
             if row is None or row["errno"] != 0:
@@ -59,6 +79,39 @@ def _touched(r):
             p = _fd_path(r.prog, sc, table)
             if p:
                 out.add("/" + p.lstrip("/"))
+    return _with_hardlinks(r, out)
+
+
+def _with_hardlinks(r, touched):
+    """Add every other name of an inode the program touched.
+
+    Two names for one inode are one file. A program that chowns
+    "d2/sub/alias" changes the owner of that inode, and every other name
+    for it -- "d1/hub", "d1/hl/hard1", "d1/hl/hard2" -- is the same file
+    with the same new owner. The listing is per path, so the check saw
+    three paths whose uid had changed and that the program had "never
+    touched", and reported the program's own change back as unexplained
+    drift. That was the finding `metadata:53b1e73b1e86`.
+
+    The model tree is what knows the grouping: the paths naming one inode
+    share one node object, so identity is the link.
+    """
+    model = getattr(r, "model", None)
+    tree = getattr(model, "base", None) if model is not None else None
+    nodes = getattr(tree, "nodes", None)
+    if not nodes:
+        return touched
+    by_node = {}
+    for path, node in nodes.items():
+        if not path:
+            continue
+        by_node.setdefault(id(node), []).append("/" + path.lstrip("/"))
+    out = set(touched)
+    for path in touched:
+        node = nodes.get(path.lstrip("/"))
+        if node is None:
+            continue
+        out.update(by_node.get(id(node), ()))
     return out
 
 

@@ -41,12 +41,21 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from oracle import config, model as M, oracle as OR, program as P
 
 
-def envelope(findings):
+def envelope(findings, oracles=None):
     """The bridge's whole stdout contract: engine/src/oracle.rs checks the
     version before reading `findings`, so an old/new layout fails loudly
-    instead of being mistaken for zero findings."""
+    instead of being mistaken for zero findings.
+
+    `oracles` carries each oracle's gate status for the round: whether it
+    ran, whether it was skipped and why, and how many findings it produced.
+    Without it the engine can only say "no findings", which reads the same
+    whether the oracle looked and found nothing or the oracle never ran at
+    all -- a gated oracle and a quiet one are indistinguishable in a log.
+    """
     return {"version": BRIDGE_SCHEMA,
-            "findings": [dict(f) for f in findings]}
+            "findings": [dict(f) for f in findings],
+            "oracles": list(oracles or [])}
+
 
 def main(argv):
     if len(argv) not in (3, 4, 5, 6, 7, 8):
@@ -123,7 +132,7 @@ def main(argv):
         base_image=image,
         post_image=post_image,
     )
-    print(json.dumps(envelope(out.get("findings", []))))
+    print(json.dumps(envelope(out.get("findings", []), out.get("oracles", []))))
     return 0
 
 

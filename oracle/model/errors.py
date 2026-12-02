@@ -48,6 +48,19 @@ UNLINKAT_FLAG_VALUES = frozenset({0, AT_REMOVEDIR})
 FCHOWNAT_FLAG_VALUES = frozenset({0, AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH,
                                   AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH})
 
+# fchmodat2's flag word is a from_bits over exactly two bits:
+#     const AT_EMPTY_PATH       = 1 << 12;
+#     const AT_SYMLINK_NOFOLLOW = 1 << 8;
+# (kernel/core/src/syscall/chmod.rs). AT_REMOVEDIR (1 << 9) is not one of
+# them, so a word carrying it is EINVAL -- bitflags::from_bits rejects the
+# whole word, it does not mask off the bits it does not know.
+#
+# fchmodat (268) has no flag word at all: the kernel registers it as
+# `sys_fchmodat(args[..3])` and passes ChmodFlags::empty(), so its fourth
+# register is whatever the caller left there and is never read.
+FCHMODAT2_FLAG_VALUES = frozenset({0, AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH,
+                                   AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH})
+
 
 def _s64(v):
     """A wire word read as the signed integer the syscall would have seen."""

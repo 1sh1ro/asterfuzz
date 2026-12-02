@@ -174,7 +174,25 @@ class Tree:
 
     def copy(self) -> "Tree":
         t = Tree()
-        t.nodes = {k: dict(v) for k, v in self.nodes.items()}
+        # The copy has to preserve *which paths share a node*, not just the
+        # nodes' contents: a hard link is another name for the same inode,
+        # and a chmod through one of those names changes all of them. A
+        # per-path copy would break the sharing, and the copy is what the
+        # shadow replay and the L3 comparison both work on.
+        #
+        # So the node is copied once per distinct original, and every path
+        # naming it gets that one copy.
+        seen: dict[int, dict] = {}
+        out: dict[str, dict] = {}
+        for k, v in self.nodes.items():
+            key = id(v)
+            c = seen.get(key)
+            if c is None:
+                c = dict(v)
+                c["xattrs"] = dict(v.get("xattrs") or {})
+                seen[key] = c
+            out[k] = c
+        t.nodes = out
         return t
 
 
