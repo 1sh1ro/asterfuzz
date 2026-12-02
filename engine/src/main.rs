@@ -2514,7 +2514,15 @@ fn record_findings(
             // Already on record: a real divergence from Linux, and also a
             // known one. It is kept, but it is not announced as a new
             // finding and it does not count towards the distinct total.
-            known_findings.push(f.clone());
+            //
+            // One entry per signature, like the new findings: pushing every
+            // occurrence made the file grow with rounds rather than with
+            // distinct divergences, and made `known_divergences=` report how
+            // many times a known divergence was seen rather than how many
+            // there are.
+            if !known_findings.iter().any(|k| k.dedup == f.dedup) {
+                known_findings.push(f.clone());
+            }
             continue;
         }
         if dedup.add(f) {
@@ -2786,6 +2794,62 @@ mod tests {
 
         let text = std::fs::read_to_string(dir.join("findings.json")).unwrap();
         let written = text.matches("unlinkat:1:13").count();
+        assert_eq!(written, 1, "the file on disk grew with rounds: {text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A known divergence is one entry too, not one per round.
+    ///
+    /// The known divergences were pushed on every occurrence, so the file
+    /// grew with rounds and `known_divergences=` reported how many times a
+    /// known divergence was seen rather than how many there are.
+    #[test]
+    fn the_known_divergences_file_holds_one_entry_per_distinct_divergence() {
+        let dir = std::env::temp_dir()
+            .join(format!("asterfuzz-known-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut f = oracle::Finding::default();
+        f.dedup = "chown:0:1".to_string();
+        f.detail = "a known divergence".to_string();
+
+        let mut dedup = oracle::Dedup::default();
+        let mut all: Vec<oracle::Finding> = Vec::new();
+        let mut known: Vec<oracle::Finding> = Vec::new();
+        // A baseline that knows this signature, so the finding is a known
+        // divergence rather than a new one.
+        let mut baseline = oracle::Baseline::default();
+        baseline.insert_known("chown:0:1");
+        let input = SysInput::new(prog::Prog::default());
+
+        for _ in 0..3 {
+            record_findings(
+                &mut dedup,
+                &mut all,
+                &mut known,
+                &baseline,
+                dir.to_str().unwrap(),
+                std::slice::from_ref(&f),
+                &input,
+                "test",
+            );
+        }
+
+        assert!(
+            all.is_empty(),
+            "a known divergence was counted as a new finding"
+        );
+        assert_eq!(
+            known.len(),
+            1,
+            "the known divergence was recorded {} times",
+            known.len()
+        );
+
+        let text = std::fs::read_to_string(dir.join("known_divergences.json")).unwrap();
+        let written = text.matches("chown:0:1").count();
         assert_eq!(written, 1, "the file on disk grew with rounds: {text}");
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -688,6 +688,22 @@ impl Baseline {
     pub fn is_known(&self, f: &Finding) -> bool {
         self.l2.contains(&f.dedup) || self.raw.contains(&f.dedup)
     }
+
+    /// Records one signature as known.
+    ///
+    /// The signature is stored in both orders, so a finding matches it
+    /// whichever way it was written -- the same thing `load` does for the
+    /// file's entries.
+    pub fn insert_known(&mut self, sig: &str) {
+        self.raw.insert(sig.to_string());
+        let parts: Vec<&str> = sig.split(':').collect();
+        if parts.len() == 3
+            && parts[1].parse::<i32>().is_ok()
+            && parts[2].parse::<i32>().is_ok()
+        {
+            self.l2.insert(format!("{}:{}:{}", parts[0], parts[2], parts[1]));
+        }
+    }
 }
 
 

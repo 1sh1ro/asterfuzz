@@ -99,6 +99,61 @@ def test_integrity_mismatches_counts_only_applied_oracles():
         "oracle was applied" % res["integrity_mismatches"])
 
 
+def test_the_counter_keys_on_the_oracle_name_and_not_on_its_kind():
+    """The counter must name the oracles it counts.
+
+    Six oracles share the kind "integrity", so a test on the kind cannot
+    say which of them spoke -- and "content" and "readback" are oracle
+    *names*, not kinds, so asking for them as kinds was always false and
+    two of the three counters were permanently zero.
+    """
+    res = oracle.check("[SXEND]\n", _FakeProg(), None, False,
+                       dur=1.0, timeout_s=150, base_image=b"img")
+    names = {row["name"] for row in res["oracles"]}
+    kinds = {row["kind"] for row in res["oracles"]}
+    # The three oracles the counter adds up are named, and their names are
+    # not kinds -- so a counter keyed on the kind could never match them.
+    for n in ("l3.integrity", "l3.content", "l3.readback"):
+        assert n in names, n
+        assert n not in kinds, (
+            "%s is a kind as well as a name, so the test cannot tell the "
+            "two apart" % n)
+
+
+
+def test_the_counter_counts_a_mismatch_the_registry_actually_looked_at():
+    """The counter must be able to be non-zero.
+
+    It is supposed to add up the mismatches of the three integrity oracles
+    that were applied. Keyed on the kind, two of the three names could
+    never match, so the counter was structurally pinned to a value that
+    did not describe the round.
+    """
+    import oracle.oracle as oracle_mod
+
+    seen = []
+    original = oracle_mod._untouched_raw
+
+    def fake(r):
+        seen.append(r)
+        return ["one", "two"]
+
+    oracle_mod._untouched_raw = fake
+    try:
+        res = oracle.check("[SXEND]\n", _FakeProg(), None, True,
+                           dur=1.0, timeout_s=150, base_image=b"img")
+    finally:
+        oracle_mod._untouched_raw = original
+    assert seen, "the content oracle was never asked for its mismatches"
+    applied = {row["name"] for row in res["oracles"] if row["applied"]}
+    assert "l3.content" in applied, (
+        "the content oracle was not applied, so this test proves nothing: %r"
+        % sorted(applied))
+    assert res["integrity_mismatches"] >= 2, (
+        "integrity_mismatches is %d, so the counter is not adding up the "
+        "mismatches of the oracles that were applied"
+        % res["integrity_mismatches"])
+
 def test_the_committed_canary_files_match_the_manifest():
     """P0-4: `mkcanary.py --check` must read the committed .prog files.
 

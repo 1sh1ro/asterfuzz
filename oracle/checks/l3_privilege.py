@@ -76,12 +76,22 @@ def _truncates(sc) -> bool:
 
     An open with O_TRUNC does, and so does `creat`, which always carries
     O_TRUNC and has no flags word of its own.
+
+    The flags word is not in the same argument slot for every open:
+    `open(path, flags, mode)` has it in the second argument, while
+    `openat(dirfd, path, flags, mode)` has it in the third. Reading the
+    third argument of an `open` reads its *mode*, so an `open` with
+    O_TRUNC was not seen as truncating and the check reported the
+    opposite of the truth about it.
     """
     if sc.name in TRUNCATING_CREATES:
         return True
-    if sc.name not in TRUNCATING_OPENS or len(sc.args) < 3:
+    if sc.name not in TRUNCATING_OPENS:
         return False
-    a = sc.args[2]
+    slot = 1 if sc.name == "open" else 2
+    if len(sc.args) <= slot:
+        return False
+    a = sc.args[slot]
     if a.is_variable:
         return False
     return bool(a.value & 0o1000)

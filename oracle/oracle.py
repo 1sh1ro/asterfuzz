@@ -374,14 +374,19 @@ def check(console: str, ops, model_replay, strict_image: bool,
     # Only count what the registry actually applied. An oracle whose gate
     # did not hold produced no verdict, so its mismatches are not part of
     # what this round established.
-    _applied_kinds = {row["kind"] for row in oracle_status
-                       if row.get("applied")}
+    #
+    # The test is on the oracle's *name*, not on its kind: six oracles
+    # share the kind "integrity", so a kind test cannot say which of them
+    # spoke -- and "content" and "readback" are names, not kinds, so
+    # asking for them as kinds was always false and the two counters were
+    # permanently zero.
+    _applied = {row["name"] for row in oracle_status if row.get("applied")}
     integrity_mismatches = 0
-    if "integrity" in _applied_kinds:
+    if "l3.integrity" in _applied:
         integrity_mismatches += len(mism)
-    if "content" in _applied_kinds:
+    if "l3.content" in _applied:
         integrity_mismatches += len(_untouched_raw(r))
-    if "readback" in _applied_kinds:
+    if "l3.readback" in _applied:
         integrity_mismatches += len(_readback_raw(r))
 
     # `l2_skipped` / `l3_skipped` were `not strict_image` and
