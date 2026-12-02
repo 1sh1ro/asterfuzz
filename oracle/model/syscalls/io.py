@@ -211,6 +211,21 @@ class _IoOps:
         fd.pos = pos
         return E_OK
     def sc_ftruncate(self, sc):
+        # The length is checked BEFORE the descriptor, and both kernels
+        # agree on that. Measured on Linux 5.15, raw syscall 77:
+        #
+        #   ftruncate(999, 100)              -> EBADF (9)
+        #   ftruncate(999, -1)               -> EINVAL (22)
+        #   ftruncate(999, 0xffffffffffff0000) -> EINVAL (22)
+        #
+        # Asterinas's sys_ftruncate calls check_length() before it touches
+        # the file table, so it answers the same way. The model checked the
+        # descriptor first, so a truncate with a negative length on a
+        # descriptor that was never opened came back EBADF where both
+        # kernels say EINVAL -- the campaign's ftruncate:9:22 finding.
+        length = self._int(self._a(sc, 1))
+        if length < 0:
+            return E_INVAL
         k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
@@ -223,9 +238,6 @@ class _IoOps:
             return E_INVAL
         if not (fd.flags & O_ACCMODE):
             return E_BADF
-        length = self._int(self._a(sc, 1))
-        if length < 0:
-            return E_INVAL
         # No can() here: write access on a descriptor is fixed at open, so
         # ftruncate succeeds where a path-based truncate would say EACCES.
         # Measured on the control kernel; this was the ftruncate:13:0 finding.
@@ -236,6 +248,19 @@ class _IoOps:
         self.crash.touch(canon(fd.path))
         return E_OK
     def sc_truncate(self, sc):
+        # The length is checked before the path, on both kernels. Measured
+        # on Linux 5.15, raw syscall 76:
+        #
+        #   truncate("/no/such/file", -1)  -> EINVAL (22)
+        #   truncate("/no/such/file", 100) -> ENOENT (2)
+        #
+        # Asterinas's sys_truncate calls check_length() before it resolves
+        # the path, so it answers the same way. The model resolved the path
+        # first, so a truncate with a negative length on a path that was
+        # never created came back ENOENT where both kernels say EINVAL.
+        length = self._int(self._a(sc, 1))
+        if length < 0:
+            return E_INVAL
         path = self._path_of(self._a(sc, 0))
         e, node, _ = self._lookup(path)
         if e:
@@ -244,9 +269,6 @@ class _IoOps:
             return E_ISDIR
         if not self.can(node, "w"):
             return E_ACCES
-        length = self._int(self._a(sc, 1))
-        if length < 0:
-            return E_INVAL
         node["size"] = length
         node["size_tol"] = EXACT_SIZE_TOLERANCE
         self.crash.touch(canon(path))

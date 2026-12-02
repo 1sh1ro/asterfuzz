@@ -56,6 +56,24 @@ class _NamespaceOps:
         # Leaving it textual here means unlink of "a/../b" reports ENOENT on a
         # file that every neighbouring syscall resolves just fine.
         p = canon(path)
+        # The search permission on the directories on the way to the name
+        # is checked before the name itself is looked up. The kernel walks
+        # the path left to right and checks the execute bit on every
+        # directory it reaches, and a missing component does not stop that
+        # walk -- so an unsearchable ancestor answers EACCES even when the
+        # name below it is not there at all.
+        #
+        # Measured on Linux 5.15, as a user who does not own the directory
+        # ("/tmp/udA" is mode 0750 and owned by root):
+        #
+        #   unlinkat("/tmp/udA/missing/file") -> EACCES (13)
+        #   unlinkat("/tmp/udA/file")         -> EACCES (13)
+        #
+        # The model resolved the name first and answered ENOENT, where the
+        # kernel answers EACCES -- the campaign's unlinkat:2:13 finding.
+        e = self._searchable(p)
+        if e:
+            return e
         node, e = self.t.resolve(p, follow_final=False)
         if e:
             return e
@@ -190,6 +208,13 @@ class _NamespaceOps:
             return E_INVAL
         old = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         new = self._abs(self._a(sc, 2), self._str(self._a(sc, 3)))
+        # The search permission on the directories on the way to the name
+        # is checked before the name itself is looked up: the kernel walks
+        # the path left to right, and a missing component does not stop
+        # that walk.
+        e = self._searchable(old)
+        if e:
+            return e
         snode, e = self.t.resolve(old, follow_final=False)
         if e:
             return e
@@ -293,6 +318,11 @@ class _NamespaceOps:
         return E_OK
     def sc_readlinkat(self, sc):
         path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
+        # The search permission on the directories on the way to the name
+        # is checked before the name itself is looked up.
+        e = self._searchable(path)
+        if e:
+            return e
         node, e = self.t.resolve(path, follow_final=False)
         if e:
             return e

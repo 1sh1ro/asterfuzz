@@ -79,6 +79,39 @@ def _touched(r):
             p = _fd_path(r.prog, sc, table)
             if p:
                 out.add("/" + p.lstrip("/"))
+    return _with_hardlinks(r, out)
+
+
+def _with_hardlinks(r, touched):
+    """Add every other name of an inode the program touched.
+
+    Two names for one inode are one file. A program that chowns
+    "d2/sub/alias" changes the owner of that inode, and every other name
+    for it -- "d1/hub", "d1/hl/hard1", "d1/hl/hard2" -- is the same file
+    with the same new owner. The listing is per path, so the check saw
+    three paths whose uid had changed and that the program had "never
+    touched", and reported the program's own change back as unexplained
+    drift. That was the finding `metadata:53b1e73b1e86`.
+
+    The model tree is what knows the grouping: the paths naming one inode
+    share one node object, so identity is the link.
+    """
+    model = getattr(r, "model", None)
+    tree = getattr(model, "base", None) if model is not None else None
+    nodes = getattr(tree, "nodes", None)
+    if not nodes:
+        return touched
+    by_node = {}
+    for path, node in nodes.items():
+        if not path:
+            continue
+        by_node.setdefault(id(node), []).append("/" + path.lstrip("/"))
+    out = set(touched)
+    for path in touched:
+        node = nodes.get(path.lstrip("/"))
+        if node is None:
+            continue
+        out.update(by_node.get(id(node), ()))
     return out
 
 
