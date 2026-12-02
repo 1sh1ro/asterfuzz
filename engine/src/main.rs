@@ -2520,8 +2520,12 @@ fn record_findings(
         if dedup.add(f) {
             novel += 1;
             eprintln!("[afl] FINDING {} :: {}", f.dedup, f.detail);
+            // Only the findings this run has not recorded yet are kept.
+            // Pushing every occurrence made `findings.json` grow with
+            // rounds rather than with distinct bugs, and every rewrite
+            // re-serialised the whole growing file.
+            all_findings.push(f.clone());
         }
-        all_findings.push(f.clone());
     }
     if fs.is_empty() {
         return novel;
@@ -2731,6 +2735,60 @@ mod tests {
             published > 0 && published < 10,
             "a share of fifty publishes some and withholds some, not {published}"
         );
+    }
+
+    /// `findings.json` holds one entry per *distinct* finding, not one per
+    /// occurrence.
+    ///
+    /// A finding seen twelve times is one bug, and writing it twelve times
+    /// made the file grow with rounds rather than with bugs -- and every
+    /// rewrite re-serialised the whole growing file.
+    #[test]
+    fn the_findings_file_holds_one_entry_per_distinct_finding() {
+        let dir = std::env::temp_dir()
+            .join(format!("asterfuzz-findings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut f = oracle::Finding::default();
+        f.dedup = "unlinkat:1:13".to_string();
+        f.detail = "the same bug".to_string();
+
+        let mut dedup = oracle::Dedup::default();
+        let mut all: Vec<oracle::Finding> = Vec::new();
+        let mut known: Vec<oracle::Finding> = Vec::new();
+        let baseline = oracle::Baseline::default();
+        let input = SysInput::new(prog::Prog::default());
+
+        // The same finding, three rounds running.
+        let mut novel_total = 0usize;
+        for _ in 0..3 {
+            novel_total += record_findings(
+                &mut dedup,
+                &mut all,
+                &mut known,
+                &baseline,
+                dir.to_str().unwrap(),
+                std::slice::from_ref(&f),
+                &input,
+                "test",
+            );
+        }
+        assert_eq!(novel_total, 1, "the same bug was announced more than once");
+
+
+        assert_eq!(
+            all.len(),
+            1,
+            "the same bug was written {} times",
+            all.len()
+        );
+
+        let text = std::fs::read_to_string(dir.join("findings.json")).unwrap();
+        let written = text.matches("unlinkat:1:13").count();
+        assert_eq!(written, 1, "the file on disk grew with rounds: {text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
