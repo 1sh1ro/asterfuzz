@@ -57,6 +57,14 @@
       "note": "The second half of the name-vs-order question, and the one a campaign runs into. On an *existing* path, with a name that has no namespace and a value length past the limit: Linux checks the size before the name and answers E2BIG (7); Asterinas parses the name first and answers EOPNOTSUPP (95). Measured on Linux 5.15 with the same call: errno 7. The model follows Linux here -- it checks the size before the name -- so this entry's third field is the model's own answer, not the guest's."
     },
     {
+      "sig": "listxattr:7:0",
+      "status": "open",
+      "cases": [
+        "c31-listxattr-list-too-long"
+      ],
+      "note": "Asterinas caps the size of an xattr *list* at XATTR_LIST_MAX_LEN (65536) and answers E2BIG (7) above it; Linux has no such cap and answers with the list. The model follows Linux -- it has no cap -- so it predicts success where the guest says E2BIG. Measured on Linux 5.15 with list_len = 2^64-2: the call succeeds and returns the list. Measured on the guest with the same call: errno 7."
+    },
+    {
       "sig": "removexattr:22:0",
       "status": "open",
       "cases": [

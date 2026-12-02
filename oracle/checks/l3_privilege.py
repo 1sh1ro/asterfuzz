@@ -62,9 +62,23 @@ CONTENT_MUTATORS = frozenset({
 # the check itself had failed to see.
 TRUNCATING_OPENS = frozenset({"openat", "open", "openat2"})
 
+# `creat(path, mode)` is `open(path, O_WRONLY|O_CREAT|O_TRUNC, mode)` -- it
+# always truncates, and it has no flags word to look at. Leaving it out
+# made the privilege check report the opposite of the truth again: the
+# guest's `creat("ro/m51", 0600)` took a 100-byte file down to 0 bytes, and
+# because no op in the round looked like a write the check said "no write
+# to it succeeded" (dedup priv:4b68ce5bd874).
+TRUNCATING_CREATES = frozenset({"creat"})
+
 
 def _truncates(sc) -> bool:
-    """Does this open carry O_TRUNC? The flag word is the third argument."""
+    """Does this open empty the file?
+
+    An open with O_TRUNC does, and so does `creat`, which always carries
+    O_TRUNC and has no flags word of its own.
+    """
+    if sc.name in TRUNCATING_CREATES:
+        return True
     if sc.name not in TRUNCATING_OPENS or len(sc.args) < 3:
         return False
     a = sc.args[2]
@@ -174,9 +188,14 @@ class FDTable:
         if (row is not None and row["errno"] == 0 and row["ret"] >= 0
                 and getattr(sc, "ret_index", -1) >= 0):
             self.var_fd[sc.ret_index] = row["ret"]
-        if sc.name == "openat" and row is not None and row["errno"] == 0 \
-                and row["ret"] >= 0:
-            path = path_of_arg(sc, prog, 1)
+        if sc.name in ("openat", "creat") and row is not None \
+                and row["errno"] == 0 and row["ret"] >= 0:
+            # `creat` is `open(path, O_WRONLY|O_CREAT|O_TRUNC, mode)`: it
+            # names its path in the *first* argument, where `openat` names
+            # it in the second. A creat that opened the file is a write
+            # the check has to see -- it truncated the file.
+            idx = 0 if sc.name == "creat" else 1
+            path = path_of_arg(sc, prog, idx)
             self.map[row["ret"]] = path
             return path
         if sc.name == "close" and row is not None and row["errno"] == 0:

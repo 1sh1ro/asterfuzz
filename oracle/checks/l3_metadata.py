@@ -20,6 +20,22 @@ _META_CALLS = {
     "chown": (0,), "lchown": (0,), "fchownat": (1,),
 }
 
+# Calls that change a path's metadata without saying so in their name, and
+# the argument slot that names the *destination*.
+#
+# A rename gives the destination the source's inode, so the destination's
+# mode, owner and size become the source's. The guest's
+# `rename("many/m40", "d1/a_none")` left `d1/a_none` with mode 0644 --
+# the source's -- where it had been 0000. The metadata check did not know
+# a rename touches the destination, so it reported the destination's new
+# mode as drift nobody in the round had caused.
+#
+# Measured on Linux 5.15: renaming a 0644 file onto a 0000 file leaves it
+# 0644.
+_RENAME_CALLS = {
+    "rename": (1,), "renameat": (3,), "renameat2": (3,),
+}
+
 # Calls whose explicit purpose is to change a path's metadata, and whose
 # target is a descriptor rather than a pathname. The descriptor names the
 # file just as well as a path does -- it is the same inode -- and a program
@@ -49,6 +65,10 @@ def _touched(r):
         row = trace[i] if i < len(trace) else None
         table.fold(sc, row, r.prog)
         for idx in _META_CALLS.get(sc.name, ()):
+            p = path_of_arg(sc, r.prog, idx)
+            if p:
+                out.add("/" + p.lstrip("/"))
+        for idx in _RENAME_CALLS.get(sc.name, ()):
             p = path_of_arg(sc, r.prog, idx)
             if p:
                 out.add("/" + p.lstrip("/"))

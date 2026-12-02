@@ -154,3 +154,92 @@ def test_the_shadow_tree_unlinks_through_unlink():
     shadow = shadow_tree(p, t, _trace(p))
     assert shadow is not None
     assert "d1/a" not in shadow.nodes
+
+
+# ---- the metadata check has to know a rename touches its destination ----
+
+
+def test_the_metadata_check_counts_a_rename_destination_as_touched():
+    """A rename gives the destination the source's inode, so the
+    destination's mode changes.
+
+    The guest's `rename("many/m40", "d1/a_none")` left `d1/a_none` with
+    mode 0644 -- the source's -- where it had been 0000. The metadata check
+    did not know a rename touches the destination, so it reported the
+    destination's new mode as drift nobody in the round had caused.
+    """
+    from oracle.checks.l3_metadata import _touched
+
+    p = Program(buffers=False)
+    old = p.new_path_str("many/m40")
+    new = p.new_path_str("d1/a_none")
+    p.syscalls.append(Syscall(S.NR["renameat"], "renameat",
+                              [Arg.lit(AT_FDCWD), Arg.var(old),
+                               Arg.lit(AT_FDCWD), Arg.var(new)], -1))
+
+    class R:
+        ops = p.syscalls
+        prog = p
+        trace = [{"errno": 0, "ret": 0}]
+
+    touched = _touched(R())
+    assert "/d1/a_none" in touched, touched
+
+
+def test_the_metadata_check_counts_a_rename_destination_under_every_rename():
+    from oracle.checks.l3_metadata import _touched
+
+    for name, args in (
+            ("rename", lambda p: [Arg.var(p.new_path_str("many/m40")),
+                                  Arg.var(p.new_path_str("d1/a_none"))]),
+            ("renameat", lambda p: [Arg.lit(AT_FDCWD),
+                                    Arg.var(p.new_path_str("many/m40")),
+                                    Arg.lit(AT_FDCWD),
+                                    Arg.var(p.new_path_str("d1/a_none"))]),
+            ("renameat2", lambda p: [Arg.lit(AT_FDCWD),
+                                      Arg.var(p.new_path_str("many/m40")),
+                                      Arg.lit(AT_FDCWD),
+                                      Arg.var(p.new_path_str("d1/a_none")),
+                                      Arg.lit(0)]),
+    ):
+        p = Program(buffers=False)
+        p.syscalls.append(Syscall(S.NR[name], name, args(p), -1))
+
+        class R:
+            ops = p.syscalls
+            prog = p
+            trace = [{"errno": 0, "ret": 0}]
+
+        assert "/d1/a_none" in _touched(R()), name
+
+
+# ---- creat truncates, and the privilege check has to see it ---------------
+
+
+def test_the_privilege_check_sees_a_creat_as_a_write():
+    """`creat(path, mode)` is `open(path, O_WRONLY|O_CREAT|O_TRUNC, mode)`.
+
+    It always truncates and it has no flags word to look at. The guest's
+    `creat("ro/m51", 0600)` took a 100-byte file down to 0 bytes, and
+    because no op in the round looked like a write the check said "no write
+    to it succeeded" (dedup priv:4b68ce5bd874).
+    """
+    from oracle.checks.l3_privilege import _successful_write_paths
+
+    t = _tree()
+    p = Program(buffers=False)
+    path = p.new_path_str("d1/a")
+    fd = p.new_var()
+    p.syscalls.append(Syscall(S.NR["creat"], "creat",
+                              [Arg.var(path), Arg.lit(0o600)], fd))
+    rep = replay(p, t)
+
+    class R:
+        ops = p.syscalls
+        prog = p
+        trace = [{"errno": 0, "ret": 3}]
+        fixture = None
+
+    wrote = _successful_write_paths(R())
+    assert wrote, "a creat is a write the check has to see"
+    assert any("d1/a" in w for w in wrote), wrote

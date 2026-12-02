@@ -437,6 +437,22 @@ def program_cases():
     c.call("setxattr", [V(c.p("d1/a_rw")), V(bad), V(vi), L(4194304), L(0)])
     out.append(c)
 
+    # c31: the xattr *list* has a size cap in Asterinas and none in Linux.
+    #
+    # The guest's XATTR_LIST_MAX_LEN is 65536, so a list_len above that
+    # answers E2BIG (7) before the list is even built. Linux has no such
+    # cap: the same call succeeds and returns the list.
+    #
+    # Measured on Linux 5.15 with list_len = 2^64-2: the call returns the
+    # list. Measured on the guest: errno 7.
+    c = Case("c31-listxattr-list-too-long", "program", "xattr",
+             "listxattr caps the list size; Linux has no cap")
+    name = c.prog.new_str("user.foo")
+    val = c.prog.new_str("bar")
+    c.call("setxattr", [V(c.p("d1/a_rw")), V(name), V(val), L(3), L(0)])
+    c.call("listxattr", [V(c.p("d1/a_rw")), V(c.buf()), L(0xFFFFFFFFFFFFFFFE)])
+    out.append(c)
+
     # P10: the audited upstream #3866, one struct field away from the seed.
     # The ext2 core answers ESTALE for a deleted root inode; the VFS
     # adapter's infallible root_inode() unwrap() turns that into a panic

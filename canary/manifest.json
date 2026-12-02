@@ -401,6 +401,19 @@
       ]
     },
     {
+      "id": "c31-listxattr-list-too-long",
+      "kind": "program",
+      "domain": "xattr",
+      "note": "listxattr caps the list size; Linux has no cap",
+      "ops": 2,
+      "file": "cases/c31-listxattr-list-too-long.prog",
+      "sha256": "cbe29754d291677a",
+      "summary": [
+        "setxattr(path=v4, name=v2, value=v3, size=3, flags=0)",
+        "listxattr(path=v5, list=v6, size=-2)"
+      ]
+    },
+    {
       "id": "p11-ext2-root-inode-deleted",
       "kind": "image",
       "domain": "block",

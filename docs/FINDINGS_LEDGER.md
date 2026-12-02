@@ -178,6 +178,41 @@ the kernel's; all four were the harness's, and all four are fixed:
 
 All four are covered by `tests/test_l3_hardlink_and_rename.py`.
 
+### And four more, from a longer run
+
+A forty-round run after the fixes above reported four more. Two were the
+same rename, one was a `creat`, and one is a real divergence:
+
+* **`metadata:09a92ba4b37a`** and **`metadata:21e1c7f8df4c`** -- the
+  rename again, this time through `renameat2` and through `rename`. The
+  model's rename was right; the *metadata check* was wrong. It asked
+  "which paths did the program target with a metadata call?" and its list
+  held only `chmod`, `fchmodat`, `fchmodat2`, `chown`, `lchown` and
+  `fchownat` -- no rename. So the destination of a rename was not a path
+  the program had touched, and its new mode was reported as drift nobody
+  had caused. The check now counts a rename's destination as touched,
+  for all three renames.
+
+* **`priv:4b68ce5bd874`** -- "horizontal /ro/m51: content changed
+  ecc89d41.. -> d41d8cd9..". The guest's `creat("ro/m51", 0600)` took a
+  100-byte file down to 0 bytes. `creat` is `open(path, O_WRONLY|O_CREAT|
+  O_TRUNC, mode)`: it always truncates and it has no flags word to look
+  at. The privilege check looked for an open *with* O_TRUNC, so a `creat`
+  was invisible to it, and it reported the opposite of the truth -- that
+  nothing had written the file, in a round whose only change was the
+  truncation. A `creat` now counts as the write it is, and the descriptor
+  table tracks it.
+
+* **`listxattr:7:0`** -- a genuine Asterinas-vs-Linux divergence, and the
+  first one this campaign found that is not already on the record.
+  Asterinas caps the size of an xattr *list* at `XATTR_LIST_MAX_LEN`
+  (65536) and answers E2BIG above it; Linux has no such cap. Measured on
+  Linux 5.15 with `list_len = 2^64-2`: the call succeeds and returns the
+  list. Measured on the guest with the same call: errno 7. The model
+  follows Linux -- it has no cap -- so this entry's third field is the
+  model's own answer, and the case that pins it is
+  `c31-listxattr-list-too-long`.
+
 ### The ISO the runs were booting was not the ISO they were pointed at
 
 Two defects that made every measurement above suspect:
