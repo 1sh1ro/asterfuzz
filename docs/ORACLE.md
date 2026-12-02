@@ -10,6 +10,8 @@
 | L1 | 崩溃、挂死和资源耗尽 | `l1.crash`、`l1.hang` |
 | L2 | 模型预期与实际 errno 的差异 | `l2.errno` |
 | L3 | 文件系统持久性、内容、元数据、权限 | `l3.preserved`、`l3.content`、`l3.readback`、`l3.integrity`、`l3.inode-accounting`、`l3.metadata`、`l3.privilege`、`l3.read-privilege` |
+| L3 | guest 自己的 `umount` 失败了吗 | `l3.unmount` |
+| L3 | O_DIRECT 和普通读读到的是同一份字节吗 | `l3.read-consistency` |
 | L4 | ext2 分配账目 | `l4.leak` |
 | L5 | 掉电一致性 | `l5.crash-consistency`，普通运行中未激活 |
 
@@ -30,10 +32,56 @@ Python runner 依赖 `[FDONE]` 选择轮后盘。快照引擎在超时、进程�
 [Guest init](../runner/main.py) · [快照导出](../engine/src/snapshot.rs) ·
 [Bridge](../engine/oracle_bridge.py)
 
+## 哪些层可以拿参考内核做差分
+
+参考内核（宿主机 Linux，或者 LKL）能回答的问题是有限的：*某一个调用在真实 Linux 上会给什么 errno*。所以它只能查那些以「单次调用的 errno」为信号的层，其余的层要另想办法。
+
+| 层 | 判据 | 参考内核能查吗 | 说明 |
+|---|---|---|---|
+| L1 `l1.crash` / `l1.hang` | console 里的 panic 特征 / 一轮的超时 | 否 | 绝对判据，没有「正确答案」可比；参考内核不会崩就是答案，但崩的是 guest |
+| L2 `l2.errno` | 每个调用的 errno 对不对 | **能** | 这就是 `tools/linux_crosscheck.py` 做的事：把发现自己的 `.prog` 在参考内核上重放，比较三个答案（模型 / guest / 内核） |
+| L3 `l3.preserved` / `l3.content` | 挂载前后目录树和内容一致吗 | 间接 | 判据是 guest 自己两端的快照之间的差，参考内核不参与；但它依赖的模型侧写回可以由参考内核校准 |
+| L3 `l3.readback` | 写进去的内容和模型说的一样吗 | 间接 | 期望值来自模型的写账本，模型的写账本要由参考内核校准 |
+| L3 `l3.integrity` | 挂载后的目录树和模型的树一样吗 | 间接 | 同上：树的期望值来自模型 |
+| L3 `l3.integrity`（影子树） | 模型和 guest 分叉之后，guest 自己的树自洽吗 | 否 | 分叉之后的树是 guest 的事实，没有第二个来源可比 |
+| L3 `l3.privilege` / `l3.read-privilege` | 有没有越权读写 | **能** | 「这个 uid 能不能读这个文件」正是参考内核的权限检查；但判据要换成「参考内核的答案和模型一致吗」，因为 guest 的越权本身已经由 L3 抓到 |
+| L3 `l3.inode-accounting` | 每个路径都能落到一个 inode 上吗 | 否 | 判据是 guest 镜像的字节事实，只有 guest 的镜像有 |
+| L3 `l3.metadata` | 两份 listing 的元数据一致吗 | 否 | 同上，两份 listing 都来自 guest |
+| L3 `l3.read-consistency` | 同一文件同一段，O_DIRECT 与普通读一致吗 | 否 | 两边都是 guest 自己的 digest，不需要期望值 |
+| L4 `l4.leak` | superblock 和位图对得上吗 | 否 | 判据是 guest 镜像的字节事实 |
+| L5 `l5.crash-consistency` | 掉电后的状态合法吗 | 否 | 需要 guest 的掉电快照和模型的期望树 |
+
+所以差分这一块真正能覆盖的是 **L2（逐调用 errno）** 和 **L3 里的权限两项**。其余各层的期望值都来自模型或者 guest 自己的字节，参考内核只能通过校准模型来间接帮忙。
+
 当前 `parse_sx()` 按 syscall 序号扫描一轮的整段串口，较晚的匹配可以覆盖较早的
 记录。`parse_ls()` 在缺少起始标记时返回空清单，也可以解析缺少结束标记的尾部。
 解释基于这些记录的发现时，需要核对执行区段和清单的完整性。
 [解析实现](../oracle/oracle.py)
+
+**轮后镜像必须真的是这一轮产生的。** 轮后镜像是「程序跑完以后文件系统留下的样子」的证据，但它只在程序跑完、且 guest 的轮后重挂成功时才是那么回事：guest 死了、挂死了、或者重挂失败，磁盘上的文件是上一轮留下的字节；导出那一路在尝试之前会先把文件删掉，所以导出失败时那里什么都没有。把这样的文件当成「这个程序之后的状态」交给 oracle，就是拿程序去比一个它从没见过的文件系统，于是检查把这个差别报成 kernel 的 bug。
+
+guest 自己说这一轮有没有完成：`[FDONE]` 在重挂和列目录都成功之后才打印。没有它的轮次没有轮后证据，需要轮后证据的检查保持沉默。引擎那边对应的是 `SnapshotExec::fresh_post_image()`：导出失败、超时、guest 死掉，都返回 `None`，而不是留着一个路径让 oracle 去读。
+
+**引擎指名的镜像读不出来时，不再拿种子镜像顶上。** 种子镜像是另一个文件系统；拿它当模型树，模型的期望就是关于一棵 guest 从没挂载过的树。所以读不出来就把严格比对关掉（`strict_image = False`），让这一轮不去做那种比较，而不是换一个镜像继续比。
+
+## 模型布局
+
+L2 的判据全在 `oracle/model/`，按职责分文件，`__init__.py` 只做对外导出：
+
+| 文件 | 内容 |
+|---|---|
+| `errors.py` | errno 常量、AT_*/RENAME_* 标志、模型强制的上限 |
+| `xattr_rules.py` | xattr 名字合法性与值长度 |
+| `paths.py` | `norm` / `canon`：路径名的唯一解释处 |
+| `perms.py` | POSIX 权限位与 sticky 判定 |
+| `tree.py` | `Tree`、`Fd` |
+| `state.py` | `Replay`、`CrashState`、dirfd 故障 |
+| `image.py` | ext2 镜像 → `Tree`，以及参数适配 |
+| `shadow.py` | 分歧后用内核自己的回答重建树 |
+| `syscalls/` | 按系统调用族拆分的处理器（namespace / fd / io / meta / xattr / watch / mount / cred / sync / legacy），`SysReplay` 由这些 mixin 组装 |
+| `syscalls/base.py` | 描述符表、参数强制、路径解析、回放驱动 |
+
+拆分是纯搬移：测试在拆分前后一致通过；处理器仍由 `getattr(self, "sc_"+name)` 派发，因此能力检测改为 `hasattr`（处理器分布在 mixin 里）。
 
 engine（Rust）也报同一张表。`engine/oracle_bridge.py` 的信封里现在带 `oracles` 数组，
 `engine/src/oracle.rs` 解析它并在运行结束时打印：
@@ -113,6 +161,36 @@ L2 报出去的每一条 divergence 都是「模型说 X，guest 说 Y」。如�
 非 root 用户合法读取非 root 属主的 `0644` 文件报为候选。仅凭 `privread:` 签名
 无法确认越权。[权限检查](../oracle/checks/l3_privilege.py)
 
+模型在 `stop_at` 之后与内核不同步时，树比较改用影子重放（`shadow_tree`）。影子也解释不了程序时，比较保持沉默。
+
+崩溃或挂死的一轮跳过全部模型侧检查。
+
+**程序提到过的路径。** 「内核视图保持」和这一层的 `l3.metadata` 都要排除程序自己动过的路径：程序明确改过 mode/uid/gid 的路径，元数据变了是预期内的，不是 kernel 的问题。判定「程序提到过」不只看路径名 —— **描述符也算**。`fchmod`、`fchown`、`fsetxattr` 的目标是描述符，而描述符指向的就是那个 inode，和路径说的是同一件事。以前只认路径名，于是「openat 一个文件再 fchmod 它」看起来像程序从没碰过这个路径，oracle 把程序自己造成的改动当成无法解释的改动报了回来（实测 30 轮跑里 14 个唯一发现有 9 个是 `l3.metadata`）。现在描述符经 fd 表解析成路径，fd 表里的编号来自 trace 自己的返回值（是 kernel 的事实，不是模型的猜测）。
+
+解析是**严格**的：描述符必须真的落在 fd 表里。查不到就不豁免任何路径 —— 豁免一条程序没碰过的路径，正是这个 oracle 要避免的假阳性。只有**成功**的调用才算改过（`errno == 0`）；失败的 `fchmod` 没有改任何东西，不豁免。描述符在调用之前已经 `close` 掉的，也不豁免。
+
+**文件长度的容差随期望值走。** `l3.integrity` 比较文件大小时以前一律用 512 字节的容差（一个块）。那个容差是为模型**只能估算**的长度准备的 —— 从种子镜像继承来的长度，或者来自一次模型算不出长度的传输。但它被用在了**每一个**文件上，包括模型确切知道长度的那些：`truncate`/`ftruncate` 到一个明确的长度，`write`/`pwrite` 写一个已知缓冲区到一个已知偏移。对这些，期望值是精确的，100 字节的差就是一个真的落盘 bug，oracle 却一直看不见 —— 旧注释写的「anything larger hides a wrong-length write」说的正好是反的。
+
+现在容差跟着期望值一起走：树节点自带它自己的长度该有多松（`size_tol`），由模型的 syscall 处理器设置。`truncate` 明确说出长度，期望精确，比对也就是精确的（`size_tol = 0`）；`write`/`pwrite` 说出范围，期望近乎精确，留 1 字节给短写；从镜像继承来的长度是估算，保留一个块（512）。
+
+### umount 失败本身（`l3.unmount`，键 `umount:<errno 文本>`）
+
+init 脚本在列目录前会 `sync`、`umount`、重新 `mount`。umount 失败时，字节证据是提前拍下的快照，所以 `l3.inode-accounting`、`l3.integrity`（树比较）和 `l4.leak` 都对这个信号关门（`Round.umount_failed`）。但「内核没能卸载它刚刚还在服务的文件系统」是这一轮自己的事实，关门不等于不存在——以前整轮就因此被报成 clean（实测：`setxattr` × 4064B × 3 的程序，guest 三次调用都返回 0，console 上两次 `umount: can't unmount /mnt: No space left on device`，findings 为 0）。
+
+`l3.unmount` 独立于上面那些 gate 上报：console 上出现 `umount: can't unmount /mnt: <errno>`（或 `umount: /mnt: <errno>`）就产出一条 finding，去重键取**失败原因的原文**（`umount:No space left on device`、`umount:Device or resource busy`…），同一原因聚成一条，不同原因分开。证据只有 console 这一份，镜像是拍早了的快照，佐证不了也反驳不了它。
+[umount 检查](../oracle/checks/l3_unmount.py)
+
+### O_DIRECT 与普通读一致（`l3.read-consistency`，键 `readdirect:…`）
+
+同一文件、同一偏移、同一字节数，经 O_DIRECT 打开的描述符和普通描述符读回来的字节必须一样。两边都是 guest 自己的 digest（执行器对每次读的前 `min(ret,256)` 字节做 md5），所以这个检查**不需要知道"正确字节是什么"**，也就不需要模型——它是 exFAT（`MODEL=False`）下唯一能说话的内容检查。
+
+来源是上游 `f540f1254` 的实测：exFAT 驱动把 O_DIRECT 块的物理地址算成 `cluster_id * cluster_size` 而不是 `cluster_to_off(cluster_id)`，同一文件的第一页普通读是 `b04b206b..`、O_DIRECT 读是 `348a9791..`，后者精确等于按错误磁盘偏移读出的内容。没有 exFAT 模型时，没有任何 oracle 能报这条。
+
+只比较**覆盖窗口完全相同**的读：digest 是对整个窗口做的，不能截短，所以一次短读和一次长读不是同一个声明，不比。只有 `read`/`pread64` 参与（执行器只给它们做 digest）。打开方式（是否带 `O_DIRECT`）从产生该描述符的 `openat` 的 flags 参数还原，trace 不记录 flags。
+
+只有两次读**看到的是同一批字节**时才比较：程序在两次读之间写过文件，两次 digest 不同是因为文件变了，不是内核给了不同的字节。
+[O_DIRECT 一致性检查](../oracle/checks/l3_readdirect.py)
+
 ## L4 磁盘资源泄漏
 
 L4 在启用 `strict_image`、两份镜像可用且未识别到超时、崩溃或卸载失败时运行。
@@ -140,3 +218,15 @@ Rust bridge 当前向引擎返回带版本的发现列表。
 继承 [`Oracle`](../oracle/base.py)，声明 `name`、`layer`、`kind` 与
 `gate`，在 `applies()` 中检查证据，在 `check()` 中返回发现，然后登记到
 注册表。以现有 [检查模块](../oracle/checks/)和[回归测试](../tests/)为参考。
+
+`check()` 保证同一个去重键只出现一次，重复即抛 `AssertionError`。各层的键前缀互不重叠（有测试钉住这一点）：
+
+| 层 | 键 |
+|---|---|
+| L1 | `crash:<文件>:<类别>`、`crash:fault:<类别>`、`hang:timeout` |
+| L2 | `<syscall>:<期望>:<实际>` |
+| L3 | `preserved:…`、`content:…`、`readback:…`、`integrity:…`、`inode:…`、`metadata:…`、`priv:…`、`privread:…`、`umount:<errno 文本>`、`readdirect:…` |
+| L4 | `leak-sb:…`、`leak-bmp:…` |
+| L5 | `crashcase:<类别>:<路径>` |
+
+内容导出的键在 `…` 处放消息集合的 SHA1 前 12 位——不能用 Python 的 `hash()`，它按进程随机化，而桥接层每个 exec 起一个新的 `python3`，两次内容相同的发现会得到无关的键。

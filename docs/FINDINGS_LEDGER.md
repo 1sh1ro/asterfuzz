@@ -1123,10 +1123,45 @@ repository as it stands.
 directory chain `unwrap()` panic plus dirty-cluster flush panic; `exFAT`
 `DataLength` truncation and `O_DIRECT` offset misalignment. The kernel does
 implement exFAT (`fs/fs_impls/exfat` exists), so these are not fabrications.
-But this harness cannot reach any of it: the image mutator only builds ext2,
-the symbolic model has no exFAT handler, and no exFAT pattern appears in the
-operator domain map. Three of the claimed five family-3 items and two of the
-claimed eleven family-1 items sit here.
+
+The reachability claim below was written before `oracle/fs/exfat/` existed
+and is out of date; the corrected state is:
+
+* The image mutator does build exFAT (`--fs exfat`): boot-region pokes with
+  the checksum repaired, live-structure pokes aimed via `live_targets()`
+  (root/chain self-loop, directory first-cluster-zero, regular-file
+  first-cluster-one, valid-size mismatch), havoc restricted to
+  FAT/directory/bitmap ranges, splice, and a `usable()` mount gate. Entry
+  pokes recompute the directory-entry checksum so the kernel reads the
+  malformed structure rather than rejecting the entry set first.
+* Measured on upstream `f540f1254` (2026-11-29) with a real QEMU boot: a
+  root FAT self-loop hangs mount and is reported by L1 as `hang:timeout`;
+  a regular file with `start_cluster=1` reads successfully on this release
+  build (the debug overflow panic from #3803 is not enabled); a zero-cluster
+  directory becomes unreadable (its children disappear); `O_DIRECT` still computes
+  the physical address as
+  `cluster_id * cluster_size`, returning bytes from the wrong disk offset;
+  and a valid size larger than the allocated chain returns `EINVAL` on the
+  first read past the chain.
+* A separate current-kernel defect blocks ordinary `mkfs.exfat` fixtures:
+  the driver computes the stream name hash from the original case even
+  though the on-disk hash covers the uppercase name. Every lowercase entry
+  fails `dentry.rs:402` (`name hash mismatched`), and `visit_sub_inodes`
+  silently truncates the listing at the first failure. The same volume with
+  uppercase names and repaired hashes lists and reads normally. This is not
+  one of the three historical exFAT items, and no oracle reports it.
+* `O_DIRECT` is now judged without a model: `l3.read-consistency` compares
+  the executor's digests of the same (path, offset, length) read buffered
+  and through O_DIRECT, and reports the exFAT physical-address divergence
+  above as `readdirect:…`. `DataLength` is still unjudged: it surfaces as an
+  `EINVAL` the model would have to predict, and there is no exFAT symbolic
+  model (`MODEL = False`), so L2 stays silent.
+* No exFAT pattern appears in the operator domain map, so the program
+  dimension carries no exFAT-specific knowledge (the syscall vocabulary is
+  format-neutral and does run).
+
+Three of the claimed five family-3 items and two of the claimed eleven
+family-1 items sit here.
 
 **SMP deadlock** — `-smp 2` rename/dir-traversal lock inversion. Every
 execution in this harness is single-threaded and single-CPU.
