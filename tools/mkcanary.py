@@ -420,6 +420,72 @@ def program_cases():
     c.at("unlinkat", "d3/s2", 0)                      # want 0
     out.append(c)
 
+    # c30: the other half of the setxattr name-vs-size order.
+    #
+    # p03 pins the name-vs-path order. This pins the name-vs-size order,
+    # which is the one that shows up in a campaign: an unprefixed name on
+    # an *existing* path, with a value length past the limit.
+    #
+    # Linux checks the size before the name, so it answers E2BIG (7). The
+    # guest parses the name first and answers EOPNOTSUPP (95) -- the name
+    # wins over the size. Measured on Linux 5.15 with the same call:
+    # errno 7.
+    c = Case("c30-setxattr-name-before-size", "program", "xattr",
+             "setxattr judges the name before the size on an existing path")
+    bad = c.prog.new_str("noDotName")
+    vi = c.prog.new_str("bar")
+    c.call("setxattr", [V(c.p("d1/a_rw")), V(bad), V(vi), L(4194304), L(0)])
+    out.append(c)
+
+    # c31: the xattr *list* has a size cap in Asterinas and none in Linux.
+    #
+    # The guest's XATTR_LIST_MAX_LEN is 65536, so a list_len above that
+    # answers E2BIG (7) before the list is even built. Linux has no such
+    # cap: the same call succeeds and returns the list.
+    #
+    # Measured on Linux 5.15 with list_len = 2^64-2: the call returns the
+    # list. Measured on the guest: errno 7.
+    c = Case("c31-listxattr-list-too-long", "program", "xattr",
+             "listxattr caps the list size; Linux has no cap")
+    name = c.prog.new_str("user.foo")
+    val = c.prog.new_str("bar")
+    c.call("setxattr", [V(c.p("d1/a_rw")), V(name), V(val), L(3), L(0)])
+    c.call("listxattr", [V(c.p("d1/a_rw")), V(c.buf()), L(0xFFFFFFFFFFFFFFFE)])
+    out.append(c)
+
+    # c32: a uid above the signed 32-bit range.
+    #
+    # Linux truncates the uid argument to a u32 and takes 0xfffffffb as an
+    # ordinary uid -- 4294967291. Asterinas reads the argument as an i32
+    # and answers EINVAL for anything negative that is not the -1
+    # sentinel, so it rejects the very id Linux accepts.
+    #
+    # Measured on Linux 5.15, as root: chown(f, 0xfffffffb, -1) succeeds
+    # and leaves the file owned by uid 4294967291.
+    # Measured on the guest: errno 22.
+    c = Case("c32-chown-uid-above-i32", "program", "permission",
+             "chown takes a u32 on Linux and an i32 on Asterinas")
+    c.at("chown", "d1/a_rw", 0xFFFFFFFB, 0xFFFFFFFF, dirfd=False)
+    out.append(c)
+
+    # c33: fallocate on the console.
+    #
+    # The console is a character device, and a character device answers
+    # ENODEV. The mode word is checked before the object type, so the
+    # modes the filesystem does not support answer EOPNOTSUPP (95)
+    # first.
+    #
+    # Measured on the guest: mode 0 -> 19, mode 1 -> 19, mode 2 -> 95,
+    # mode 3 -> 19.
+    # Measured on Linux 5.15, on a terminal: mode 0 -> 19, mode 2 -> 95.
+    #
+    # The two kernels agree, so this is not a divergence: the case is
+    # here to keep the model's answer pinned.
+    c = Case("c33-fallocate-console", "program", "fallocate",
+             "fallocate on the console is ENODEV")
+    c.call("fallocate", [Arg.lit(2), Arg.lit(0), Arg.lit(0), Arg.lit(4096)])
+    out.append(c)
+
     # P10: the audited upstream #3866, one struct field away from the seed.
     # The ext2 core answers ESTALE for a deleted root inode; the VFS
     # adapter's infallible root_inode() unwrap() turns that into a panic
@@ -713,13 +779,56 @@ def main():
                 o = old_by.get(r["id"])
                 if o is None:
                     drift.append("new case %s" % r["id"])
-                elif o.get("sha256") != r["sha256"] or \
+                    continue
+                if o.get("sha256") != r["sha256"] or \
                         o.get("ops") != r["ops"]:
                     drift.append("%s changed (%s -> %s)"
                                  % (r["id"], o.get("sha256"), r["sha256"]))
+                    continue
+                # The image cases never get a sha256 unless --write-images
+                # was passed, so for them the recipe is the only thing that
+                # says what the case does -- and it was not compared at
+                # all. Changing a probe's recipe (the entry size it puts in
+                # the partition table, say) left the case doing something
+                # else while the manifest still described the old thing,
+                # and `known-divergences.json` still claimed it reproduced
+                # its divergence.
+                if o.get("image_recipe") != r.get("image_recipe"):
+                    drift.append("%s image recipe changed" % r["id"])
+                    continue
+                # The committed .prog file itself is the case. The manifest
+                # records the hash of the blob the generator produced, but
+                # the file on disk is what canary.py actually runs, and
+                # nothing compared the two: editing a committed .prog (or
+                # corrupting it in a commit) passed this check while the
+                # baseline described a different program. The check is
+                # "is the committed canary reproducible", so it has to read
+                # the committed canary.
+                if r["kind"] == "program":
+                    path = os.path.join(args.out, "cases", r["id"] + ".prog")
+                    if not os.path.exists(path):
+                        drift.append("%s: committed .prog is missing" % r["id"])
+                        continue
+                    with open(path, "rb") as f:
+                        disk = f.read()
+                    if hashlib.sha256(disk).hexdigest()[:16] != r["sha256"]:
+                        drift.append("%s: committed .prog does not match the "
+                                     "manifest" % r["id"])
             for cid in old_by:
                 if cid not in ids:
                     drift.append("case %s was deleted" % cid)
+            # The seed the canary was built against is part of the
+            # baseline. Without a --seed there is nothing to compare it
+            # against, so the check says so instead of passing silently.
+            if args.seed:
+                old_seed = old.get("seed_sha256")
+                new_seed = doc["seed_sha256"]
+                if old_seed != new_seed:
+                    drift.append("seed image changed (%s -> %s)"
+                                 % (old_seed, new_seed))
+            elif old.get("seed_sha256") is not None:
+                drift.append("the canary was built against a seed image, but "
+                             "this check did not get one (--seed)")
         else:
             drift.append("manifest.json does not exist yet")
         if drift:

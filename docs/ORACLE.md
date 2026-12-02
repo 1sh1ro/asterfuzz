@@ -121,11 +121,32 @@ oracle 的 name / layer / gate。
 - `--oracle-trace` 每轮打印启用了哪些、哪些被 gate；
 - `cov_curve.csv` 追加 `oracles` 列（本轮的 applied/total）。
 
+engine（Rust）也报同一张表。`engine/oracle_bridge.py` 的信封里现在带 `oracles` 数组，
+`engine/src/oracle.rs` 解析它并在运行结束时打印：
+
+```
+[afl] oracle status over 42 round(s):
+[afl]   l1.crash             L1  applied  rounds 42   findings 0    gate: always
+[afl]   l4.leak              L4  applied  rounds 42   findings 0    gate: boot finished + strict image + both images
+[afl]   l5.crash-consistency L5  INACTIVE rounds 42   findings 0    gate: power cut + strict image + model
+```
+
+engine 的这张表覆盖**整个**运行（baseline、seed pass、mutation loop），
+不只是 mutation loop——以前只有 mutation loop 被统计，预算全花在 seed pass 上的 campaign 一张表都没有。
+没有这张表时，engine 只能说「没有发现」，而「oracle 跑了但没发现」和「oracle 根本没跑」在日志里长得一样。
+
 ## L1 崩溃与挂死
 
 `l1.crash` 在 console 里找 `PANIC_SIGNS` 之一，再找 `FAULT_PATTERNS`（CPU 异常）。
 
 签名由 `panic_signature()` 生成：**文件 + 错误类别**（`divide-by-zero`、`unwrap-none`、`index-oob` 等），丢弃行号。上游把 `parse_gpt` 往下挪几行而不修任何 bug，按行号的基线就会把每个用例同时报成新增和消失。行号仍作为 `panic_at` 记录在结果里，供人查看。
+
+错误类别由 `panic_kind()` 从 panic 消息本身判定。**unwrap 的错误值是类别的一部分**：
+`called `Result::unwrap()` on an `Err` value: InvalidArgs` 和 `... : BadFd` 是两个不同的 bug，
+旧签名在第一个冒号处截断，把它们并成了一个。
+
+`tools/canary.py` 现在复用 `oracle.checks.l1_crash.panic_kind`，
+不再自带一份分类表——两份表迟早会分叉，而分叉的两份表给出的基线无法比较。
 
 签名按产生者分组；Linux 专属的写法没有对应生产者，已删除：
 

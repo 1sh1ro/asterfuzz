@@ -70,7 +70,7 @@
 265	linkat	cpcpt	-100,-100	AT_FLAGS_NO_RM:1d00	0
 266	symlinkat	pDp			
 267	readlinkat	Dpbi			
-268	fchmodat	Dpit		AT_FLAGS_NO_RM:1d00	0
+268	fchmodat	Dpi			
 269	faccessat	Dpt		ACCESS_MODE:7	E
 280	utimensat	Dpbt		UTIME_FLAGS:1100	0
 285	fallocate	ftii		FALLOC_MODE:5f	0

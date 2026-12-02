@@ -71,6 +71,14 @@ fn load_seeds(dir: &str) -> Vec<SysInput> {
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
+    // The clock starts here, at the very top of the run, before the
+    // baseline phase and the seed pass. It used to start after the seed
+    // pass, so `wall_s` measured only the mutation phase: a run that spent
+    // all 217s in the seed pass reported `wall_s=0.0` and 42886 exec/s,
+    // which reads like a spectacularly fast campaign that did nothing.
+    // The budget is a promise about the whole run, so the clock has to
+    // cover the whole run.
+    let t0 = Instant::now();
     let arg = |k: &str, d: &str| -> String {
         a.iter()
             .position(|x| x == k)
@@ -93,8 +101,13 @@ fn main() {
     } else {
         60
     };
+    // The deadline is measured from the same instant as `wall_s`, so the
+    // budget and the reported duration are the same quantity. Otherwise
+    // the run stops at `budget` seconds from the deadline's own origin and
+    // then reports a different (shorter) `wall_s`, and the two numbers
+    // cannot be compared.
     let deadline = if time_budget > 0 {
-        Some(Instant::now() + std::time::Duration::from_secs(time_budget))
+        Some(t0 + std::time::Duration::from_secs(time_budget))
     } else {
         None
     };
@@ -292,12 +305,42 @@ fn main() {
     // image it actually read, which is the check that would have caught it.
     if let Some(p) = a.iter().position(|x| x == "-seedimg").and_then(|i| a.get(i + 1)) {
         exec.cfg.seed_image = std::path::PathBuf::from(p);
-        eprintln!("[afl] seed image: {}", exec.cfg.seed_image.display());
     }
+    // The ISO is printed for the same reason the seed image is: it is the
+    // one thing most likely to be silently wrong, and the symptom is a run
+    // that measured a kernel other than the one it was pointed at. The
+    // engine used to read `ASTERFUZZ_ISO` from nowhere, so a run pointed at
+    // one ISO booted `<workdir>/asterfuzz.iso` and said nothing.
+    eprintln!("[afl] seed image: {}", exec.cfg.seed_image.display());
+    eprintln!("[afl] guest ISO: {}", exec.cfg.iso.display());
     let mut oracle = Oracle::new(&oracle_script, &out_dir);
     oracle.set_post_image(Some(exec.cfg.target_image.clone()));
     let mut dedup = Dedup::default();
     let mut all_findings: Vec<Finding> = Vec::new();
+
+    // The divergences already on record. `canary/known-divergences.json`
+    // lists the signatures where Asterinas answers differently from Linux;
+    // they are real, and they are also *known*, so reporting them as fresh
+    // findings on every run says nothing except that the fuzzer ran. They
+    // are counted separately so the run still reports them.
+    let baseline_path = repo_root
+        .join("canary")
+        .join("known-divergences.json");
+    let baseline = oracle::Baseline::load(&baseline_path);
+    if baseline.entries > 0 {
+        eprintln!(
+            "[afl] known divergences on record: {} (from {})",
+            baseline.entries,
+            baseline_path.display()
+        );
+    } else {
+        eprintln!(
+            "[afl] WARNING: no known-divergence baseline at {}; \
+             every known divergence will be reported as a new finding",
+            baseline_path.display()
+        );
+    }
+    let mut known_findings: Vec<Finding> = Vec::new();
 
     // The image dimension, settled first and then frozen.
     //
@@ -519,6 +562,13 @@ fn main() {
     // Rounds whose guest died during the auto-baseline phase. That phase
     // runs before the seed pass, so its deaths are counted nowhere else.
     let mut baseline_deaths = 0u64;
+    // A hang is not a death: the guest is stuck rather than gone, and the
+    // executor recovers it. Counted over the whole run -- the baseline and
+    // seed phases hang too (a FIFO the guest never drains, a model that
+    // predicted the wrong blocking call), and a report that said `hangs=0`
+    // while the seed pass had hung three times was describing a different
+    // run than the one that happened.
+    let mut hangs = 0u64;
 
     // Coverage filtering, both optional and both off by default so a run with
     // neither behaves exactly as before.
@@ -680,6 +730,18 @@ fn main() {
                 // counted in `baseline_deaths` above, so that the report can
                 // account for every recovery.
                 for fx in &targets {
+                    // The baseline phase is part of the run, so the budget
+                    // covers it too.
+                    if let Some(d) = deadline {
+                        if Instant::now() >= d {
+                            eprintln!(
+                                "[afl] time budget {}s reached during the \
+                                 baseline phase, stopping",
+                                time_budget
+                            );
+                            break;
+                        }
+                    }
                     let empty = SysInput::new(prog::Prog::default());
                     let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &empty, *fx) {
                         Ok(r) => r,
@@ -702,6 +764,10 @@ fn main() {
                         // this fixture's contribution, so it is said out loud.
                         baseline_deaths += 1;
                         eprintln!("[afl] baseline boot for fixture {fx}: the guest died");
+                    }
+                    if r.timed_out {
+                        hangs += 1;
+                        eprintln!("[afl] baseline boot for fixture {fx}: the guest hung");
                     }
                     if let Some(blob) = &r.minicov_blob {
                         let (fns, feats, t, _) = parse_profraw_features(
@@ -904,6 +970,23 @@ fn run_round(
     // clean run and must say so.
     let mut seed_deaths = 0u64;
     for (si, s) in seeds.into_iter().enumerate() {
+        // The budget covers the whole run, and the seed pass is part of it.
+        // The deadline used to be checked only inside the mutation loop, so
+        // a run with 33 seeds spent the whole seed pass before the clock was
+        // consulted at all: `-t 5` ran for 217s and stopped "after 0 boots",
+        // and `-t 600` overshot by the seed pass's 215s. The overshoot is
+        // unbounded -- it grows with the number of seeds -- and a budget
+        // that can be overrun by 43x is not a budget.
+        if let Some(d) = deadline {
+            if Instant::now() >= d {
+                eprintln!(
+                    "[afl] time budget {}s reached during the seed pass, after \
+                     {} seed(s), stopping",
+                    time_budget, si
+                );
+                break;
+            }
+        }
         // The seed pass runs against the pristine image unless the run
         // pins a fixture, so the fixture index is 0 or the pinned one.
         let seed_fixture = force_fixture.unwrap_or(0);
@@ -930,6 +1013,10 @@ fn run_round(
             // pass is not silently reported as a clean run.
             seed_deaths += 1;
             eprintln!("[afl] seed{si}: the guest died during the round");
+        }
+        if r.timed_out {
+            hangs += 1;
+            eprintln!("[afl] seed{si}: the guest hung during the round");
         }
         // The previous seed's coverage was parsed on a background thread
         // while this seed's guest ran, so it is ready now.
@@ -982,8 +1069,32 @@ fn run_round(
         // seed's console overwrite the previous one's, after which no claim
         // about an individual seed can be checked against what it printed.
         let tag = format!("seed{si}");
-        match oracle.check(&s, &r.console, &tag, r.timed_out, r.dur, None, false) {
-            Ok(_) => oracle_failures = 0,
+        // The seed's findings are recorded, not dropped. They used to be
+        // thrown away here (`Ok(_) => ...`), and the seeds are never re-run
+        // -- the mutation loop registers every seed's key up front, so an
+        // input with that key is skipped -- so the loss was permanent. The
+        // seeds are also the only inputs a human wrote, which makes them
+        // the likeliest to trip a real bug.
+        //
+        // The image is passed too. It used to be `None`, which made the
+        // bridge fall back to the pristine seed tree with `strict_image`
+        // off: the errno matrix -- the layer that carries this run --
+        // needs a model and a strict image, so the seed pass could not
+        // report a single errno divergence.
+        match oracle.check(
+            &s,
+            &r.console,
+            &tag,
+            r.timed_out,
+            r.dur,
+            Some(&fixtures[seed_fixture]),
+            seed_fixture != 0,
+        ) {
+            Ok(fs) => {
+                oracle_failures = 0;
+                record_findings(&mut dedup, &mut all_findings, &mut known_findings,
+                                &baseline, &out_dir, &fs, &s, &tag);
+            }
             Err(e) => {
                 oracle_failures += 1;
                 eprintln!(
@@ -1046,6 +1157,15 @@ fn run_round(
         }
     }
     if pool.is_empty() {
+        if deadline.map(|d| Instant::now() >= d).unwrap_or(false) {
+            // The budget ran out before the first seed was booted. That is
+            // not a broken corpus; it is a run that had no time to start.
+            eprintln!(
+                "[afl] time budget {}s reached before any seed was booted",
+                time_budget
+            );
+            return;
+        }
         eprintln!("[afl] FATAL: nothing to mutate");
         std::process::exit(2);
     }
@@ -1058,8 +1178,9 @@ fn run_round(
         }
     );
 
-    let t0 = Instant::now();
-    let mut hangs = 0u64;
+    // Deaths in the mutation loop, counted separately from the baseline and
+    // seed phases so that the three add up to the executor's total.
+    let mut loop_deaths = 0u64;
     // Rounds whose guest died are counted by the executor, which sees every
     // phase of the run: the baseline phase, the seed pass and the mutation
     // loop. A death is not a hang: the guest is gone rather than stuck, and
@@ -1278,6 +1399,7 @@ fn run_round(
             // The next round recovers it by relaunching QEMU with
             // `-loadvm`, so the campaign goes on.
             eprintln!("[afl] it{i}: the guest died during the round");
+            loop_deaths += 1;
         }
         // The coverage of this round is parsed on a background thread while
         // the next round's guest works; the bookkeeping that depends on it
@@ -1328,26 +1450,8 @@ fn run_round(
                 Vec::new()
             }
         };
-        let mut novel = 0usize;
-        for f in &fs {
-            if dedup.add(f) {
-                novel += 1;
-                eprintln!("[afl] FINDING {} :: {}", f.dedup, f.detail);
-            }
-            all_findings.push(f.clone());
-        }
-        if !fs.is_empty() {
-            // Keep the exact input next to the finding.  A Finding carries a
-            // signature and a sentence, and neither says which bytes produced
-            // it: without this file the only way back is to re-run the whole
-            // run and hope.
-            let _ = oracle::write_json(&std::path::Path::new(&out_dir).join("findings.json"), &all_findings);
-            let _ = inp.to_file(std::path::Path::new(&out_dir).join(format!(
-                "{}_{}.prog",
-                dedup.distinct(),
-                inp.prog.syscalls.len()
-            )));
-        }
+        let novel = record_findings(&mut dedup, &mut all_findings, &mut known_findings,
+                                   &baseline, &out_dir, &fs, &inp, &tag);
 
         // The keep rule is applied one round later, when this round's
         // coverage has been parsed. What is decided here is only the
@@ -1492,13 +1596,14 @@ fn run_round(
         // constant. Features are the keep rule's unit (bucketed counters);
         // functions are reported because every earlier number is one.
         eprintln!(
-            "\n[afl] done: boots={} corpus={} distinct_findings={} functions_covered={} \
+            "\n[afl] done: boots={} corpus={} distinct_findings={} known_divergences={} functions_covered={} \
              fuzzer_added={} features_covered={} fuzzer_added_features={} filtered_total={} \
-             baseline={} baseline_features={} coverage_dumps={}/{} hangs={} deaths={} seed_deaths={} baseline_deaths={} recoveries={} \
+             baseline={} baseline_features={} coverage_dumps={}/{} hangs={} deaths={} seed_deaths={} baseline_deaths={} loop_deaths={} recoveries={} \
              wall_s={:.1} exec_per_s={:.2} fuzzer_added_features_per_s={:.1}",
             exec.boots,
             corpus,
             dedup.distinct(),
+            known_findings.len(),
             seen_functions.len(),
             seen_functions.len().saturating_sub(baseline_functions),
             seen_features.len(),
@@ -1512,11 +1617,13 @@ fn run_round(
             exec.guest_deaths,
             seed_deaths,
             baseline_deaths,
+            loop_deaths,
             exec.guest_recoveries,
             wall_s,
             exec_per_s,
             fuzzer_added_features_per_s,
         );
+
         // A run that produced no coverage at all must not report a coverage
         // figure as if it meant something. Exiting non-zero makes it
         // impossible for a caller -- or a person reading a log -- to mistake
@@ -1531,12 +1638,22 @@ fn run_round(
         }
     } else {
         eprintln!(
-            "\n[afl] done: boots={} corpus={} distinct_findings={} (BLIND: no coverage collected)",
+            "\n[afl] done: boots={} corpus={} distinct_findings={} known_divergences={} \
+             (BLIND: no coverage collected)",
             exec.boots,
             corpus,
-            dedup.distinct()
+            dedup.distinct(),
+            known_findings.len()
         );
     }
+
+    // The per-oracle scoreboard: which oracles ran, which were gated off,
+    // and which of them found something. Without it "no findings" is
+    // ambiguous -- it does not say whether the oracles looked at all.
+    //
+    // Printed outside the coverage branch because it is about the oracle,
+    // not about coverage: a blind run has oracles too.
+    oracle::print_oracle_scoreboard(&oracle.status_tally);
 
     // What the shared corpus did for this worker. Reported per worker so
     // the exchange is visible: a worker that published nothing is not
@@ -2363,6 +2480,101 @@ fn write_queue_entry(
     let _ = std::fs::write(queue_dir.join(format!("{tag}.feats")), format!("{body}\n"));
 }
 
+/// Record the findings of one round: log the ones that are new to this run,
+/// keep them all in `findings.json`, and save the exact input that produced
+/// them next to the report.
+///
+/// The seed pass and the mutation loop both go through here. They used to
+/// have their own handling, and the seed pass's version threw the findings
+/// away (`Ok(_) => ...`): the seeds are the only inputs the campaign runs
+/// that a human wrote, so they are the likeliest to trip a real bug, and the
+/// results went nowhere. The seeds are also never re-run -- the mutation
+/// loop registers every seed's key up front, so an input with that key is
+/// skipped -- which made the loss permanent rather than merely delayed.
+///
+/// The input file is named after the finding's dedup key, not after the
+/// number of distinct findings so far. The old name was
+/// `{distinct}_{ops}.prog`, so rediscovering the same finding overwrote the
+/// input of its first sighting with the input of a later one: the file was
+/// supposed to be "the exact input that produced this finding" and was
+/// instead "the most recent input that produced it".
+fn record_findings(
+    dedup: &mut oracle::Dedup,
+    all_findings: &mut Vec<oracle::Finding>,
+    known_findings: &mut Vec<oracle::Finding>,
+    baseline: &oracle::Baseline,
+    out_dir: &str,
+    fs: &[oracle::Finding],
+    input: &SysInput,
+    tag: &str,
+) -> usize {
+    let mut novel = 0usize;
+    for f in fs {
+        if baseline.is_known(f) {
+            // Already on record: a real divergence from Linux, and also a
+            // known one. It is kept, but it is not announced as a new
+            // finding and it does not count towards the distinct total.
+            //
+            // One entry per signature, like the new findings: pushing every
+            // occurrence made the file grow with rounds rather than with
+            // distinct divergences, and made `known_divergences=` report how
+            // many times a known divergence was seen rather than how many
+            // there are.
+            if !known_findings.iter().any(|k| k.dedup == f.dedup) {
+                known_findings.push(f.clone());
+            }
+            continue;
+        }
+        if dedup.add(f) {
+            novel += 1;
+            eprintln!("[afl] FINDING {} :: {}", f.dedup, f.detail);
+            // Only the findings this run has not recorded yet are kept.
+            // Pushing every occurrence made `findings.json` grow with
+            // rounds rather than with distinct bugs, and every rewrite
+            // re-serialised the whole growing file.
+            all_findings.push(f.clone());
+        }
+    }
+    if fs.is_empty() {
+        return novel;
+    }
+    // Keep the exact input next to the finding.  A Finding carries a
+    // signature and a sentence, and neither says which bytes produced
+    // it: without this file the only way back is to re-run the whole
+    // run and hope.
+    let findings_path = std::path::Path::new(out_dir).join("findings.json");
+    if let Err(e) = oracle::write_json(&findings_path, all_findings) {
+        eprintln!("[afl] WARNING: could not write {}: {e}", findings_path.display());
+    }
+    // One file per finding, named after its dedup key: the key is what
+    // identifies the bug, so a rediscovery overwrites its own file rather
+    // than another finding's.
+    for f in fs {
+        let path = std::path::Path::new(out_dir)
+            .join(format!("{}_{}.prog", f.dedup, input.prog.syscalls.len()));
+        if let Err(e) = input.to_file(&path) {
+            eprintln!("[afl] WARNING: could not write {}: {e}", path.display());
+        }
+        let _ = tag;
+    }
+
+    // The known divergences go to their own file. They are kept, not
+    // dropped: a divergence that is on record today can be fixed tomorrow,
+    // and then it stops appearing. But they must not sit in the same list
+    // as the new findings, or "the fuzzer found N things" keeps meaning the
+    // same N no matter what the fuzzer did.
+    if !known_findings.is_empty() {
+        let known_path = std::path::Path::new(out_dir).join("known_divergences.json");
+        if let Err(e) = oracle::write_json(&known_path, known_findings) {
+            eprintln!(
+                "[afl] WARNING: could not write {}: {e}",
+                known_path.display()
+            );
+        }
+    }
+    novel
+}
+
 /// One coverage feature: which counter of which function, in which bucket.
 fn feature(fn_hash: u64, slot: usize, bucket: u8) -> u64 {
     use std::collections::hash_map::DefaultHasher;
@@ -2531,6 +2743,116 @@ mod tests {
             published > 0 && published < 10,
             "a share of fifty publishes some and withholds some, not {published}"
         );
+    }
+
+    /// `findings.json` holds one entry per *distinct* finding, not one per
+    /// occurrence.
+    ///
+    /// A finding seen twelve times is one bug, and writing it twelve times
+    /// made the file grow with rounds rather than with bugs -- and every
+    /// rewrite re-serialised the whole growing file.
+    #[test]
+    fn the_findings_file_holds_one_entry_per_distinct_finding() {
+        let dir = std::env::temp_dir()
+            .join(format!("asterfuzz-findings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut f = oracle::Finding::default();
+        f.dedup = "unlinkat:1:13".to_string();
+        f.detail = "the same bug".to_string();
+
+        let mut dedup = oracle::Dedup::default();
+        let mut all: Vec<oracle::Finding> = Vec::new();
+        let mut known: Vec<oracle::Finding> = Vec::new();
+        let baseline = oracle::Baseline::default();
+        let input = SysInput::new(prog::Prog::default());
+
+        // The same finding, three rounds running.
+        let mut novel_total = 0usize;
+        for _ in 0..3 {
+            novel_total += record_findings(
+                &mut dedup,
+                &mut all,
+                &mut known,
+                &baseline,
+                dir.to_str().unwrap(),
+                std::slice::from_ref(&f),
+                &input,
+                "test",
+            );
+        }
+        assert_eq!(novel_total, 1, "the same bug was announced more than once");
+
+
+        assert_eq!(
+            all.len(),
+            1,
+            "the same bug was written {} times",
+            all.len()
+        );
+
+        let text = std::fs::read_to_string(dir.join("findings.json")).unwrap();
+        let written = text.matches("unlinkat:1:13").count();
+        assert_eq!(written, 1, "the file on disk grew with rounds: {text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A known divergence is one entry too, not one per round.
+    ///
+    /// The known divergences were pushed on every occurrence, so the file
+    /// grew with rounds and `known_divergences=` reported how many times a
+    /// known divergence was seen rather than how many there are.
+    #[test]
+    fn the_known_divergences_file_holds_one_entry_per_distinct_divergence() {
+        let dir = std::env::temp_dir()
+            .join(format!("asterfuzz-known-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut f = oracle::Finding::default();
+        f.dedup = "chown:0:1".to_string();
+        f.detail = "a known divergence".to_string();
+
+        let mut dedup = oracle::Dedup::default();
+        let mut all: Vec<oracle::Finding> = Vec::new();
+        let mut known: Vec<oracle::Finding> = Vec::new();
+        // A baseline that knows this signature, so the finding is a known
+        // divergence rather than a new one.
+        let mut baseline = oracle::Baseline::default();
+        baseline.insert_known("chown:0:1");
+        let input = SysInput::new(prog::Prog::default());
+
+        for _ in 0..3 {
+            record_findings(
+                &mut dedup,
+                &mut all,
+                &mut known,
+                &baseline,
+                dir.to_str().unwrap(),
+                std::slice::from_ref(&f),
+                &input,
+                "test",
+            );
+        }
+
+        assert!(
+            all.is_empty(),
+            "a known divergence was counted as a new finding"
+        );
+        assert_eq!(
+            known.len(),
+            1,
+            "the known divergence was recorded {} times",
+            known.len()
+        );
+
+        let text = std::fs::read_to_string(dir.join("known_divergences.json")).unwrap();
+        let written = text.matches("chown:0:1").count();
+        assert_eq!(written, 1, "the file on disk grew with rounds: {text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

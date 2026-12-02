@@ -302,3 +302,31 @@ def test_every_baseline_case_exists_in_the_generated_manifest():
         missing = set(e.get("cases", [])) - known
         assert not missing, "%s names cases that do not exist: %s" \
             % (e["sig"], sorted(missing))
+
+
+# ---- a guest that said nothing --------------------------------------------
+
+
+def test_a_console_with_no_kernel_output_is_not_a_working_boot():
+    """A boot that printed nothing is not evidence that a bug stopped.
+
+    A kernel with no `console=` on its command line writes to the VGA
+    console, which QEMU runs with `-display none`. The guest boots, works,
+    and prints nothing to the serial log -- and a case that prints nothing
+    looks exactly like a case whose divergence stopped reproducing.
+
+    The canary used to report those as VANISHED, which reads as "someone
+    fixed the bug". It has to notice that nothing was observed.
+    """
+    assert not canary._guest_spoke("")
+    assert not canary._guest_spoke("BdsDxe: loading Boot0001\n")
+    # The firmware's own output is not the guest's.
+    assert not canary._guest_spoke("BdsDxe: starting Boot0001\n")
+
+
+def test_a_console_with_the_kernel_banner_is_a_working_boot():
+    assert canary._guest_spoke("Spawn the first kernel thread\n")
+
+
+def test_a_console_with_the_init_marker_is_a_working_boot():
+    assert canary._guest_spoke("[X0] up\n")

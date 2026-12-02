@@ -30,6 +30,24 @@ pub struct Finding {
     pub dirty: bool,       // the image was a mutated fixture, not the seed
 }
 
+/// One oracle's status for one round: did it run, was it skipped, and why.
+///
+/// The engine used to receive findings only, so "no findings" was all it
+/// could report -- and that reads the same whether the oracle looked and
+/// found nothing or the oracle was gated off and never looked at all. The
+/// Python driver prints a scoreboard that says which; the engine had no way
+/// to, because the bridge dropped the field on the floor.
+#[derive(Clone, Debug, Default)]
+pub struct OracleStatus {
+    pub name: String,
+    pub layer: String,
+    pub kind: String,
+    pub gate: String,
+    pub active: bool,
+    pub applied: bool,
+    pub findings: u64,
+}
+
 /// FNV-1a over the image bytes.  Not a cryptographic hash and does not need to
 /// be: it only has to tell two fixtures apart in a findings file.
 fn image_id(path: &std::path::Path) -> String {
@@ -52,7 +70,33 @@ pub struct Oracle {
     /// config, so a call made before that skips L4 rather than guessing a
     /// path.
     post_image: Option<PathBuf>,
+    /// The last round's per-oracle gate status, as the bridge reported it.
+    /// Empty until the first round completes.
+    pub last_status: Vec<OracleStatus>,
+    /// The per-oracle tally over the whole run: how many rounds each oracle
+    /// was offered, how many findings it produced, whether it is active,
+    /// whether its gate ever opened, and what the gate is.
+    ///
+    /// The tally lives here rather than in main.rs because the engine has
+    /// three phases that all consult the oracle -- the baseline boot, the
+    /// seed pass and the mutation loop -- and only the last one was
+    /// counted. A campaign whose entire budget went to the seed pass
+    /// reported no oracle status at all.
+    pub status_tally: std::collections::BTreeMap<String, OracleTally>,
 }
+
+/// The run-long tally for one oracle.
+#[derive(Clone, Debug)]
+pub struct OracleTally {
+    pub layer: String,
+    pub kind: String,
+    pub gate: String,
+    pub active: bool,
+    pub applied: bool,
+    pub rounds: u64,
+    pub findings: u64,
+}
+
 
 /// Must match `BRIDGE_SCHEMA` in `engine/oracle_bridge.py`.
 const BRIDGE_SCHEMA: u32 = 1;
@@ -95,13 +139,28 @@ fn bridge_version(out: &str) -> Option<u32> {
 /// third of four -- `detail` follows it -- so that both dropped `detail` and
 /// cut the object short. Termination is now structural.
 fn parse_findings(out: &str) -> Vec<Finding> {
+    // Only the `findings` array is read. The envelope also carries an
+    // `oracles` array whose rows have `kind` and `layer` too, and the old
+    // scanner walked the whole output -- so every oracle row came back as
+    // a finding, and the run reported twelve "findings" that were really
+    // the gate status of twelve oracles.
+    let start = match out.find("\"findings\"") {
+        Some(i) => i,
+        None => return Vec::new(),
+    };
+    let rest = &out[start..];
+    let open = match rest.find('[') {
+        Some(i) => i,
+        None => return Vec::new(),
+    };
     let mut fs = Vec::new();
     let mut cur: Option<Finding> = None;
     let mut key: Option<String> = None;
-    let mut chars = out.chars().peekable();
+    let mut chars = rest[open..].chars().peekable();
     let mut buf = String::new();
     let mut in_str = false;
     let mut escaped = false;
+    let mut depth = 0usize;
     while let Some(c) = chars.next() {
         if in_str {
             if escaped {
@@ -146,10 +205,24 @@ fn parse_findings(out: &str) -> Vec<Finding> {
                 }
                 buf.clear();
             }
+            '[' => {
+                // The opening bracket of the `findings` array. A second
+                // one means the array has ended and the scan has run into
+                // the `oracles` array, whose rows also carry `kind` and
+                // `layer` -- so the scan stops there.
+                depth += 1;
+                buf.clear();
+            }
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+                buf.clear();
+            }
             '}' => {
-                // Structural end of the current object. The envelope itself
-                // opens one too; an object with no kind and no dedup is not a
-                // finding.
+                // Structural end of the current object. An object with no
+                // kind and no dedup is not a finding.
                 if let Some(f) = cur.take() {
                     if !f.kind.is_empty() || !f.dedup.is_empty() {
                         fs.push(f);
@@ -157,7 +230,7 @@ fn parse_findings(out: &str) -> Vec<Finding> {
                 }
                 buf.clear();
             }
-            ',' | '[' | ']' => {
+            ',' => {
                 buf.clear();
             }
             _ => buf.push(c),
@@ -173,9 +246,135 @@ fn parse_findings(out: &str) -> Vec<Finding> {
     fs
 }
 
+/// Parse the `oracles` array of the bridge envelope.
+///
+/// The same hand-rolled JSON approach as `parse_findings`, for the same
+/// reason: the crate carries no JSON dependency and the shape is fixed by
+/// the bridge. The values here are strings, booleans and integers, and a
+/// field the reader does not know about is ignored rather than fatal.
+fn parse_oracle_status(out: &str) -> Vec<OracleStatus> {
+    let mut stats = Vec::new();
+    // Only the `oracles` array is read, so the findings array is skipped
+    // over rather than parsed: it is already read by `parse_findings`.
+    let start = match out.find("\"oracles\"") {
+        Some(i) => i,
+        None => return stats,
+    };
+    let rest = &out[start..];
+    let open = match rest.find('[') {
+        Some(i) => i,
+        None => return stats,
+    };
+    let body = &rest[open..];
+
+    let mut cur: Option<OracleStatus> = None;
+    let mut key: Option<String> = None;
+    let mut chars = body.chars().peekable();
+    let mut buf = String::new();
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    while let Some(c) = chars.next() {
+        if in_str {
+            if escaped {
+                if c != '"' && c != '\\' {
+                    buf.push('\\');
+                }
+                buf.push(c);
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+                if let (Some(k), Some(s)) = (key.take(), cur.as_mut()) {
+                    match k.as_str() {
+                        "name" => s.name = std::mem::take(&mut buf),
+                        "layer" => s.layer = std::mem::take(&mut buf),
+                        "kind" => s.kind = std::mem::take(&mut buf),
+                        "gate" => s.gate = std::mem::take(&mut buf),
+                        _ => {}
+                    }
+                }
+            } else {
+                buf.push(c);
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_str = true;
+                buf.clear();
+            }
+            ':' => {
+                key = if buf.is_empty() { None } else { Some(std::mem::take(&mut buf)) };
+                buf.clear();
+            }
+            '{' => {
+                if depth == 0 {
+                    cur = Some(OracleStatus::default());
+                }
+                depth += 1;
+                buf.clear();
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if let Some(s) = cur.take() {
+                        if !s.name.is_empty() {
+                            stats.push(s);
+                        }
+                    }
+                }
+                buf.clear();
+            }
+            ',' | '[' | ']' => {
+                buf.clear();
+            }
+            _ => {
+                // A bare value: a boolean or a number. The key says which.
+                if let Some(k) = key.as_deref() {
+                    if let Some(s) = cur.as_mut() {
+                        match k {
+                            "active" => {
+                                if c == 't' {
+                                    s.active = true;
+                                }
+                            }
+                            "applied" => {
+                                if c == 't' {
+                                    s.applied = true;
+                                }
+                            }
+                            "findings" => {
+                                if c.is_ascii_digit() {
+                                    let mut n: u64 = 0;
+                                    n = n * 10 + c.to_digit(10).unwrap() as u64;
+                                    while let Some(d) = chars.peek() {
+                                        if d.is_ascii_digit() {
+                                            n = n * 10 + d.to_digit(10).unwrap() as u64;
+                                            chars.next();
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    s.findings = n;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                buf.clear();
+            }
+        }
+    }
+    stats
+}
+
 impl Oracle {
     pub fn new(script: &str, workdir: &str) -> Self {
         let wd = PathBuf::from(workdir);
+
         let _ = std::fs::create_dir_all(&wd);
         // The bridge inherits the engine's cwd, so relative `-out` and
         // `-oracle` values resolve the same way for both processes. The old
@@ -188,8 +387,15 @@ impl Oracle {
         let script = std::fs::canonicalize(script)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| script.to_string());
-        Oracle { script: PathBuf::from(script), workdir: wd, post_image: None }
+        Oracle {
+            script: PathBuf::from(script),
+            workdir: wd,
+            post_image: None,
+            last_status: Vec::new(),
+            status_tally: std::collections::BTreeMap::new(),
+        }
     }
+
 
     /// The image the guest syncs back to. Called once, after the executor
     /// config is resolved: the path doubles as the L4 post side for every
@@ -229,7 +435,47 @@ impl Oracle {
         let _ = cf.write_all(console.as_bytes());
         drop(cf);
 
-        let out = Command::new("python3")
+        // The bridge is Python 3.10 or newer: the oracle uses `X | None`
+        // annotations and builtin generics, and a 3.9 interpreter dies on
+        // import with a TypeError that looks nothing like a version
+        // problem. `python3` on a box is whatever happens to be first on
+        // PATH, so the version is checked once and reported plainly.
+        //
+        // Without this, the bridge's non-zero exit was reported as "oracle
+        // failed rc=1", and a run that failed only *sometimes* -- when the
+        // host's default python3 was the wrong one -- silently lost those
+        // rounds' findings.
+        let python = std::env::var("ASTERFUZZ_PYTHON").unwrap_or_else(|_| "python3".to_string());
+        let ver = Command::new(&python)
+            .arg("-c")
+            .arg("import sys; print('%d.%d' % sys.version_info[:2])")
+            .stdin(Stdio::null())
+            .output();
+        match ver {
+            Ok(v) if v.status.success() => {
+                let text = String::from_utf8_lossy(&v.stdout);
+                let mut parts = text.trim().split('.');
+                let major: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                if major < 3 || (major == 3 && minor < 10) {
+                    return Err(format!(
+                        "{python} is {}.{}, but the oracle needs 3.10 or newer \
+                         (it uses X | None annotations). Set ASTERFUZZ_PYTHON to \
+                         a newer interpreter.",
+                        major, minor
+                    ));
+                }
+            }
+            Ok(v) => {
+                return Err(format!(
+                    "{python} --version failed: {}",
+                    String::from_utf8_lossy(&v.stderr).lines().next().unwrap_or("")
+                ));
+            }
+            Err(e) => return Err(format!("spawn {python}: {e}")),
+        }
+
+        let out = Command::new(&python)
             .arg(&self.script)
             .arg(&prog_path)
             .arg(&con_path)
@@ -268,6 +514,31 @@ impl Oracle {
                             f.input = format!("{stem}.prog");
                             f.dirty = dirty;
                         }
+                        // Keep the round's gate status: an oracle that was
+                        // skipped and an oracle that looked and found
+                        // nothing have to be distinguishable in the log.
+                        self.last_status = parse_oracle_status(&text);
+                        // Fold the round into the run-long tally. Every
+                        // phase that consults the oracle contributes, so
+                        // the scoreboard reflects the whole run rather than
+                        // only the mutation loop.
+                        for s in &self.last_status {
+                            let e = self.status_tally.entry(s.name.clone()).or_insert(
+                                OracleTally {
+                                    layer: s.layer.clone(),
+                                    kind: s.kind.clone(),
+                                    gate: s.gate.clone(),
+                                    active: s.active,
+                                    applied: s.applied,
+                                    rounds: 0,
+                                    findings: 0,
+                                },
+                            );
+                            e.rounds += 1;
+                            e.findings += s.findings;
+                            e.active = e.active && s.active;
+                            e.applied = e.applied || s.applied;
+                        }
                         Ok(found)
                     }
                     Some(v) => Err(format!(
@@ -276,13 +547,50 @@ impl Oracle {
                     None => Err("oracle bridge output has no schema version".to_string()),
                 }
             }
-            Ok(o) => Err(format!(
-                "oracle failed rc={}: {}",
-                o.status,
-                String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("")
-            )),
+            Ok(o) => {
+                // The bridge's stderr is a Python traceback, and its most
+                // useful line is the exception, not the first frame. The
+                // old code printed only the first line, so a failure read
+                // as "File ... line 1" with no cause -- which is how a
+                // broken import went unnoticed for a whole campaign.
+                let err = String::from_utf8_lossy(&o.stderr);
+                let mut lines: Vec<&str> = err.lines().collect();
+                if lines.len() > 4 {
+                    lines = lines.split_off(lines.len() - 4);
+                }
+                Err(format!("oracle failed rc={}: {}", o.status, lines.join(" | ")))
+            }
             Err(e) => Err(format!("oracle spawn failed: {e}")),
         }
+    }
+}
+
+/// Print the per-oracle scoreboard for a run.
+///
+/// The Python driver prints one of these, and it is the only thing that
+/// tells "the oracle looked and found nothing" apart from "the oracle was
+/// gated off and never looked". The engine had no equivalent, so an engine
+/// campaign could not say which of its oracles had actually run -- and a
+/// campaign that reports no findings looks identical whether the oracles
+/// were quiet or the gate never opened.
+pub fn print_oracle_scoreboard(tally: &std::collections::BTreeMap<String, OracleTally>) {
+    if tally.is_empty() {
+        return;
+    }
+    let rounds = tally.values().map(|t| t.rounds).max().unwrap_or(0);
+    println!("[afl] oracle status over {rounds} round(s):");
+    for (name, t) in tally {
+        let state = if !t.active {
+            "INACTIVE"
+        } else if t.applied {
+            "applied"
+        } else {
+            "skipped"
+        };
+        println!(
+            "[afl]   {:<20} {:<3} {:<8} rounds {:<4} findings {:<4} gate: {}",
+            name, t.layer, state, t.rounds, t.findings, t.gate
+        );
     }
 }
 
@@ -307,6 +615,97 @@ impl Dedup {
         &self.seen
     }
 }
+
+/// The signatures already recorded as known kernel divergences.
+///
+/// `canary/known-divergences.json` is the repository's record of where
+/// Asterinas answers differently from Linux: `chown:0:1` is a chown the
+/// guest accepts where Linux says EPERM, `setxattr:95:2` is an xattr call
+/// that judges the name before the path. Those are real divergences and
+/// they are worth knowing about -- but they are not *new*, and a fuzzer
+/// that reports them as fresh findings every run has nothing to say about
+/// what changed since last time.
+///
+/// The signatures in that file are written the way the canary writes them:
+/// `name:kernel_got:model_wants`. The engine's L2 dedup key is the other
+/// way round, `name:model_wants:kernel_got` (see
+/// `oracle/checks/l2_errno.py`). So an L2 baseline entry has to be
+/// reversed before it can be compared with what the bridge produced.
+#[derive(Default, Debug, Clone)]
+pub struct Baseline {
+    /// Engine-order signatures: `name:model_wants:kernel_got`.
+    l2: std::collections::HashSet<String>,
+    /// Canary-order signatures, for the shapes the engine does not produce
+    /// itself (an L1 panic's `L1:panic:<file>:<kind>`).
+    raw: std::collections::HashSet<String>,
+    /// How many entries the file carried, for the report line.
+    pub entries: usize,
+}
+
+impl Baseline {
+    /// Reads `canary/known-divergences.json`.
+    ///
+    /// A missing file is not an error: an older deployment without one must
+    /// still run, and reporting every known divergence as new is better
+    /// than refusing to run at all. The count is reported so the run says
+    /// out loud that it had no baseline.
+    pub fn load(path: &Path) -> Baseline {
+        let mut b = Baseline::default();
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(_) => return b,
+        };
+        let doc: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => return b,
+        };
+        let entries = match doc.get("entries").and_then(|e| e.as_array()) {
+            Some(e) => e,
+            None => return b,
+        };
+        for e in entries {
+            let sig = match e.get("sig").and_then(|s| s.as_str()) {
+                Some(s) => s,
+                None => continue,
+            };
+            b.entries += 1;
+            b.raw.insert(sig.to_string());
+            // `name:kernel_got:model_wants` -> `name:model_wants:kernel_got`.
+            // The L1 panic signatures carry a colon inside the file name, so
+            // only the two-number shapes are reversed.
+            let parts: Vec<&str> = sig.split(':').collect();
+            if parts.len() == 3
+                && parts[1].parse::<i32>().is_ok()
+                && parts[2].parse::<i32>().is_ok()
+            {
+                b.l2.insert(format!("{}:{}:{}", parts[0], parts[2], parts[1]));
+            }
+        }
+        b
+    }
+
+    /// True when this finding's signature is already on record.
+    pub fn is_known(&self, f: &Finding) -> bool {
+        self.l2.contains(&f.dedup) || self.raw.contains(&f.dedup)
+    }
+
+    /// Records one signature as known.
+    ///
+    /// The signature is stored in both orders, so a finding matches it
+    /// whichever way it was written -- the same thing `load` does for the
+    /// file's entries.
+    pub fn insert_known(&mut self, sig: &str) {
+        self.raw.insert(sig.to_string());
+        let parts: Vec<&str> = sig.split(':').collect();
+        if parts.len() == 3
+            && parts[1].parse::<i32>().is_ok()
+            && parts[2].parse::<i32>().is_ok()
+        {
+            self.l2.insert(format!("{}:{}:{}", parts[0], parts[2], parts[1]));
+        }
+    }
+}
+
 
 pub fn write_json(path: &Path, findings: &[Finding]) -> std::io::Result<()> {
     let mut s = String::from("[");
@@ -358,6 +757,92 @@ mod tests {
         assert!(parse_findings(r#"{"version": 1, "findings": []}"#).is_empty());
     }
 
+    /// The bridge reports each oracle's gate status, and the engine has to
+    /// read it: without this the run could only say "no findings", which
+    /// reads the same whether the oracle looked and found nothing or the
+    /// oracle never ran at all.
+    #[test]
+    fn parses_the_oracle_gate_status() {
+        let out = r#"{"version": 1, "findings": [], "oracles": [
+            {"name": "l1.crash", "layer": "L1", "kind": "crash",
+             "gate": "always", "active": true, "applied": true, "findings": 0},
+            {"name": "l4.leak", "layer": "L4", "kind": "leak",
+             "gate": "boot finished + strict image + both images",
+             "active": true, "applied": false, "findings": 0},
+            {"name": "l5.crash-consistency", "layer": "L5", "kind": "crash",
+             "gate": "power cut + strict image + model",
+             "active": false, "applied": false, "findings": 0}
+        ]}"#;
+        let st = parse_oracle_status(out);
+        assert_eq!(st.len(), 3);
+        assert_eq!(st[0].name, "l1.crash");
+        assert_eq!(st[0].layer, "L1");
+        assert_eq!(st[0].gate, "always");
+        assert!(st[0].active);
+        assert!(st[0].applied);
+
+        // A gated oracle: registered, but its gate did not hold. This is
+        // the case that must not be reported as "looked and found nothing".
+        assert_eq!(st[1].name, "l4.leak");
+        assert!(st[1].active);
+        assert!(!st[1].applied);
+
+        // An inactive oracle: registered, but no live driver can hold its
+        // gate at all. Distinct from "gated off for this round".
+        assert_eq!(st[2].name, "l5.crash-consistency");
+        assert!(!st[2].active);
+        assert!(!st[2].applied);
+    }
+
+    /// A bridge that reports no `oracles` array -- an old one, or one that
+    /// failed partway -- must not be read as "every oracle was skipped".
+    #[test]
+    fn an_absent_oracle_array_yields_no_status() {
+        assert!(parse_oracle_status(r#"{"version": 1, "findings": []}"#).is_empty());
+    }
+
+    /// A findings count is a number, not a boolean.
+    #[test]
+    fn parses_the_findings_count() {
+        let out = r#"{"version": 1, "findings": [], "oracles": [
+            {"name": "l1.crash", "layer": "L1", "kind": "crash",
+             "gate": "always", "active": true, "applied": true, "findings": 7}
+        ]}"#;
+        let st = parse_oracle_status(out);
+        assert_eq!(st.len(), 1);
+        assert_eq!(st[0].findings, 7);
+    }
+
+    /// The oracle rows are not findings.
+    ///
+    /// Both arrays carry a `kind` and a `layer`. The scanner that reads the
+    /// findings used to walk the whole envelope, so every oracle row came
+    /// back as a finding and the run reported thirteen "findings" that were
+    /// really the gate status of thirteen oracles.
+    #[test]
+    fn the_oracle_rows_are_not_findings() {
+        let out = r#"{"version": 1, "findings": [], "oracles": [
+            {"name": "l1.crash", "layer": "L1", "kind": "crash",
+             "gate": "always", "active": true, "applied": true, "findings": 0}
+        ]}"#;
+        assert!(parse_findings(out).is_empty());
+    }
+
+    /// A real finding next to the oracle rows is still found.
+    #[test]
+    fn a_finding_beside_the_oracle_rows_is_found() {
+        let out = r#"{"version": 1, "findings": [
+            {"kind": "errno", "layer": "L2", "dedup": "openat:2:21", "detail": "x"}
+        ], "oracles": [
+            {"name": "l1.crash", "layer": "L1", "kind": "crash",
+             "gate": "always", "active": true, "applied": true, "findings": 0}
+        ]}"#;
+        let fs = parse_findings(out);
+        assert_eq!(fs.len(), 1);
+        assert_eq!(fs[0].dedup, "openat:2:21");
+    }
+
+
     /// A detail containing an escaped quote and braces must not end the object.
     #[test]
     fn handles_escapes_and_braces() {
@@ -378,5 +863,63 @@ mod tests {
     #[test]
     fn empty_envelope_has_no_phantom_finding() {
         assert!(parse_findings(r#"{"version": 1, "findings": []}"#).is_empty());
+    }
+
+    /// The canary writes `name:kernel_got:model_wants`; the bridge writes
+    /// `name:model_wants:kernel_got`. The baseline has to be reversed
+    /// before it can be compared with what the engine sees, or every known
+    /// divergence is reported as a new finding forever.
+    #[test]
+    fn baseline_reverses_the_l2_signature_order() {
+        let dir = std::env::temp_dir().join(format!("afbase-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known-divergences.json");
+        std::fs::write(
+            &path,
+            r#"{"entries": [{"sig": "chown:0:1", "status": "open"},
+                            {"sig": "setxattr:95:2", "status": "open"}]}"#,
+        )
+        .unwrap();
+        let b = Baseline::load(&path);
+        assert_eq!(b.entries, 2);
+        assert!(b.is_known(&finding("chown", "chown:1:0")));
+        assert!(b.is_known(&finding("setxattr", "setxattr:2:95")));
+        assert!(!b.is_known(&finding("fchmodat", "fchmodat:1:0")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An L1 panic signature carries a colon inside the file name, so it
+    /// must be matched as written and not reversed.
+    #[test]
+    fn baseline_keeps_the_l1_panic_signature_verbatim() {
+        let dir = std::env::temp_dir().join(format!("afbase1-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known-divergences.json");
+        std::fs::write(
+            &path,
+            r#"{"entries": [{"sig": "L1:panic:partition.rs:divide-by-zero"}]}"#,
+        )
+        .unwrap();
+        let b = Baseline::load(&path);
+        assert!(b.is_known(&finding("panic", "L1:panic:partition.rs:divide-by-zero")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A deployment without the file must still run. Reporting every known
+    /// divergence as new is worse than not reporting the baseline at all.
+    #[test]
+    fn a_missing_baseline_is_not_an_error() {
+        let b = Baseline::load(Path::new("/nonexistent/known-divergences.json"));
+        assert_eq!(b.entries, 0);
+        assert!(!b.is_known(&finding("chown", "chown:1:0")));
+    }
+
+    fn finding(kind: &str, dedup: &str) -> Finding {
+        Finding {
+            kind: kind.to_string(),
+            layer: "L2".to_string(),
+            dedup: dedup.to_string(),
+            ..Default::default()
+        }
     }
 }

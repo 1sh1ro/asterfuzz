@@ -4,11 +4,12 @@ from ...program import PUCHAR, PVOID
 from ..errors import (
     AT_EACCESS, AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT,
     AT_SYMLINK_NOFOLLOW, E_ACCES, E_BADF, E_FAULT, E_INVAL, E_OK, E_PERM,
-    FCHOWNAT_FLAG_VALUES, UTIME_NOW, UTIME_OMIT,
+    FCHMODAT2_FLAG_VALUES, FCHOWNAT_FLAG_VALUES, UTIME_NOW, UTIME_OMIT,
 )
 from ..image import Arg_lit
 from ..paths import canon
 from ..perms import can
+from .cred import _uid32, _UID_LEAVE_ALONE
 
 
 class _MetaOps:
@@ -39,12 +40,46 @@ class _MetaOps:
         return E_OK
     def sc_fchmodat(self, sc):
         path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
-        flags = self._int(self._a(sc, 3))
-        follow = not (flags & AT_SYMLINK_NOFOLLOW)
-        e, node, p = self._lookup(path, follow)
+        # fchmodat takes three arguments. The kernel registers it as
+        # `sys_fchmodat(args[..3])` and passes ChmodFlags::empty(), so the
+        # fourth word is not a flag argument at all -- it is whatever the
+        # caller left in the register. Linux agrees: raw syscall 268 takes
+        # only three arguments and ignores the fourth.
+        #
+        # Reading it as flags made the model answer EINVAL for a program
+        # whose leftover word happened to look like AT_REMOVEDIR, which is
+        # a false divergence against a guest that cannot see that word.
+        # fchmodat2 (452) is the syscall that does take flags; it has its
+        # own handler.
+        e, node, p = self._lookup(path)
         if e:
             return e
         return self._chmod(node, self._int(self._a(sc, 2)), p)
+
+    def sc_fchmodat2(self, sc):
+        path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
+        mode = self._int(self._a(sc, 2))
+        flags = self._int(self._a(sc, 3))
+        # fchmodat2 (452) is the one that takes a flag word. The kernel
+        # registers it with four arguments and reads them all:
+        #     SYS_FCHMODAT2 = 452 => sys_fchmodat2(args[..4]);
+        # and the flag set it accepts is a bitflags over exactly two bits,
+        # AT_EMPTY_PATH and AT_SYMLINK_NOFOLLOW (kernel/core/src/syscall/
+        # chmod.rs). from_bits rejects the whole word rather than masking
+        # off the bits it does not know, so any other bit is EINVAL.
+        #
+        # This used to be `return self.sc_fchmodat(sc)`, which was right
+        # about the argument count (both took four) but wrong about the
+        # fourth word: it dropped the flags on the floor, so
+        # AT_SYMLINK_NOFOLLOW chmod'd the link's target instead of the
+        # link.
+        if flags not in FCHMODAT2_FLAG_VALUES:
+            return E_INVAL
+        follow = not (flags & AT_SYMLINK_NOFOLLOW)
+        e, node, p = self._lookup(path, follow_final=follow)
+        if e:
+            return e
+        return self._chmod(node, mode, p)
     def _chown(self, node, uid, gid, path=None):
         """chown(2)'s ownership rule.
 
@@ -67,17 +102,39 @@ class _MetaOps:
         The old rule answered EPERM for every non-root call, so the two
         calls that Linux allows were reported as model artifacts. The
         campaign's `chown:1:0` finding was one of them.
+
+        The ids are `uid_t` -- 32 bits -- and the model reads its
+        arguments as 64-bit words, so the value has to be truncated
+        before anything else looks at it. Only the exact all-ones u32 is
+        the "leave this id alone" sentinel; every other value is an
+        ordinary id, including 0xfffffffe.
+
+        Measured on Linux, as root, on a file owned by root:
+
+            chown(f, 0xffffffff, -1)          -> OK, file uid unchanged
+            chown(f, 0xfffffffe, -1)          -> OK, file uid = 4294967294
+            chown(f, 0xffffffff00000000, -1)  -> OK, file uid = 0
+            chown(f, 0x00000001ffffffff, -1)  -> OK, file uid = 4294967291
+
+        Reading the 64-bit word as it stands made every one of those
+        wrong: 0xfffffffe looked like a negative id and was treated as
+        "leave alone", and 0xffffffff00000000 looked like a negative id
+        too. The campaign's `chown:0:22` finding was the same defect.
         """
+        # The ids are unsigned after the truncation, so "leave this one
+        # alone" is spelled 0xffffffff, not -1.
+        uid = _uid32(uid)
+        gid = _uid32(gid)
         if self.uid != 0:
             if self.uid != node["uid"]:
                 # Not the owner: no chown at all.
                 return E_PERM
-            if uid >= 0 and uid != self.uid:
+            if uid != _UID_LEAVE_ALONE and uid != self.uid:
                 # The owner may not hand the file to somebody else.
                 return E_PERM
-        if uid >= 0:
+        if uid != _UID_LEAVE_ALONE:
             node["uid"] = uid
-        if gid >= 0:
+        if gid != _UID_LEAVE_ALONE:
             node["gid"] = gid
         if path is not None:
             self.crash.touch(path)
@@ -106,13 +163,6 @@ class _MetaOps:
             return e
         return self._chown(node, self._int(self._a(sc, 2)),
                            self._int(self._a(sc, 3)), p)
-    def sc_fchmodat2(self, sc):
-        # fchmodat2 differs from fchmodat only in that it accepts AT_EMPTY_PATH.
-        # Both take (dirfd, path, mode, flags), and `_lookup` already refuses
-        # an empty path with ENOENT, which is not what either call does --
-        # but that is a separate question from this one, and an unmodelled
-        # syscall is worse than a slightly wrong one because it is invisible.
-        return self.sc_fchmodat(sc)
     def _chown_by_path(self, sc, follow=True, base=0):
         """(path, uid, gid) at `base`, or (dirfd, path, uid, gid) from `base`.
 

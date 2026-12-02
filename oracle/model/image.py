@@ -33,6 +33,8 @@ def tree_from_image(img, max_nodes=4000, max_depth=12):
         return None
     t = Tree()
     root = t.nodes[""]
+    # Inode number -> the node every path naming that inode shares.
+    by_ino: dict[int, dict] = {}
 
     def add(ino, path, depth):
         if depth > max_depth or len(t.nodes) >= max_nodes:
@@ -55,8 +57,25 @@ def tree_from_image(img, max_nodes=4000, max_depth=12):
         gid = L.inode_gid(ino)
         if gid is None:
             gid = 0
-        node = t._node(typ, uid=uid, gid=gid, mode=mode & 0o7777,
-                       size=size, nlink=nlink)
+        # One inode, one object.
+        #
+        # A hard link is another *name* for the same inode, so the paths
+        # that share an inode have to share one node: a chmod through any
+        # of them changes the mode of all of them, and an unlink of one
+        # leaves the others alone.
+        #
+        # The model used to give every path its own node, and the guest's
+        # answer disagreed: `fchmodat2("d2/sub/alias", 0111)` changed the
+        # mode of all six names of that inode in the guest, and of one of
+        # them in the model. The L3 metadata check then reported the other
+        # five as drift -- "mode rw-r--r-- -> --------x" on paths the
+        # program had never mentioned -- which is the program being blamed
+        # for the guest's correct behaviour.
+        node = by_ino.get(ino)
+        if node is None:
+            node = t._node(typ, uid=uid, gid=gid, mode=mode & 0o7777,
+                           size=size, nlink=nlink)
+            by_ino[ino] = node
         if typ == "symlink":
             # A symlink short enough to fit -- all of ours are -- stores its
             # target *inline in i_block*, not in a block the i_block array

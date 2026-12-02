@@ -133,7 +133,11 @@ def build_sysexec() -> Path:
     because the compile happens there and a fresh box has no copy of it.
     """
     src = config.WORKDIR / "sysexec.c"
-    packaged = Path(__file__).resolve().parent / "sysexec.c"
+    # The source lives in `oracle/`, next to the rest of the guest-side
+    # code. `runner/` never held it, so the lookup below found nothing and
+    # every fresh checkout refused to run with "the guest executor has to
+    # compiled from source" -- on a box that has the source right there.
+    packaged = Path(__file__).resolve().parent.parent / "oracle" / "sysexec.c"
     if not src.exists() and packaged.exists():
         shutil.copyfile(packaged, src)
     if not src.exists():
@@ -192,19 +196,67 @@ def build_guest_iso(sysexec: Path, fstype: str = "ext2"):
                    shell=True, check=True)
     subprocess.run(f"cp {workdir}/initramfs.cpio.gz {iso_root}/boot/initramfs.cpio.gz",
                    shell=True, check=True)
-    # AFASTYPE on the kernel command line picks the filesystem under test.
-    # Written into grub.cfg here rather than patched per run: one ISO per
-    # type (and one workdir per type, see config.use_fs), no in-place edits
-    # of a built image.
+    # The kernel command line has to say two things: which filesystem is
+    # under test (AFASTYPE=), and where the kernel's output goes.
+    #
+    # Both were patched in by a `str.replace` that quietly did nothing when
+    # the pattern was absent: `AFASTYPE=` was inserted before `loglevel=`,
+    # and a grub.cfg without `loglevel=` got neither. A kernel with no
+    # `console=ttyS0` writes to the VGA console, which QEMU runs with
+    # `-display none` -- so the guest booted, printed nothing, and every
+    # oracle that reads the console saw an empty world. The canary then
+    # reported every known divergence as "VANISHED", and the campaign
+    # reported zero findings, because there was nothing in the console to
+    # compare.
+    #
+    # So the command line is now built rather than patched: the filesystem
+    # and the console are added to whatever the grub.cfg already carries,
+    # and a grub.cfg that names no console at all is an error rather than a
+    # silently console-less ISO.
     cfg = (iso_root / "boot/grub/grub.cfg")
-    if cfg.exists():
-        t = cfg.read_text()
-        if "AFASTYPE=" not in t:
-            t = t.replace("loglevel=", f"AFASTYPE={fstype} loglevel=", 1)
-            cfg.write_text(t)
+    if not cfg.exists():
+        raise RuntimeError(
+            f"no grub.cfg under {iso_root}/boot/grub: the ISO would boot "
+            f"without a kernel command line at all"
+        )
+    t = cfg.read_text()
+    if "AFASTYPE=" not in t:
+        t = _add_kernel_arg(t, f"AFASTYPE={fstype}")
+    if "console=" not in t:
+        t = _add_kernel_arg(t, "console=ttyS0")
+    cfg.write_text(t)
     subprocess.run(f"cd {workdir} && grub-mkrescue -o {config.ISO} iso_root "
-                   f">/dev/null 2>&1", shell=True, check=True)
+                   ">/dev/null 2>&1", shell=True, check=True)
     print("[af] guest ISO built")
+
+
+def _add_kernel_arg(grub_cfg: str, arg: str) -> str:
+    """Add one `key=value` to the kernel command line in a grub.cfg.
+
+    The command line is the `linux`/`multiboot2` line's arguments. Adding
+    to the end of it is enough: the kernel does not care about the order,
+    and the line is easier to find than a specific token to insert before.
+
+    An argument the line already carries is left alone. A duplicate
+    `console=ttyS0` is harmless to the kernel but it makes the built ISO
+    differ from the one that was measured, and a grub.cfg that has to be
+    compared against another one is easier to compare when it is the same.
+    """
+    key = arg.split("=", 1)[0]
+    lines = grub_cfg.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith("linux ") or stripped.startswith("multiboot2 "):
+            if any(tok == key or tok.startswith(key + "=")
+                   for tok in stripped.split()):
+                return grub_cfg
+            nl = "\n" if line.endswith("\n") else ""
+            body = line.rstrip("\n")
+            lines[i] = f"{body} {arg}{nl}"
+            return "".join(lines)
+    raise RuntimeError(
+        f"no linux or multiboot2 line in the grub.cfg to add {arg} to"
+    )
 
 
 def build_fixtures(seed_image, image_mut, n=6, base_seed=1013, n_from_corpus=2):
@@ -247,7 +299,15 @@ def build_fixtures(seed_image, image_mut, n=6, base_seed=1013, n_from_corpus=2):
 def main():
     ap = argparse.ArgumentParser(prog="asterfuzz-runner")
     ap.add_argument("cmd", choices=["run", "show", "oracles"])
-    ap.add_argument("-n", type=int, default=10)
+    ap.add_argument("-n", type=int, default=None,
+                    help="rounds to run. Defaults to 10, or to no limit when "
+                         "-t is given. A round can take up to BOOT_TIMEOUT_S "
+                         "(150s) when the guest hangs, so -n N bounds the "
+                         "wall clock at N*150s.")
+    ap.add_argument("-t", type=float, default=None,
+                    help="wall-clock budget in seconds. Bounds the run "
+                         "directly, which is what a scheduled window needs. "
+                         "Whichever budget runs out first stops the run.")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--poc", choices=["none"], default="none")
     ap.add_argument("--ops", type=int, default=None,
@@ -299,18 +359,58 @@ def main():
     if args.cmd == "show":
         return
 
+    # Two budgets: rounds and wall clock. A round can take up to
+    # BOOT_TIMEOUT_S when the guest hangs, so `-n N` bounds the wall clock at
+    # N * 150s -- a bound nobody asked for and nobody can read off the
+    # command line. `-t` bounds it directly, which is what a scheduled
+    # window needs.
+    max_rounds = args.n if args.n is not None else (None if args.t else 10)
+    deadline = (time.monotonic() + args.t) if args.t else None
+    started = time.monotonic()
+
+    total_findings = 0
+    unique_dedups = set()
+    oracle_totals: dict = {}
+    oracle_rounds = 0
+    booted = set()
+    duplicates = 0
+    launch_fails = 0
+
+    def write_report():
+        """The run's report, written every round.
+
+        It used to be printed once, after the loop, which meant a run that
+        was cut short -- by the wall clock, by the scheduler, by a hand --
+        reported nothing at all: no totals, no per-oracle scoreboard, not
+        even the list of bugs it had already found. The findings were on
+        disk in `crashes/`, but the report was in a variable. The report is
+        the thing a reader looks at first, so it is written as it goes.
+        """
+        elapsed = time.monotonic() - started
+        report = {
+            "findings": total_findings,
+            "unique_bugs": len(unique_dedups),
+            "rounds": oracle_rounds,
+            "elapsed_s": round(elapsed, 1),
+            "oracles": oracle_totals,
+        }
+        (config.WORKDIR / "run_report.json").write_text(
+            json.dumps(report, indent=2, sort_keys=True))
+        return report
+
     # Building the guest ISO needs the kernel tree (the ELF is staged from
     # target/osdk/iso_root). A box that only fuzzes has no tree and ships a
     # prebuilt ISO instead: ASTERFUZZ_SKIP_BUILD=1 uses it as-is, and refuses
-    # to start when it is not there rather than booting nothing.
     if os.environ.get("ASTERFUZZ_SKIP_BUILD") == "1":
         if not config.ISO.exists():
             print(f"[af] ERROR: ASTERFUZZ_SKIP_BUILD=1 but {config.ISO} is missing")
+            write_report()
             raise SystemExit(1)
         print(f"[af] using the prebuilt ISO: {config.ISO}", flush=True)
     else:
         sysexec = build_sysexec()
         if sysexec is None:
+            write_report()
             raise SystemExit(1)
         build_guest_iso(sysexec, drv.MOUNT_TYPE)
     ex = Executor(use_cov=use_cov)
@@ -324,19 +424,18 @@ def main():
                          "matrix_div,integrity,dur_s,hung,fixture,image_dirty,"
                          "l2_skipped,n_syscalls,ops_run,labels,verdict,"
                          "oracles\n")
-
-    print(f"[af] start n={args.n} cov={'minicov' if use_cov and config.MINICOV else 'blind'} "
+    print(f"[af] start rounds={max_rounds if max_rounds is not None else 'unlimited'} "
+          f"budget={args.t if args.t else 'none'}s "
+          f"cov={'minicov' if use_cov and config.MINICOV else 'blind'} "
           f"accel={config.ACCEL} seed={args.seed} "
           f"seed_ops={len(seed_prog.syscalls)}", flush=True)
-    total_findings = 0
-    unique_dedups = set()
-    oracle_totals: dict = {}
-    oracle_rounds = 0
-    booted = set()
-    duplicates = 0
-    launch_fails = 0
-
-    for it in range(1, args.n + 1):
+    it = 0
+    while max_rounds is None or it < max_rounds:
+        it += 1
+        if deadline is not None and time.monotonic() >= deadline:
+            print(f"[af] time budget {args.t}s reached after {it - 1} round(s), "
+                  f"stopping", flush=True)
+            break
         entry = corpus.sample()
         prog = entry["prog"].clone()
 
@@ -560,15 +659,19 @@ def main():
               f"matrix={verdict['matrix_divergences']} "
               f"integrity={verdict['integrity_mismatches']} fx={fx}"
               f"{'  HUNG' if verdict['hung'] else ''}", flush=True)
-
         for f in verdict["findings"][:4]:
             print(f"      -> [{f['layer']}] {f['detail'][:110]}", flush=True)
 
+        # The report is written as the run goes, not after it: a run that
+        # stops on its budget must still be able to say what it found.
+        write_report()
+
+    report = write_report()
     print(f"[af] done. findings={total_findings} unique_bugs={len(unique_dedups)} "
           f"cov={len(feedback.seen)} queue={len(corpus.entries)} "
-          f"boots={len(booted)} dup_skipped={duplicates}", flush=True)
+          f"boots={len(booted)} dup_skipped={duplicates} "
+          f"rounds={report['rounds']} elapsed={report['elapsed_s']}s", flush=True)
     print_oracle_summary(oracle_totals, oracle_rounds)
-
 
 if __name__ == "__main__":
     main()

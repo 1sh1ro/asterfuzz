@@ -36,8 +36,15 @@ def md5(b):
     return hashlib.md5(b).hexdigest()
 
 
-def _prog(uids, rel="victim", write=True):
-    """setresuid for each uid in order, then an open and (optionally) a write."""
+def _prog(uids, rel="victim", write=True, trunc=True):
+    """setresuid for each uid in order, then an open and (optionally) a write.
+
+    `trunc` is whether the open carries O_TRUNC. It has to be a parameter
+    because an open with O_TRUNC *is* a byte-changing call: it empties the
+    file as it opens it. A program whose only op is such an open has not
+    "written nothing", and the privilege check is right to treat its
+    change as explained by the program.
+    """
     p = Program(buffers=False)
     pv = p.new_var("p", 2, len(rel) + 1)
     p.variables[pv].value = rel.encode() + b"\x00"
@@ -47,8 +54,9 @@ def _prog(uids, rel="victim", write=True):
         p.variables[i].value = u.to_bytes(8, "little")
         p.syscalls.append(Syscall(117, "setresuid", [Arg.var(i)] * 3,
                                   ret_index=-1))
+    flags = 0o1101 if trunc else 0o101
     p.syscalls.append(Syscall(257, "openat",
-                              [Arg.lit(AT_FDCWD), Arg.var(pv), Arg.lit(0o1101),
+                              [Arg.lit(AT_FDCWD), Arg.var(pv), Arg.lit(flags),
                                Arg.lit(0o644)], ret_index=fd))
     if write:
         p.syscalls.append(Syscall(1, "write",
@@ -97,9 +105,26 @@ def test_an_unchanged_file_is_not_a_finding():
 
 def test_a_program_that_wrote_nothing_cannot_explain_a_change():
     """The empty-program case: nothing it issued wrote bytes, so a file that
-    changed changed from outside the program whatever uid it ran as."""
-    f = _findings(_prog([], write=False), {"/victim": md5(b"changed-by-someone")})
+    changed changed from outside the program whatever uid it ran as.
+
+    The open must not carry O_TRUNC: an open with O_TRUNC empties the file
+    as it opens it, which *is* a byte-changing call, and the check is right
+    to read the change as the program's own.
+    """
+    f = _findings(_prog([], write=False, trunc=False),
+                  {"/victim": md5(b"changed-by-someone")})
     assert f, "a file changed under a program that wrote nothing must be reported"
+
+
+def test_a_truncating_open_explains_the_change_it_made():
+    """The mirror of the case above.
+
+    An open with O_TRUNC empties the file, so the round's change is the
+    program's own and there is nothing to escalate.
+    """
+    f = _findings(_prog([], write=False, trunc=True),
+                  {"/victim": md5(b"changed-by-someone")})
+    assert f == []
 
 
 def test_dropping_from_root_still_counts_as_unprivileged():

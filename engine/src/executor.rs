@@ -134,9 +134,30 @@ impl QemuCfg {
     ///
     /// Unset means exactly the old paths, so the run in progress is
     /// unaffected by this existing at all.
+    ///
+    /// The Python side already honours `ASTERFUZZ_ISO` and
+    /// `ASTERFUZZ_SEED_IMAGE` (`oracle/config.py`), and the two sides have to
+    /// agree: a run whose engine boots a different image from the runner
+    /// measures a different kernel than the one the findings are about.
+    ///
+    /// They used not to. The engine read only `ASTERFUZZ_WORKDIR`, so
+    /// `ASTERFUZZ_ISO` was accepted by the environment and ignored by the
+    /// engine -- the run booted `<workdir>/asterfuzz.iso` while the operator
+    /// watched a different ISO's md5 and drew conclusions from it.
+    ///
+    /// The explicit variables are applied *after* the workdir, so they win.
     pub fn from_env() -> Self {
+        Self::from_env_with(|k| std::env::var(k).ok())
+    }
+
+    /// The resolution itself, with the environment passed in.
+    ///
+    /// The environment is process-wide and the tests run in parallel, so
+    /// the rule is checked against a map rather than against the real
+    /// environment.
+    pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Self {
         let mut cfg = QemuCfg::default();
-        if let Ok(w) = std::env::var("ASTERFUZZ_WORKDIR") {
+        if let Some(w) = get("ASTERFUZZ_WORKDIR") {
             let w = PathBuf::from(w);
             cfg.seed_image = w.join("seed_ext2.img");
             cfg.target_image = w.join("disk.img");
@@ -144,16 +165,28 @@ impl QemuCfg {
             cfg.console = w.join("console.log");
             cfg.iso = w.join("asterfuzz.iso");
         }
-        if let Ok(s) = std::env::var("ASTERFUZZ_ASTERINAS") {
+        if let Some(s) = get("ASTERFUZZ_ISO") {
+            cfg.iso = PathBuf::from(s);
+        }
+        if let Some(s) = get("ASTERFUZZ_SEED_IMAGE") {
+            cfg.seed_image = PathBuf::from(s);
+        }
+        if let Some(s) = get("ASTERFUZZ_TARGET_IMAGE") {
+            cfg.target_image = PathBuf::from(s);
+        }
+        if let Some(s) = get("ASTERFUZZ_WORKLOAD_IMAGE") {
+            cfg.workload_image = PathBuf::from(s);
+        }
+        if let Some(s) = get("ASTERFUZZ_ASTERINAS") {
             cfg.asterinas = PathBuf::from(s);
         }
-        if let Ok(s) = std::env::var("ASTERFUZZ_ACCEL") {
+        if let Some(s) = get("ASTERFUZZ_ACCEL") {
             cfg.accel = s;
         }
-        if let Ok(s) = std::env::var("ASTERFUZZ_MON_SOCK") {
+        if let Some(s) = get("ASTERFUZZ_MON_SOCK") {
             cfg.mon_sock = PathBuf::from(s);
         }
-        if let Ok(s) = std::env::var("ASTERFUZZ_MINICOV") {
+        if let Some(s) = get("ASTERFUZZ_MINICOV") {
             cfg.minicov = Some(PathBuf::from(s));
         }
         cfg
@@ -380,16 +413,34 @@ impl QemuExec {
         // whole budget on boots that never happened and report a flat, honest
         // looking "0 edges".
         if console.is_empty() && !timed_out {
-            // QEMU's own first line of stderr names the real cause: a lock it
-            // could not take, a missing file, a bad option. The TCG
-            // "doesn't support requested feature" warnings are noise, so the
-            // first line that is not one of those is the one worth showing.
+            // QEMU's own stderr names the real cause: a lock it could not
+            // take, a missing file, a bad option. The "doesn't support
+            // requested feature" warnings are noise, and the accelerator
+            // spells them differently -- TCG says "TCG doesn't support",
+            // KVM says "host doesn't support" -- so the noise filter has to
+            // match the phrase and not the accelerator.
+            //
+            // The order matters too. A warning that happens to come first
+            // is not the reason the guest never spoke; a line that says the
+            // image could not be opened is. So a fatal line wins over a
+            // warning regardless of the order they appear in, and only if
+            // there is no fatal line does the first warning get shown.
             let why = std::fs::read_to_string(&qerr)
                 .ok()
                 .and_then(|t| {
-                    t.lines()
+                    let lines: Vec<&str> = t
+                        .lines()
                         .map(str::trim)
-                        .find(|l| !l.is_empty() && !l.contains("TCG doesn't support"))
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    lines
+                        .iter()
+                        .find(|l| is_fatal_qemu_line(l))
+                        .or_else(|| {
+                            lines
+                                .iter()
+                                .find(|l| !l.contains("doesn't support requested feature"))
+                        })
                         .map(|l| l.to_string())
                 })
                 .unwrap_or_else(|| "qemu said nothing".to_string());
@@ -407,20 +458,38 @@ impl QemuExec {
         // not a corner: a fixture built to be malformed panics during mount
         // every time.
         //
-        // Coverage stays `None` -- there is no blob, and a crash before system
-        // exit has none -- so the round earns no novelty and cannot dilute the
-        // corpus. The oracle judges the console and L1 does the reporting.
-        // A cold boot has no persistent guest to die: QEMU is started and
-        // stopped for this round alone. The flag is cleared so that a
-        // following snapshot round does not mistake this round's ending
-        // for a death it has already counted.
-        self.last_round_dead = false;
+        // A cold boot has no persistent guest to die -- QEMU is started and
+        // stopped for this round alone -- but that is not the same as saying
+        // the guest did not die. A guest that panicked during mount never
+        // reached `[FDONE]` and never printed the exit marker; it died.
+        //
+        // Reporting `dead: false` unconditionally made the run's death
+        // counter read zero for a campaign in which every single boot
+        // panicked: 40 boots, 40 panics, `deaths=0`. The count was not
+        // wrong about the guest, it was wrong about the observation -- and a
+        // reader cannot tell "the kernel was stable" from "the deaths were
+        // never counted" in a log that says zero.
+        //
+        // The guest is dead when it spoke but never finished: the kernel
+        // prints `[FDONE]` when it is done, and a panic stops it before
+        // that. A boot that produced no console at all did not die, it
+        // never started, and that case has already returned an error.
+        let dead = guest_died(&console, timed_out);
+        self.last_round_dead = dead;
+        // The cold-boot path is the one the seed pass and the baseline
+        // phase use, so it is where a cold-boot death has to be counted.
+        // The snapshot path counts its own; without this the counter only
+        // ever saw snapshot rounds and a campaign that ran cold reported
+        // `deaths=0` no matter how many guests it lost.
+        if dead {
+            self.guest_deaths += 1;
+        }
         Ok(RunResult {
             minicov_blob,
             console,
             timed_out,
             dur,
-            dead: false,
+            dead,
         })
     }
 
@@ -665,6 +734,58 @@ disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1 \
         );
         raw.split_whitespace().map(|s| s.to_string()).collect()
     }
+}
+
+/// Does this line of QEMU's stderr name a reason the guest never started?
+///
+/// A warning is not a reason. "host doesn't support requested feature:
+/// CPUID.07H:EBX.hle" is QEMU telling us it did not get the feature it
+/// asked for and carried on regardless -- and on a KVM host it is printed
+/// *before* the line that actually stopped the boot, so a reader shown the
+/// warning first goes looking for a CPU problem that is not there.
+///
+/// Did the guest die during this boot?
+///
+/// The kernel prints `[FDONE]` when it is done. A panic stops it before
+/// that, so a boot that spoke but never finished is a boot whose guest
+/// died. A boot that said nothing at all did not die -- it never started,
+/// and that case is reported as a launch failure instead. A killed boot
+/// (`timeout` had to stop it) is a hang, not a death.
+fn guest_died(console: &str, timed_out: bool) -> bool {
+    let spoke = !console.trim().is_empty();
+    let finished = console.contains("[FDONE]");
+    spoke && !finished && !timed_out
+}
+
+/// Does this line of QEMU's stderr name a reason the guest never started?
+///
+/// A warning is not a reason. "host doesn't support requested feature:
+/// CPUID.07H:EBX.hle" is QEMU telling us it did not get the feature it
+/// asked for and carried on regardless -- and on a KVM host it is printed
+/// *before* the line that actually stopped the boot, so a reader shown the
+/// warning first goes looking for a CPU problem that is not there.
+///
+/// These are the lines that mean the guest never had a chance: the image
+/// could not be opened, the device could not take its lock, the option was
+/// not understood.
+fn is_fatal_qemu_line(line: &str) -> bool {
+    // Case-insensitive: QEMU does not spell these the same way in every
+    // message. "invalid option" and "Invalid parameter" are the same
+    // class of failure, and a match that depends on the capitalisation is
+    // a match that silently stops working when the wording changes.
+    const FATAL: [&str; 9] = [
+        "failed to get",
+        "could not open",
+        "could not be opened",
+        "no such file",
+        "is not a valid",
+        "invalid parameter",
+        "unknown option",
+        "invalid option",
+        "could not set up",
+    ];
+    let lower = line.to_ascii_lowercase();
+    FATAL.iter().any(|needle| lower.contains(needle))
 }
 
 /// Read the HMP monitor's output up to its next prompt.
@@ -921,4 +1042,116 @@ mod tests {
             );
         }
     }
+
+    /// The ISO the operator named is the ISO the guest boots.
+    ///
+    /// `ASTERFUZZ_ISO` used to be read by the Python side and ignored by
+    /// the engine, so a run pointed at one ISO booted another. The operator
+    /// compared md5s of the ISO they *meant* to be running and drew
+    /// conclusions from the wrong kernel -- and the two ISOs in that
+    /// particular case did not even have the same kernel command line, so
+    /// the whole run measured nothing.
+    #[test]
+    fn an_explicit_iso_wins_over_the_workdir() {
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "ASTERFUZZ_WORKDIR" => Some("/w".to_string()),
+                "ASTERFUZZ_ISO" => Some("/explicit/other.iso".to_string()),
+                _ => None,
+            }
+        };
+        let cfg = QemuCfg::from_env_with(env);
+        assert_eq!(cfg.iso, PathBuf::from("/explicit/other.iso"));
+    }
+
+    /// The seed image, likewise, has to be the one that was named.
+    #[test]
+    fn an_explicit_seed_image_wins_over_the_workdir() {
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "ASTERFUZZ_WORKDIR" => Some("/w".to_string()),
+                "ASTERFUZZ_SEED_IMAGE" => Some("/explicit/seed.img".to_string()),
+                _ => None,
+            }
+        };
+        let cfg = QemuCfg::from_env_with(env);
+        assert_eq!(cfg.seed_image, PathBuf::from("/explicit/seed.img"));
+    }
+
+    /// With nothing named, the workdir still decides.
+    #[test]
+    fn the_workdir_still_decides_when_nothing_is_named() {
+        let env = |k: &str| -> Option<String> {
+            (k == "ASTERFUZZ_WORKDIR").then(|| "/w".to_string())
+        };
+        let cfg = QemuCfg::from_env_with(env);
+        assert_eq!(cfg.iso, PathBuf::from("/w").join("asterfuzz.iso"));
+        assert_eq!(cfg.seed_image, PathBuf::from("/w").join("seed_ext2.img"));
+    }
+
+    /// A boot that never happened has to name the reason, and the reason is
+    /// the fatal line in QEMU's stderr -- not the first line.
+    ///
+    /// QEMU prints the accelerator's feature warnings first and the real
+    /// failure after them. The old code took the first non-warning line, so
+    /// a run that could not open the image because another engine held the
+    /// write lock reported the CPUID warning as the cause, and the reader
+    /// went looking for a virtualization problem instead of a lock.
+    #[test]
+    fn a_warning_is_not_the_cause_of_a_failed_boot() {
+        assert!(!is_fatal_qemu_line(
+            "warning: host doesn't support requested feature: CPUID.0x0:00000000:ecx"
+        ));
+        assert!(!is_fatal_qemu_line(
+            "warning: TCG doesn't support requested feature: CPUID.0x0:00000000:ecx"
+        ));
+    }
+
+    /// The lines that do name the cause.
+    #[test]
+    fn the_fatal_lines_are_recognised() {
+        assert!(is_fatal_qemu_line(
+            "qemu-system-x86_64: Could not open 'disk.img': Failed to get \"write\" lock"
+        ));
+        assert!(is_fatal_qemu_line("qemu: could not be opened: Permission denied"));
+        assert!(is_fatal_qemu_line("qemu-system-x86_64: No such file or directory"));
+        assert!(is_fatal_qemu_line("invalid option: -foo"));
+        assert!(is_fatal_qemu_line("qemu: unknown option '-bar'"));
+        assert!(is_fatal_qemu_line("Could not set up machine"));
+        assert!(is_fatal_qemu_line("'disk.img' is not a valid block device"));
+    }
+
+    /// An unrelated line is not a cause. Otherwise every stderr line that
+    /// happens to contain a word would be reported.
+    #[test]
+    fn an_ordinary_line_is_not_a_cause() {
+        assert!(!is_fatal_qemu_line(""));
+        assert!(!is_fatal_qemu_line("warning: ignoring request"));
+    }
+
+    /// A boot that panicked is a death, and the run has to count it.
+    ///
+    /// Reporting `dead: false` unconditionally made a campaign in which
+    /// every boot panicked report `deaths=0` -- 40 boots, 40 panics, zero
+    /// deaths. The count was not wrong about the guest, it was wrong about
+    /// the observation, and a log that says zero cannot be told apart
+    /// from a log that says the kernel was stable.
+    #[test]
+    fn a_panicking_guest_is_a_death() {
+        // A panic: the guest spoke and never printed the exit marker.
+        let panicked = "[    0.123456] kernel panic: attempted to divide by zero\n";
+        assert!(guest_died(panicked, false));
+
+        // A boot that finished: the exit marker is there.
+        let finished = "[    0.123456] Asterinas: [FDONE]\n";
+        assert!(!guest_died(finished, false));
+
+        // A boot that never started is not a death. It is a launch
+        // failure, which is reported separately.
+        assert!(!guest_died("", false));
+
+        // A killed boot is a hang, not a death.
+        assert!(!guest_died("[    0.123456] booting\n", true));
+    }
+
 }

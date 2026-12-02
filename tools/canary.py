@@ -33,7 +33,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
-from oracle.checks.l1_crash import parse_panic  # noqa: E402
+from oracle.checks.l1_crash import parse_panic, panic_kind  # noqa: E402
 
 # What the guest prints for each syscall it issued:
 #   [SX 7] openat r=3 e=0
@@ -49,40 +49,12 @@ SX_RE = re.compile(r"\[SX\s+(\d+)\]\s+(\w+)\s+r=(-?\d+)\s+e=(-?\d+)")
 #
 # So a panic is identified by *what went wrong*, which is a property of the bug
 # rather than of the file it currently lives on. The line number is still
-# recorded, in the report, because it is what a human needs in order to look --
+# recorded, in the report, because that is what a human needs in order to look --
 # but it is not the identity.
 #
-# Ordered: `unwrap` and `expect` come last because nearly every Rust panic ends
-# in a note mentioning them, and matching those first would file an arithmetic
-# overflow as an unwrapped Option.
-PANIC_KINDS = (
-    ("divide by zero", "divide-by-zero"),
-    ("division by zero", "divide-by-zero"),
-    ("attempt to subtract with overflow", "sub-overflow"),
-    ("attempt to add with overflow", "add-overflow"),
-    ("attempt to multiply with overflow", "mul-overflow"),
-    ("index out of bounds", "index-oob"),
-    ("slice index starts at", "slice-oob"),
-    ("range end index", "slice-oob"),
-    ("no entry found", "unwrap-none"),
-    ("unwrap", "unwrap-none"),
-    ("expected", "expect-none"),
-)
-
-
-def panic_kind(message):
-    """The stable half of a panic: what went wrong, not where.
-
-    Ordering matters -- `unwrap` and `expect` are last because nearly every
-    Rust panic message ends in a note mentioning them, and matching those first
-    would classify an arithmetic overflow as an unwrapped Option.
-    """
-    low = message.lower()
-    for needle, kind in PANIC_KINDS:
-        if needle in low:
-            return kind
-    return "other"
-
+# The classification itself lives in the oracle, so the fuzzer's dedup key and
+# the canary's baseline key cannot drift apart: one tool filing a panic under
+# a different name than the other would make a new bug look like a known one.
 
 EXIT_OK = 33            # (ExitCode::Success 0x10 << 1) | 1
 EXIT_PANIC = 65         # (ExitCode::Failure 0x20 << 1) | 1
@@ -218,6 +190,19 @@ def boot_case(rec, manifest, seed_bytes, work, env, timeout_s=150):
 # the run
 # --------------------------------------------------------------------------
 
+def _guest_spoke(console: str) -> bool:
+    """Did the guest say anything at all?
+
+    The kernel's first line and the init script's first line are the two
+    markers a working boot always has. A console with neither is a boot
+    whose output went somewhere else -- the VGA console, which QEMU runs
+    with `-display none` -- and every observation drawn from it would be an
+    observation of nothing.
+    """
+    return ("Spawn the first kernel thread" in console
+            or "[X0] up" in console)
+
+
 def run_case(rec, ctx):
     work = os.path.join(ctx["scratch"], rec["id"])
     shutil.rmtree(work, ignore_errors=True)
@@ -235,6 +220,29 @@ def run_case(rec, ctx):
     expects, enabled, notes = [], [], []
     if rec["kind"] == "program":
         expects, enabled, notes = predict(rec_case, ctx)
+    # A guest that never reached userspace has to be a harness error, not
+    # a set of results.
+    #
+    # The canary used to read "the case did not reproduce" as "the
+    # divergence is gone", and printed VANISHED for every one of them. That
+    # is what happened when the ISO's kernel command line had no
+    # `console=ttyS0`: the guest booted fine and printed to the VGA
+    # console, which QEMU runs with `-display none`, so the serial log was
+    # empty, every observation was empty, and the report said the whole
+    # baseline had been fixed.
+    #
+    # Two markers bracket what a working boot looks like: the kernel's own
+    # first line, and the init script's. An image case boots the ISO's
+    # initramfs and a program case the runner's, so only the first marker
+    # is common to both.
+    if not obs["timed_out"] and not _guest_spoke(obs["console"]):
+        return {"id": rec["id"], "error": "the guest produced no output at "
+                "all (no kernel banner and no '[X0] up' on the serial "
+                "console); the ISO's kernel command line probably has no "
+                "console= and everything it printed went to the VGA "
+                "console, so nothing was observed",
+                "findings": [], "l2": [], "unmodelled": [], "notes": [],
+                "secs": obs["secs"]}
     findings = l1_findings(obs["console"], obs["rc"], obs["timed_out"])
     l2 = l2_findings(obs["console"], expects, enabled, notes)
     # A retained case (canary/images.json) carries the program that produced
@@ -378,6 +386,15 @@ def main():
     ap.add_argument("--timeout", type=int, default=150)
     ap.add_argument("--only", default=None,
                     help="comma-separated case ids or prefixes (p0, c1)")
+    ap.add_argument("--queue-dir", default=None,
+                    help="also run every .prog in this directory (the "
+                         "engine's queue). The queue's entries are named "
+                         "after the worker that produced them, not after "
+                         "canary cases, so they cannot be selected with "
+                         "--only: --only matches canary case ids, and the "
+                         "nightly used to pass queue filenames to it, which "
+                         "matched nothing and made the run a no-op that "
+                         "reported no findings and exited 0.")
     ap.add_argument("--update", action="store_true",
                     help="rewrite the baseline from what this run observed")
     ap.add_argument("--no-new-is-fine", action="store_true",
@@ -411,11 +428,57 @@ def main():
     program_cases = [c for c in manifest["cases"] if c["kind"] == "program"]
     manifest["carrier"] = min(program_cases, key=lambda c: c["ops"])
     cases = manifest["cases"]
+    available = len(cases)
 
     if args.only:
         wanted = [w.strip() for w in args.only.split(",") if w.strip()]
         cases = [c for c in cases if any(c["id"] == w or c["id"].startswith(w)
                                          for w in wanted)]
+        if not cases:
+            # --only selects canary case ids. Passing anything else -- the
+            # engine's queue filenames, say -- selects nothing, and a run
+            # that selected nothing must not be mistaken for a run that
+            # found nothing.
+            print("INFRA: --only %s selected none of the %d available cases"
+                  % (",".join(wanted[:8]), available))
+            return 3
+
+    # The engine's queue: the inputs the campaign found. They are named
+    # after the worker that produced them ("0-12345-seed7"), not after
+    # canary cases, which is why they cannot be selected with --only.
+    if args.queue_dir:
+        if not os.path.isdir(args.queue_dir):
+            sys.exit("INFRA: queue directory not found: %s" % args.queue_dir)
+        for name in sorted(os.listdir(args.queue_dir)):
+            if not name.endswith(".prog"):
+                continue
+            path = os.path.join(args.queue_dir, name)
+            if not os.path.isfile(path):
+                continue
+            # The queue lives outside the canary directory, so the path is
+            # absolute: boot_case and predict both join it onto the
+            # manifest's directory, and os.path.join with an absolute
+            # second argument ignores the first.
+            qrec = {
+                "id": "q-" + name[:-len(".prog")],
+                "kind": "program",
+                "domain": "queue",
+                "note": "engine queue entry %s" % name,
+                "ops": 0,
+                "file": path,
+                "sha256": None,
+            }
+            try:
+                from oracle.program import deserialize
+                qrec["ops"] = len(deserialize(open(path, "rb").read(),
+                                             for_execution=True).syscalls)
+            except Exception:
+                # A queue entry the model cannot parse is still worth
+                # booting: it is an input the campaign thought was
+                # interesting, and L1 (a panic, a hang) does not need a
+                # model.
+                pass
+            cases = cases + [qrec]
 
     for path, what in ((args.iso, "ISO"), (args.ovmf, "OVMF")):
         if not os.path.exists(path):
@@ -495,6 +558,8 @@ def main():
               "vanished": verdict["vanished"], "skipped": dropped,
               "cases_no_longer_reproducing": coverage,
               "harness_errors": [o["id"] for o in errors],
+              "cases_selected": len(cases),
+              "cases_run": len(results),
               "results": [{k: o.get(k) for k in
                            ("id", "rc", "secs", "findings", "l2",
                             "panic_at", "unmodelled", "error")}
@@ -529,6 +594,15 @@ def main():
 
     if errors:
         return 2
+    # A run that selected cases and ran none of them is an infrastructure
+    # failure, not a clean run. The nightly used to select the engine's
+    # queue by passing the queue's filenames to --only, which matches canary
+    # case ids and therefore matched nothing: zero cases ran, zero findings
+    # came out, and the run exited 0 -- a green nightly that had evaluated
+    # nothing at all.
+    if len(results) == 0 and len(cases) > 0:
+        print("INFRA: %d cases selected, 0 ran" % len(cases))
+        return 3
     if verdict["new"] and not args.no_new_is_fine:
         return 1
     return 0

@@ -73,6 +73,38 @@ class ShadowReplay:
             return canon(path)
         return None                             # a descriptor we cannot name
 
+    def _rename_paths(self, sc, name):
+        """The (old, new) paths of a rename, whichever syscall it was.
+
+        The three renames take their arguments in different places:
+        `rename(old, new)` is two pathnames, `renameat(olddirfd, old,
+        newdirfd, new)` and `renameat2(olddirfd, old, newdirfd, new, flags)`
+        are four with the descriptors first.
+
+        The shadow tree used to handle only `renameat2`, so a program that
+        renamed through `renameat` or `rename` left the shadow tree
+        unchanged -- and the L3 comparison then reported the *source* as
+        "missing" and the destination's new mode as a mismatch. Neither was
+        true: the guest had done exactly what the program asked.
+        """
+        if name == "rename":
+            return (self._plain(self._a(sc, 0)), self._plain(self._a(sc, 1)))
+        return (self._abs(self._a(sc, 0), self._a(sc, 1)),
+                self._abs(self._a(sc, 2), self._a(sc, 3)))
+
+    def _plain(self, path_arg):
+        """Resolve a pathname that has no directory descriptor.
+
+        `rename(old, new)` names its two paths outright: there is no
+        dirfd to resolve a relative path against, so a relative one is
+        taken against the root, which is where the kernel takes it when
+        the process has no directory to change to.
+        """
+        path = self._s(path_arg)
+        if path is None:
+            return None
+        return canon(path)
+
     def _follow(self, path):
         """Resolve the final symlink chain through the tree, or None.
 
@@ -238,6 +270,31 @@ class ShadowReplay:
             node["size"] = length
             node["size_tol"] = EXACT_SIZE_TOLERANCE
             return True
+        if name == "fallocate":
+            ent = self._fd(self._a(sc, 0))
+            mode = self._n(self._a(sc, 1))
+            off = self._n(self._a(sc, 2))
+            length = self._n(self._a(sc, 3))
+            if ent is None or mode is None or off is None or length is None:
+                return False
+            if ent[3] != "file":
+                return False
+            node = self.t.nodes.get(ent[0])
+            if node is None:
+                return False
+            # Only the plain allocate changes the length, and only when the
+            # range reaches past the old end. The guest's
+            # `fallocate(fd, 0, 0, 4096)` left a 100-byte file 4096 bytes
+            # long; the shadow kept 100, and the L3 size check reported
+            # "size /d1/a_rw: 4096 != 100" -- a mismatch the kernel never
+            # made.
+            if mode != 0 or length <= 0:
+                return True
+            end = off + length
+            if end > node["size"]:
+                node["size"] = end
+                node["size_tol"] = EXACT_SIZE_TOLERANCE
+            return True
         if name == "sendfile":
             out = self._fd(self._a(sc, 0))
             if out is None:
@@ -267,17 +324,23 @@ class ShadowReplay:
                 return False
             self.t.nodes[path] = self.t._node("dir", nlink=2)
             return True
-        if name == "unlinkat":
-            path = self._abs(self._a(sc, 0), self._a(sc, 1))
+        if name in ("unlinkat", "unlink"):
+            if name == "unlink":
+                path = self._plain(self._a(sc, 0))
+            else:
+                path = self._abs(self._a(sc, 0), self._a(sc, 1))
             if path is None or path not in self.t.nodes:
                 return False
             del self.t.nodes[path]
             return True
-        if name == "renameat2":
-            old = self._abs(self._a(sc, 0), self._a(sc, 1))
-            new = self._abs(self._a(sc, 2), self._a(sc, 3))
+        if name in ("renameat", "renameat2", "rename"):
+            old, new = self._rename_paths(sc, name)
             if old is None or new is None or old not in self.t.nodes:
                 return False
+            # The destination's own inode goes away and the source's takes
+            # its place, so the destination's mode, owner and size are the
+            # source's. Measured on Linux 5.15: renaming a 0644 file onto a
+            # 0000 file leaves the destination with mode 0644.
             self.t.nodes[new] = self.t.nodes.pop(old)
             for k in [k for k in list(self.t.nodes)
                       if k.startswith(old.rstrip("/") + "/")]:

@@ -466,8 +466,7 @@ _add(_sc("readlinkat", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
 # metadata -------------------------------------------------------------------
 _add(_sc("fchmod", [ArgSpec("fd", "FD_ANY"), ArgSpec("mode", "MODE")]))
 _add(_sc("fchmodat", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
-                      ArgSpec("mode", "MODE"), ArgSpec("flags", "TABLE",
-                                                        table="AT_FLAGS_NO_RM")]))
+                      ArgSpec("mode", "MODE")]))
 _add(_sc("fchown", [ArgSpec("fd", "FD_ANY"), ArgSpec("uid", "UID"),
                     ArgSpec("gid", "UID")]))
 _add(_sc("fchownat", [ArgSpec("dirfd", "DIRFD"), ArgSpec("path", "PATH"),
