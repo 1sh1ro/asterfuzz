@@ -1,9 +1,11 @@
 # 星绽OS文件系统模糊测试方案
 
-> **已被 `docs/PROPOSAL.md`（v2）取代。** 本文保留为历史记录：其中的 TCG 插件覆盖、
+> 这份提案及其数据属于项目早期阶段。当前实现见[文档索引](README.md)，后续实验及复核见 [FINDINGS_LEDGER.md](FINDINGS_LEDGER.md)。
+
+> 原提案曾引用 v2 方案，当前仓库未收录该文件。其中的 TCG 插件覆盖、
 > 双模式引擎、"覆盖反馈负收益"、镜像几何变异等部分已被后续实测改写（TCG 路径已删除；
 > 覆盖信号改为分桶特征；引导的结构缺陷已修但收益在当前预算下测不出；镜像维度的实测
-> 结论见 PROPOSAL v2 §3.4 与 `docs/FINDINGS_LEDGER.md` §1b–§1e）。
+> 结论见 [FINDINGS_LEDGER.md](FINDINGS_LEDGER.md) §1b–§1e）。
 
 ## 面向 Rust 内核的文件系统模糊测试：asterfuzz
 
@@ -252,7 +254,7 @@ init 脚本每次启动都**挂载镜像并递归列出整个目录树**（这�
 | `chown:1:0` | **未出现** | **boot 25** |
 
 > 注：这组对照用的是旧信号（整核函数、无基线扣除），而且那次运行里 fixture 构建失败、
-> 实际按 pristine-only 跑。两项条件后来都补齐，重测见 `docs/PROPOSAL.md` §3.3 与 `docs/FINDINGS_LEDGER.md` §1b。
+> 实际按 pristine-only 跑。两项条件后来都补齐，重测见 [FINDINGS_LEDGER.md](FINDINGS_LEDGER.md) §1b。
 
 **盲跑更快、发现更多，而且找到了覆盖跑漏掉的两条确认漏洞。** 盲跑是真的没有反馈可用：
 `corpus` 全程为 0，`main.rs` 里每个种子无条件进 `pool`（第 406 行）、只有 novelty 用例

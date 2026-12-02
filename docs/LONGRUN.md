@@ -1,6 +1,8 @@
 # 长时间运行
 
-一次 campaign 的预算是 boot 次数，每轮一次完整 QEMU 启动。实测：14 上约 22 秒一轮（`-accel kvm`），HPCCUBE 上约 40 秒（`-accel kvm`），122 上约 15 秒（`-accel tcg`，该机没有 `/dev/kvm`）。启动耗时取决于机器，无法从加速器直接推断。几个小时就是几百到一千轮。
+Rust 引擎的构建和参数见[引擎说明](../engine/README.zh-CN.md)。
+默认每轮冷启动，传入 `-snapshot` 后优先使用 fixture 的快照。Python runner
+每轮冷启动。[执行模式与历史耗时](SNAPSHOT.md)
 
 ## 预算是墙钟时间，不是轮数
 
@@ -61,92 +63,37 @@ QEMU 启动失败时 stderr 第一行往往是加速器的 feature warning（`ho
 真正的原因在后面几行。engine 现在在 stderr 里找**致命行**（镜像打不开、拿不到锁、选项不认识），
 找不到才退而显示 warning。两个 engine 共享一个工作目录时，真实原因就是 `disk.img` 的写锁争用。
 
-## 每个实例一份工作目录
+## 工作目录
 
-并行实例之间只允许共享只读文件（ISO、种子镜像、OVMF）。其余全部跟着 `ASTERFUZZ_WORKDIR` 走：
+独立运行可以共享只读的 ISO、种子镜像和 OVMF。每个实例为可变的磁盘、程序、
+串口日志、monitor socket 和覆盖率输出指定自己的路径。引擎的 `-out` 控制报告
+和语料的输出位置，QEMU 路径通过 `ASTERFUZZ_WORKDIR` 和
+`ASTERFUZZ_MON_SOCK` 等配置。自行构建 fixture 的并发引擎也需要独立的 fixture
+目录。内置 `-workers` 调度器只拆分 `-out` 目录，worker 继承相同的 QEMU 工作路径和
+fixture 配置。涉及并发冷启动或快照回退时，要核对这些路径是否存在共享写入。
+[Rust 配置](../engine/README.zh-CN.md#运行) · [Python 配置](../oracle/config.py)
 
-| 文件 | 用途 |
+## 运行日志
+
+| 信号 | 含义 |
 |---|---|
-| `disk.img` | 本轮被测镜像 |
-| `ops.img` | 本轮程序 |
-| `console.log` | 本轮串口输出 |
-| `qemu_stderr.log` | QEMU 启动失败的原因 |
-| `mon.sock` | HMP monitor |
-| `mc/` | 覆盖率 blob |
-| `crashes/` | 崩溃现场 |
+| `boots=`（Rust） | 已执行的轮次，包含快照恢复后的轮次 |
+| `coverage_dumps=`（Rust） | 成功与预期的覆盖率导出数 |
+| `deaths=`、`recoveries=`（Rust） | 常驻快照进程退出和恢复的计数 |
+| `LAUNCH_FAIL`（Python） | 本轮没有可供判定的 console |
+| `qemu_stderr.log` 或快照 guest 的 `*.qemu_stderr.log` | QEMU 启动诊断 |
+| `distinct_findings=`（Rust）或 `unique_bugs=`（Python） | 去重键数量，可据此定位待复核的发现 |
 
-早先 `qemu_stderr.log` 放在 `ASTERFUZZ_ASTERINAS` 下，所有实例共用一个文件：一个实例删除它时另一个正在写，HPCCUBE 上 wd8 因此抛 `FileNotFoundError` 退出。现在它在工作目录里。
+判断启动失败时，优先使用执行器状态、串口和 QEMU stderr。每轮耗时会随工作负载和
+机器变化。Python runner 连续三次启动失败时中止运行。
+[Python 运行循环](../runner/main.py) · [Rust 执行器](../engine/src/executor.rs)
 
-## sbatch 模板
+## 产物
 
-```bash
-#!/bin/bash
-#SBATCH -p Agent0
-#SBATCH -t 40
-#SBATCH --cpus-per-task=8
-#SBATCH -o /public/home/USER/camp/summary.log
+引擎用 `-seeds` 读取已有语料。入队的 `.prog` 和 `.feats` 可用
+`tools/cmin.py` 蒸馏。Python runner 的 `queue/` 保存自己的程序和元数据，
+与 Rust 的覆盖率文件布局不同。Python runner 的首次崩溃签名及现场在
+`WORKDIR/crashes/`。[工具索引](../tools/README.md)
 
-BASE=/public/home/USER/camp
-mkdir -p "$BASE"
-cd /public/home/USER/asterfuzz
-export PATH=/public/software/apps/anaconda3/2023.09/bin:$PATH
-export ASTERFUZZ_ISO=$HOME/asterfuzz.iso
-export ASTERFUZZ_SEED_IMAGE=$HOME/seed_ext2.img
-export ASTERFUZZ_OVMF=$HOME/OVMF.fd
-export ASTERFUZZ_ASTERINAS=$HOME
-export ASTERFUZZ_QEMU=$HOME/qemu62/bin/qemu-system-x86_64
-export ASTERFUZZ_CPU=host
-export ASTERFUZZ_ACCEL=kvm
-export ASTERFUZZ_SKIP_BUILD=1
-export ASTERFUZZ_LLVM_PROFDATA=$(find $HOME/llvm-tools-nightly-* -name llvm-profdata | head -1)
-
-ROUNDS=${1:-500}
-for i in 1 2 3 4 5 6 7 8; do
-  W=$BASE/wd$i
-  rm -rf "$W"; mkdir -p "$W/mc"
-  (
-    export ASTERFUZZ_WORKDIR=$W
-    export ASTERFUZZ_MINICOV=$W/mc
-    export ASTERFUZZ_MON_SOCK=$W/mon.sock
-    python3 -m runner.main run -n "$ROUNDS" --seed "$i" > "$BASE/log$i.txt" 2>&1
-  ) &
-done
-wait
-echo "== DONE =="
-```
-
-`ASTERFUZZ_SKIP_BUILD=1` 让驱动直接用预构建 ISO，不再找内核树编译 `sysexec`。
-
-## 启动失败的处理
-
-QEMU 没起来时串口是空的。这种轮次不进判定：没有 console 就没有内核行为可读，硬判会把镜像里每个路径都报成 `missing`。HPCCUBE 上被锁住的 `disk.img` 就是这样变成每轮十几条 L3 发现的。
-
-现在的行为：
-
-- `Executor.boot()` 返回第四个值 `launched`，等于 `bool(console.strip())`；
-- 未启动的轮次打印 `[af] LAUNCH_FAIL round N (0.2s); not judged`，跳过判定，也不把该程序记为已跑过；
-- 连续三次启动失败直接 `SystemExit`，因为那说明 harness 坏了，与内核无关。
-
-配套的清理改了：QEMU 跑在 `sh -c 'cd ... && timeout N qemu'` 下面，直接子进程是 shell。`_kill_tree` 用 `os.killpg` 杀掉整个进程组（`start_new_session=True`），否则 QEMU 会活着继续持有 `disk.img` 的写锁，后面每一轮都在 0.2 秒内失败。
-
-## 看什么
-
-| 位置 | 含义 |
-|---|---|
-| `logN.txt` 的 `[NNN] ... new_feats= cov_total= queue= dur=` | 每轮的覆盖率增量、并集、队列长度、耗时 |
-| `logN.txt` 的 `findings=` 行 | 结束时去重后的发现数 |
-| `crashes/crashes.jsonl` | 每次崩溃一行：轮次、签名、父代 |
-| `crashes/<round>_<idx>.{prog,img,console,txt}` | 某个签名第一次出现时的现场，可直接重放 |
-| `LAUNCH_FAIL` | harness 层面的失败，与内核无关 |
-
-一轮 `dur` 明显低于常态（0.2 秒）就是启动失败，不是跑得快。`ops=0/70` 同理：一条调用都没执行。
-
-## 结束之后
-
-崩溃现场在 `WORKDIR/crashes/`。先用 `tools/repro.sh <prog> <workdir>` 单独重放，确认签名仍在，再用 `tools/minimize.py` 缩减。
-
-`WORKDIR/queue/` 里是本次运行保留的程序：`.prog`、`.txt`（可读形式）、`_meta.json`，扰动轮还带 `.img`。runner 没有“继承上次语料”的参数，这些条目作为现场记录保留；要续跑就从同一条命令重新开始（`--seed` 固定时轨迹可复现）。
-
-Rust 引擎可以从已有语料续跑：`-seeds <dir>`。语料蒸馏用 `tools/cmin.py --features <dir-of-.feats> --apply <dest> --queue <src>`，其中 `.feats` 是引擎每轮 dump 的特征文件，runner 的队列不产出这些文件。
-
-对照基线跑 `tools/canary.py --scratch <dir> --out report.json`，ISO、OVMF、种子镜像从 `SMOKE_ISO`、`SMOKE_OVMF`、`SMOKE_SEED` 读，或在命令行直接给。
+[历史 sbatch 模板](https://github.com/1sh1ro/asterfuzz/blob/ad05e945bc53a45ac4f15e33fa0d1b15996da863/docs/LONGRUN.md#sbatch-模板)使用 Python runner 和当时
+的集群路径。

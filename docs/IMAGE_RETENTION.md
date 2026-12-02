@@ -16,13 +16,13 @@
 覆盖是"程序在固定镜像上"的测量；FINDINGS_LEDGER §1f 实测 15× boots 只换来
 约 +2% 覆盖。拿饱和信号做排序，等于随机选。
 
-**候选 3（采用）：镜像让内核答错过，或镜像本身是 guest 能分辨的状态。**
+**候选 3（采用）：发现项指向的镜像，以及镜像的具名字段差异。**
 两条证据轴，全部复用仓库里已有的、load-bearing 的判定：
 
-1. **finding-backed**：`findings.json` 的每条 finding 已带
-   `fixture`/`image_id`（FNV 内容哈希）/`input`/`dirty` 四字段
-   （`engine/src/oracle.rs:16-31`）。镜像在 confirmed divergence 背后，
-   它天然是回归用例——与 `canary/known-divergences.json` 钉签名同一逻辑。
+1. **finding-backed** 使用 `findings.json` 记录的 `fixture`、`image_id`（FNV 内容哈希）、
+   `input` 和 `dirty`。这些字段用于追溯和选择待复核的候选。冷启动路径选中的 fixture
+   可能与实际暂存的种子镜像不同，归因时要核对本轮输入。
+   [记录字段](../engine/src/oracle.rs) · [轮次分派](../engine/src/main.rs)
 2. **字段差分闸门**：`analyze_img.describe_bytes`（`oracle/analyze_img.py:91`）
    把镜像对种子的差异报成 ext2 具名字段行（i_mode/i_uid/i_size/i_links_count/
    i_block[]/dirent/超级块字段）。`mountable()` 单独用是弱闸门——
@@ -71,11 +71,10 @@
 - boot 路径：`image_delta` 用例 → `mkcanary.build_image_delta`（种子 + delta，
   哈希校验）→ `disk.img`；带配对 `.prog` 的用例用它做 workload，成为语义探针；
   不带的用 carrier（最小程序），退化为 bare-mount 探针。
-- **判定**：带程序的留存用例跑完整 oracle（`oracle.check`，pre = 种子+delta，
-  post = guest 回写的 `disk.img`）——L1/L2 的串口解析看不到 L3/L4 的
-  ownership/integrity 证据，而留存用例的证据通常恰恰是 L3（实测重放
-  `priv:dd8b4383a440`，见下）。旧 oracle（无 `base_image` 形参）按
-  `inspect.signature` 降级为 L1-only，不会崩。
+- 带配对程序的留存用例可以进入 `oracle.check()`。Canary 在这条路径传入
+   `strict_image=False`，所以依赖严格镜像的 `l2.errno` 和 `l4.leak` 不会应用。
+   默认清理发生在读取轮后 `disk.img` 之前，依赖该盘的检查缺少轮后证据。
+   `--keep` 保留盘文件，各检查仍受自己的证据门控。[Canary 判定](../tools/canary.py)
 - 三向判定（new/known/vanished）与基线机制不变；留存用例的签名按
   `canary/known-divergences.json` 同样入库。
 
@@ -102,7 +101,7 @@
 `--force` 只在换种子镜像后重选时使用；跨种子合并会被拒绝（delta 对错基静默
 解码出"合理"镜像，宁可挡下）。
 
-限制：engine 侧冷启动运行没有 queue/（`out/` 只有 `int*.prog`/console/
-findings.json），此类运行靠 `findings.json` 的 fixture 路径回溯；fixture
-目录仍在盘上时可用，已清理时无源可留——这是引擎"镜像冻结、不落盘"现状的
-边界，不是本机制能单方面解决的。
+Rust 引擎会创建 `queue/`，保留的输入以 `.prog` 和 `.feats` 写出。
+留存工具从队列里读取 `.img` 候选，也可以从 `findings.json` 读取仍存在的
+`fixture` 路径。Rust 队列里的程序和特征文件本身不携带对应的镜像字节。
+[队列写入](../engine/src/main.rs) · [留存输入](../tools/retain_images.py)

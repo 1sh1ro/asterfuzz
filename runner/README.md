@@ -10,6 +10,9 @@ It remains here for two reasons:
 * it is an independent search policy over the same oracle, useful as a control
   arm when measuring the engine.
 
+The runner launches a new QEMU for each case. The Rust engine's `-snapshot`
+flag is documented under [VM execution](../docs/SNAPSHOT.md).
+
 ```
 main.py       CLI: run / show / oracles
 fuzzer.py     QEMU Executor, feedback features, corpus sampling
@@ -18,8 +21,8 @@ mkseeds.py    seed corpus builder (also used by the engine's documented flow)
 ```
 
 The semantic half is in `oracle/` (model, checks, program contract, filesystem
-drivers, fixture builder). The only shared definitions are `oracle/syscalls.py`
-→ `engine/syscalls.txt`, the `AFS1` wire format, and the bridge's
+drivers, fixture builder). The engine and runner share the syscall definitions and the `AFS1` wire format.
+The engine's Python bridge also uses the
 `{"version": 1, "findings": [...]}` envelope; `tests/test_program_wire.py`,
 `tests/test_bridge_schema.py` and `engine/src/prog.rs` pin them.
 

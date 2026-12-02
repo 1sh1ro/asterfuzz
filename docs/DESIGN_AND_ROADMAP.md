@@ -1,5 +1,7 @@
 # Asterfuzz：面向 Asterinas 操作系统的文件系统模糊测试与验证方案
 
+> 这份设计记录原型阶段的结果和计划。当前实现见 [ARCHITECTURE.md](ARCHITECTURE.md)，实验及复核见 [FINDINGS_LEDGER.md](FINDINGS_LEDGER.md)。
+
 ---
 
 ## 一、 技术背景与前沿对比

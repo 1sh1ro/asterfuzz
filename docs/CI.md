@@ -1,69 +1,50 @@
 # CI
 
-四层，逐层变贵。前两层只回放已知的东西，后两层才去找新的 bug。
+| 层 | 触发 | 执行 | 用途 |
+|---|---|---|---|
+| L0 | push / PR | 托管与自托管 | 离线回归、知识库校验、真实 guest 冒烟 |
+| L1 | main push / 手动 | 自托管，60 分钟 | 回放 canary 并与已知签名比较 |
+| L2 | 每天 18:10 UTC / 手动 | 自托管，运行任务 6 小时上限 | 继承语料执行引擎、蒸馏、准备草稿 |
+| L3 | 周六 20:30 UTC / 手动 | 自托管，运行任务 12 小时上限 | 校验新种子、执行引擎和 canary |
 
-| 层 | 触发 | 运行位置 | 时长上限 | 做什么 |
-|---|---|---|---|---|
-| L0 | push / PR | GitHub 托管 + 自托管 | 分钟级 | 测试、基线可复现、算子表校验、一次真实启动 |
-| L1 | push / 手动 | 自托管（带 QEMU） | 60 分钟 | 差分 canary |
-| L2 | 每天 18:10 UTC | 自托管 | 长 | 继承语料跑引擎，蒸馏，草拟 issue |
-| L3 | 每周六 20:30 UTC | 自托管 | 最长 | 全新种子镜像，双模式比对 |
+L0 的自托管任务、L1 和 L3 使用 `asterfuzz-boot` 并发组。
+L2 使用独立的 `asterfuzz-nightly`，因此可以与该组重叠。运行隔离需要核对
+镜像、monitor、输出目录等可写资源的实际路径。
+[L0](../.github/workflows/l0.yml) · [L1](../.github/workflows/l1.yml) ·
+[L2](../.github/workflows/l2-nightly.yml) · [L3](../.github/workflows/l3-weekly.yml)
 
-自托管的三个作业共享 `asterfuzz-boot` 并发组：它们用同一份 ISO、同一份 OVMF 和同一个 scratch 目录，两个 QEMU 同时跑会产生与内核 bug 无法区分的失败。
+## L0 离线回归与冒烟
 
-## L0：仓库可测化
+托管任务运行 Python 测试，校验 canary 的可重复生成，并检查选择器、算子表和
+diff 路由。自托管的 `kb-drift` 对已部署的内核树核对知识库，
+`boot-smoke` 启动一次 guest 并上传串口日志。
+[L0 workflow](../.github/workflows/l0.yml)
 
-三个作业。
+## L1 差分 canary
 
-`oracle-regression`（托管 runner）：
+`canary/manifest.json` 当前有 33 个程序用例与 7 个镜像用例。存在额外的镜像留存
+清单时，canary 也会载入其中的用例。L1 可按内核改动路径选择用例，然后校验种子镜像
+并回放。报告中的 `known` 表示已知签名再次出现，`new` 表示新签名，
+`vanished` 表示已选用例中未观测到的基线签名。一次消失也可能源于判据未生效，
+需要结合用例和证据判断。`harness_errors` 记录执行基础设施失败。
+普通 canary 程序走 L1/L2。带配对程序的留存镜像可调用完整 oracle 入口，
+严格比较关闭，默认清理也会影响轮后镜像的可用性。[留存判定](IMAGE_RETENTION.md)
+[Canary 实现](../tools/canary.py) · [L1 workflow](../.github/workflows/l1.yml)
 
-- `pytest tests/ -q` —— 模型语义、各层门控、掉电矩阵、两个越权不变式；
-- `tools/mkcanary.py --check canary` —— 提交的 canary 清单能由生成器重现；
-- `tools/select_cases.py` 的选择器自检；
-- `tools/operators.py validate` —— 算子知识库的锚点仍然指向它声称的函数；
-- 给一份内核 diff，检查它能不能规划成算子三元组。
+## L2 每夜
 
-`kb-drift`（自托管，需要内核树）：报告被构建的内核，用 `operators.py validate` 重新解析每个锚点，把漂移分类成 `edited` / `moved` / `ambiguous` / `gone`，并重算系统调用可达图与手写域规则实际能到达的东西。锚点是 `{file, symbol, sha256}`，从不用行号。
+Nightly 用自托管机上的已部署引擎执行用例，并尝试蒸馏输出队列。
+Canary 的 `--only` 只筛选已载入清单的用例 ID。当前 workflow 把队列文件名传给
+这个参数，队列程序未加入 canary 清单。因此回放步骤无法保证逐条评估新队列。
+[当前 nightly](../.github/workflows/l2-nightly.yml) ·
+[Canary 选择逻辑](../tools/canary.py)
 
-`boot-smoke`（自托管）：报告生效的配置，启动一次真实 guest，上传 console。它检查整条链路是否还在，不判断内核行为。
+## L3 每周
 
-## L1：差分 canary
+Weekly 重新构造两份种子镜像并比较哈希。Canary 显式使用新种子，执行的是
+仓库清单中的用例。引擎调用没有传入新种子的 `-seedimg`，也没有接线把引擎队列
+作为同一批用例交给 canary。当前两段报告的对照关系要以各自输入为准。
+[当前 weekly](../.github/workflows/l3-weekly.yml)
 
-`canary/` 里有 40 个冻结用例：33 个程序用例，每个（系统调用族 × 权限情形）格子一个；加 7 个镜像探针，即已确认 bug 的最小形式与对照组。
-
-流程：
-
-1. `select_cases.py` 按改动的内核路径缩小用例集；没有给路径时跑全集，并在报告里说明。
-2. `verify_seed.py` 对着种子镜像的声明表检查 51 条路径。镜像过期会安静地扭曲此后每一次比较，所以每次重验，不信任。
-3. `canary.py --jobs 4` 回放。
-4. 三方判定：
-
-| 结果 | 含义 | 构建 |
-|---|---|---|
-| `known` | 基线里的签名仍然出现 | 绿 |
-| `new` | 出现基线里没有的签名 | 红 |
-| `vanished` | 基线里的签名没有出现 | 黄（已修复，或回归到别处） |
-
-二值通过/失败分不出“修好了”和“坏掉了”，所以判定是三方的。被跳过的用例（例如选择器没有选中）单独记为 `skipped`，不与 `vanished` 混在一起。
-
-## L2：每夜
-
-1. 报告继承下来的语料状态。
-2. 跑引擎，默认 500 轮。覆盖率来自 guest 内建 minicov，经 monitor `memsave` 导出，`llvm-profdata` 解析。
-3. `tools/cmin.py` 用集合覆盖把长大的语料蒸馏回最小集合。
-4. 把保留下来的种子推进每夜语料。
-5. `canary.py` 对新条目判定。
-6. 对每个新签名生成一份 Markdown 草稿（`tools/draft_issues.py`）。只有 oracle 判断得了的发现才进入草稿步骤 —— 判断不了的崩溃开出来是一张没有去处的工单。
-
-草稿只是草稿：开 issue 是人的决定，这样一晚的噪声不会变成五十张工单。
-
-## L3：每周
-
-1. 确定性地构建一张全新的种子镜像（`mkseed2.sh` 带固定 seed）。
-2. `verify_seed.py` 校验它。
-3. 长跑引擎，从新镜像出发。
-4. 用严格 oracle 重放找到的条目（双模式：同一批用例分别对提交的模型和原始 fixture 重放。只在一边出现的分歧是模型 bug，两边都出现的是内核行为变化）。
-5. 蒸馏并推进周级语料。
-6. 收集新发现，生成草稿。
-
-每夜语料围绕它出生时的那张镜像的结构优化过，换一张种子镜像是队列跳出这个局部最优的方式。
+Nightly 与 weekly 读取 canary 报告的 `new` 生成 Markdown 草稿。草稿记录待复核的
+签名，签名本身不足以确认内核缺陷。[草稿工具](../tools/draft_issues.py)
