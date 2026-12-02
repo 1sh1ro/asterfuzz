@@ -4,7 +4,7 @@ import copy
 from ...program import PUCHAR, PVOID, STRING
 from ..errors import (
     AT_FDCWD, E_ACCES, E_BADF, E_FAULT, E_INVAL, E_LOOP, E_NAMETOOLONG,
-    E_NOENT, E_NOTDIR, E_OK, MAX_SYMLINK_HOPS, NAME_MAX, _s64,
+    E_NOENT, E_NOTDIR, E_OK, MAX_SYMLINK_HOPS, NAME_MAX, _fd_num, _s64,
 )
 from ..image import Arg_lit
 from ..paths import canon, join, norm
@@ -135,7 +135,7 @@ class _BaseOps:
         """
         if fd:
             if not a.is_variable:
-                f = self.by_num.get(_s64(a.value))
+                f = self.by_num.get(_fd_num(a.value))
                 if f is not None:
                     return ("fd", f)
             else:
@@ -149,7 +149,7 @@ class _BaseOps:
                 # kernel EINVAL on a live descriptor). Resolve the number
                 # the same way or every such call is a manufactured EBADF.
                 if 0 <= a.index < len(self.p.variables):
-                    f = self.by_num.get(self._var_int(self.p.variables[a.index]))
+                    f = self.by_num.get(_fd_num(self._var_int(self.p.variables[a.index])))
                     if f is not None:
                         return ("fd", f)
         if not a.is_variable:
@@ -258,6 +258,9 @@ class _BaseOps:
         every such call came back ENOENT and the operand looked like a dead
         path rather than a stale descriptor.
         """
+        err = self._empty_path_errno(path)
+        if err:
+            raise _FdFault(err)
         err = self._dotdot_errno(path)
         if err:
             raise _FdFault(err)
@@ -271,6 +274,28 @@ class _BaseOps:
         if base is None:
             return join(base="", path=path)
         return join(base=base, path=path)
+
+    def _empty_path_errno(self, path: str) -> int:
+        """ENOENT for an empty path name.
+
+        An empty name is not the current directory and not the mount root:
+        it is no name at all, and the kernel answers ENOENT for it. The
+        model used to canonicalise it to the mount root and predict
+        success, so `stat("")` came back 0 while the guest answered
+        ENOENT.
+
+        Measured on Linux 5.15, across eleven path-taking calls -- stat,
+        access, getxattr, mkdirat, unlinkat, readlinkat, utimensat,
+        truncate, chdir, statx and symlinkat -- the answer is ENOENT for
+        all of them, and it comes *before* the dirfd is consulted:
+        `openat(99, "")` is ENOENT, not EBADF.
+
+        Two calls are the exceptions, and both are because they never
+        resolve a name at all: `fstatat` and `statx` with AT_EMPTY_PATH
+        operate on the descriptor itself and answer 0. The flag is
+        handled by the callers, which check it before they get here.
+        """
+        return E_NOENT if path == "" else E_OK
     def _dotdot_errno(self, path: str) -> int:
         """The errno a left-to-right walk of `path` produces at its '..'.
 
@@ -338,7 +363,11 @@ class _BaseOps:
         return E_OK
     def _path_of(self, arg) -> str:
         """The path a non-`*at` syscall names, as an absolute tree key."""
-        return canon(self._str(arg))
+        path = self._str(arg)
+        err = self._empty_path_errno(path)
+        if err:
+            raise _FdFault(err)
+        return canon(path)
     def _parent(self, path, check_perm=True):
         """(errno, parent node) for creating/removing an entry at `path`.
 
@@ -350,6 +379,21 @@ class _BaseOps:
         create therefore resolve with `check_perm=False`, test existence, and
         only then call `_parent_writable`.
         """
+        # The search permission on the directories on the way here is
+        # checked before the parent is even looked up. The kernel walks the
+        # path left to right and checks the execute bit on every directory
+        # it reaches; a missing parent does not stop that walk, so an
+        # unsearchable ancestor answers EACCES even when the name below it
+        # is not there at all.
+        #
+        # Measured on Linux 5.15, as a user who does not own the directory
+        # ("/tmp/udA" is mode 0750 and owned by root):
+        #
+        #   unlinkat("/tmp/udA/missing/file") -> EACCES (13)
+        #   unlinkat("/tmp/udA/file")         -> EACCES (13)
+        e = self._searchable(path)
+        if e:
+            return e, None
         par = self.t.parent_of(path)
         node = self.t.nodes.get(par)
         if node is None:
@@ -390,12 +434,26 @@ class _BaseOps:
         while cur not in ("", "/"):
             par = self.t.parent_of(cur)
             node = self.t.nodes.get(par)
-            if node is None:
-                return E_OK          # reported by resolve() as ENOENT
-            if node["type"] != "dir":
-                return E_OK          # likewise: the walk stops at a non-dir
-            if not self.can(node, "x"):
-                return E_ACCES
+            if node is not None:
+                if node["type"] != "dir":
+                    break             # the walk stops at a non-dir
+                if not self.can(node, "x"):
+                    return E_ACCES
+            # A missing component does NOT end the walk. The kernel checks
+            # the search permission on every directory it *reaches*, and it
+            # reaches the ones above the missing one before it discovers
+            # that the missing one is missing.
+            #
+            # Measured on Linux 5.15, as a user who does not own the
+            # directory:
+            #
+            #   unlinkat("/tmp/udA/missing/file") -> EACCES (13)
+            #   unlinkat("/tmp/udA/file")         -> EACCES (13)
+            #
+            # "/tmp/udA" is mode 0750 and owned by root. The walk stopped
+            # at the missing "missing" component and the model answered
+            # ENOENT where the kernel answers EACCES -- the campaign's
+            # unlinkat:2:13 finding.
             cur = par
         return E_OK
     def _lookup(self, path, follow_final=True):
@@ -520,6 +578,42 @@ class _BaseOps:
         return [self._arg(a) for a in sc.args]
     def _a(self, sc, i, default=0):
         return sc.args[i] if i < len(sc.args) else Arg_lit(default)
+
+    def _buf_fault(self, a) -> int:
+        """The errno a call that writes into `a` gives for the address.
+
+        A buffer argument is a pointer, and the kernel writes through it. A
+        *literal* in that position is an address nothing is mapped at, so
+        the write faults and the call answers EFAULT. The model used to
+        ignore the pointer entirely and predict success -- `statx` with a
+        buffer of -7 came back 0 while the guest answered EFAULT, and the
+        oracle filed the difference as a filesystem divergence.
+
+        The rule is not "every literal is a fault". What decides it is
+        whether the kernel actually writes to the buffer at all, and the
+        measured answers on Linux 5.15 separate the calls cleanly:
+
+        * EFAULT: stat, lstat, fstat, fstatat, statfs, fstatfs, statx,
+          read, write, pread64, pwrite64, readv, writev, getdents,
+          getdents64, getxattr, fgetxattr, lgetxattr, listxattr,
+          llistxattr, flistxattr, readlink (on a symlink).
+        * No fault: fcntl (its argument is an int, not a pointer),
+          getxattr/listxattr when the attribute does not exist (the
+          kernel answers ENODATA before it copies anything), readlink on
+          a regular file (EINVAL first -- it is not a symlink).
+
+        So the buffer is only consulted where the kernel writes to it, and
+        the two calls whose argument is *not* a pointer are excluded by
+        name.
+        """
+        if a.is_variable:
+            return E_OK
+        # A literal that is zero is NULL. Linux faults on NULL too.
+        return E_FAULT
+
+    def _check_buf(self, sc, i) -> int:
+        """EFAULT if the buffer argument at position `i` is an unmapped address."""
+        return self._buf_fault(self._a(sc, i))
     def _str(self, a) -> str:
         """A path or name argument, as the string the kernel would read.
 

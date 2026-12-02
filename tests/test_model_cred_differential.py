@@ -44,16 +44,31 @@ def linux_rule(uid, gid, which, want):
         return E_OK
     # Unprivileged: every requested value must be one of the three CURRENT
     # values of the relevant triple, or the sentinel ("leave alone").
+    # The sentinel is the u32 all-ones value, and the kernel truncates the
+    # argument to 32 bits *before* it compares -- so the truncation comes
+    # first and the sentinel test comes second. Only then is the exact
+    # all-ones value the sentinel, and 0xfffffffe is an ordinary uid.
     #
-    # The sentinel is the u32 all-ones value. The model receives it as a
-    # 64-bit word, so it is folded here too: only the exact all-ones value
-    # is the sentinel, 0xfffffffe is an ordinary uid.
+    # The order matters, and getting it wrong made this reference
+    # disagree with the kernel on values the generator produces. Measured
+    # on Linux (5.15), as uid 1000, asking for the effective uid:
+    #
+    #   setresuid(1000, 0x7fffffffffffffff, 1000) -> OK
+    #   setresuid(1000, 0x000000007fffffff, 1000) -> EPERM
+    #   setresuid(1000, 0x00000000ffffffff, 1000) -> OK
+    #   setresuid(1000, 0x00000001ffffffff, 1000) -> OK
+    #   setresuid(1000, 0xffffffff00000000, 1000) -> EPERM
+    #
+    # 0x7fffffffffffffff truncates to 0xffffffff, which is the sentinel,
+    # so it leaves the effective uid alone. 0xffffffff00000000 truncates
+    # to 0, which is an ordinary uid nobody holds -> EPERM.
     cur = uid if which == 0 else gid
     allowed = set(cur)
     for v in want:
+        v = v & 0xFFFFFFFF
         if v == 0xFFFFFFFF:
             continue
-        if v != -1 and v not in allowed:
+        if v not in allowed:
             return E_PERM
     return E_OK
 

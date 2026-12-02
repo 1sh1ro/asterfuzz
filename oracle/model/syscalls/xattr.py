@@ -134,7 +134,14 @@ class _XattrOps:
             return e
         xa = node.get("xattrs") or {}
         if name not in xa:
+            # No such attribute: the kernel answers ENODATA before it copies
+            # anything, so an unmapped buffer is never reached.
             return E_XATTR_NODATA
+        # The attribute is there, so the kernel copies it out and an
+        # unmapped buffer faults.
+        e = self._check_buf(sc, name_i + 1)
+        if e:
+            return e
         return self._ret_bytes(sc, len(xa[name]))
     def _ret_bytes(self, sc, n):
         """A get-style call reports a count on success, not 0.
@@ -148,9 +155,7 @@ class _XattrOps:
         e, node, _ = self._lookup(self._path_of(self._a(sc, 0)))
         if e:
             return e
-        return self._ret_bytes(sc, sum(len(n.encode()) + 1 + len(v)
-                                      for n, v in
-                                      (node.get("xattrs") or {}).items()))
+        return self._list_xattr(node, sc, 1)
     def sc_flistxattr(self, sc):
         k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
@@ -158,9 +163,19 @@ class _XattrOps:
         node = self.t.nodes.get(fd.path)
         if node is None:
             return E_BADF
-        return self._ret_bytes(sc, sum(len(n.encode()) + 1 + len(v)
-                                      for n, v in
-                                      (node.get("xattrs") or {}).items()))
+        return self._list_xattr(node, sc, 1)
+    def _list_xattr(self, node, sc, buf_i):
+        n = sum(len(n.encode()) + 1 + len(v)
+                for n, v in (node.get("xattrs") or {}).items())
+        # The buffer is only written when there is something to write. With
+        # no attributes the kernel answers 0 without touching the buffer, so
+        # an unmapped pointer is never faulted; with attributes it copies
+        # them out and the copy faults.
+        if n:
+            e = self._check_buf(sc, buf_i)
+            if e:
+                return e
+        return self._ret_bytes(sc, n)
     def sc_removexattr(self, sc):
         e, node, _ = self._lookup(self._path_of(self._a(sc, 0)))
         if e:

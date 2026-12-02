@@ -61,6 +61,35 @@ bridge returns versioned JSON. The engine treats an unknown schema as a
 bridge failure. `distinct_findings` counts unique signatures, including
 resource observations and unresolved semantic differences. [Oracle evidence](../docs/ORACLE.md)
 
+### Known divergences
+
+`distinct_findings` counts the findings this run found that nobody had
+recorded before. The divergences already on record are counted separately,
+as `known_divergences`, and are not announced as findings:
+
+```
+[afl] known divergences on record: 9 (from .../canary/known-divergences.json)
+[afl] done: boots=45 corpus=0 distinct_findings=0 known_divergences=12
+```
+
+`canary/known-divergences.json` is the repository's record of where the
+guest answers differently from Linux — `chown:0:1` is a chown the guest
+accepts where Linux says EPERM, `setxattr:95:2` is an xattr call that
+judges the name before the path. They are real, and they are *known*: a
+fuzzer that reports them as fresh findings on every run has nothing to say
+about what changed since last time. They go to `known_divergences.json` in
+the output directory.
+
+The signatures in that file are written the way the canary writes them,
+`name:kernel_got:model_wants`, while the engine's own L2 dedup key is the
+other way round, `name:model_wants:kernel_got`. The engine reverses the
+baseline's entries before comparing them, so a change to either side's
+ordering cannot silently turn every known divergence into a new finding.
+
+With no baseline file present the run says so and reports everything as
+new, rather than refusing to run: reporting a known divergence as new is
+better than not running.
+
 ## Workers and the corpus
 
 The scheduler creates one output directory per worker under `-out` and

@@ -56,6 +56,24 @@ class _NamespaceOps:
         # Leaving it textual here means unlink of "a/../b" reports ENOENT on a
         # file that every neighbouring syscall resolves just fine.
         p = canon(path)
+        # The search permission on the directories on the way to the name
+        # is checked before the name itself is looked up. The kernel walks
+        # the path left to right and checks the execute bit on every
+        # directory it reaches, and a missing component does not stop that
+        # walk -- so an unsearchable ancestor answers EACCES even when the
+        # name below it is not there at all.
+        #
+        # Measured on Linux 5.15, as a user who does not own the directory
+        # ("/tmp/udA" is mode 0750 and owned by root):
+        #
+        #   unlinkat("/tmp/udA/missing/file") -> EACCES (13)
+        #   unlinkat("/tmp/udA/file")         -> EACCES (13)
+        #
+        # The model resolved the name first and answered ENOENT, where the
+        # kernel answers EACCES -- the campaign's unlinkat:2:13 finding.
+        e = self._searchable(p)
+        if e:
+            return e
         node, e = self.t.resolve(p, follow_final=False)
         if e:
             return e
@@ -137,8 +155,19 @@ class _NamespaceOps:
             self.crash.touch(self.t.parent_of(src))
             self.crash.touch(self.t.parent_of(dst))
             return E_OK
-        src = self.t.final_path(old)
-        e, snode, src = self._lookup(src)
+        # The *source* is not followed: a rename moves the link itself, not
+        # the file it points at. Measured on Linux 5.15, with "link ->
+        # target" in the directory:
+        #
+        #   renameat2(AT_FDCWD, "link", AT_FDCWD, "renamed", 0)
+        #
+        # leaves "renamed -> target" in place and "target" untouched. The
+        # model followed the link, so it renamed the *target* and left
+        # the link behind -- and then the listing disagreed with the model
+        # about the type of the destination. That was the campaign's
+        # integrity:e326cf2b82f0 finding.
+        src = self.t.final_path(old, follow_final=False)
+        e, snode, src = self._lookup(src, follow_final=False)
         if e:
             return e
         # rename(x, x) is a successful no-op, and POSIX requires it to be
@@ -155,7 +184,10 @@ class _NamespaceOps:
         e, dparent = self._parent(new)
         if e:
             return e
-        dnode, e = self.t.resolve(new)
+        # The destination is not followed either: a rename replaces the
+        # name, so a destination that is a symlink has the link replaced,
+        # not the file it points at.
+        dnode, e = self.t.resolve(new, follow_final=False)
         if e and e != E_NOENT:
             return e
         if flags & RENAME_NOREPLACE and dnode is not None:
@@ -190,6 +222,13 @@ class _NamespaceOps:
             return E_INVAL
         old = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         new = self._abs(self._a(sc, 2), self._str(self._a(sc, 3)))
+        # The search permission on the directories on the way to the name
+        # is checked before the name itself is looked up: the kernel walks
+        # the path left to right, and a missing component does not stop
+        # that walk.
+        e = self._searchable(old)
+        if e:
+            return e
         snode, e = self.t.resolve(old, follow_final=False)
         if e:
             return e
@@ -293,11 +332,23 @@ class _NamespaceOps:
         return E_OK
     def sc_readlinkat(self, sc):
         path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
+        # The search permission on the directories on the way to the name
+        # is checked before the name itself is looked up.
+        e = self._searchable(path)
+        if e:
+            return e
         node, e = self.t.resolve(path, follow_final=False)
         if e:
             return e
         if node["type"] != "symlink":
             return E_INVAL
+        # The buffer is fault-checked only once the kernel has decided to
+        # write into it: `readlink` on a regular file is EINVAL (it is not a
+        # symlink) and never reaches the copy, while `readlink` on a symlink
+        # with an unmapped buffer is EFAULT.
+        e = self._check_buf(sc, 2)
+        if e:
+            return e
         # The bufsiz argument does not change the errno prediction either way:
         # L2 compares errnos only, and the byte count is data the model does
         # not track.

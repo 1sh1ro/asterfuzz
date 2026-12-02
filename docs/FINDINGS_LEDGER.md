@@ -22,7 +22,7 @@ Everything in the second group was previously presented in the first.
 
 ## 1. Reproduced: divergences pinned by the canary
 
-Eleven signatures, all re-runnable with `tools/canary.py`. Linux answers were
+Twelve signatures, all re-runnable with `tools/canary.py`. Linux answers were
 measured on the fuzzing host against the same seed image as uid 1000; the
 Asterinas answers are what the guest printed.
 
@@ -34,15 +34,16 @@ Asterinas answers are what the guest printed.
 | `removexattr:22:0` | removing a POSIX ACL that was never set is an error | 0 | 22 | `p04-removexattr-acl` |
 | `chown:0:1` | an unprivileged user changes a file's owner | 1 | 0 | `c16-chown-other-file-as-user` |
 | `fchmodat:0:1` | an unprivileged user changes another user's file's mode | 1 | 0 | `c26-fchmodat-other-owner` |
-| `utimensat:0:1` | timestamps on a file the caller cannot write are forged | 13 | 0 | `c27-utimensat-other-owner` |
+| `utimensat:0:13` | timestamps on a file the caller cannot write are forged | 13 | 0 | `c27-utimensat-other-owner` |
 | `unlinkat:13:1` | sticky-directory denial answers EACCES instead of EPERM | 1 | 13 | `c28-sticky-rootdir-denial` |
+| `setxattr:95:7` | an unprefixed name on an *existing* path reports the name's problem, and the name wins over the size | 7 | 95 | `c29-setxattr-name-before-size` |
 | `L1:panic:partition.rs:divide-by-zero` | GPT entry size 0 and 1024 | no panic | panic | `p06`, `p07` |
 | `L1:panic:partition.rs:unwrap-none` | entry table past the end; device shorter than two sectors | no panic | panic | `p08`, `p09` |
 | `L1:panic:fs.rs:unwrap-none` | a deleted root inode panics the mount (VFS adapter `unwrap()`) | no panic | panic | `p11-ext2-root-inode-deleted` |
 
-By root cause that is seven causes, not eleven: a capability advertised that
+By root cause that is seven causes, not twelve: a capability advertised that
 ext2 does not have (the two `fallocate` rows are the same rule read from both
-sides), two checks in the wrong order (`setxattr`), one namespace not
+sides), two checks in the wrong order (both `setxattr` rows), one namespace
 recognised (`removexattr`), missing ownership gates across the setattr
 family (`chown`, `fchmodat`, `utimensat`), one parser with no bounds
 checking (both GPT panics), one denial that exists but answers the wrong
@@ -77,6 +78,361 @@ its own:
 * **`removexattr` ACL** — reachable only because a human wrote the two ACL
   names into `oracle/syscalls.py`'s `XATTR_REAL`. Nothing generates them.
 * **`chown`** — reachable from any generated run. This one needed no help.
+
+### How the engine tells a known divergence from a new finding
+
+The table above is what the *canary* pins. The *engine* runs a different
+job: it drives the guest with generated programs and compares the guest's
+answers with the model's. Every row in the table is a shape the engine
+will hit again and again, so every row was being reported as a fresh
+finding on every run -- and a report whose findings are all already known
+says nothing except that the fuzzer ran.
+
+The engine now loads `canary/known-divergences.json` and separates the
+two:
+
+* a finding whose signature is on the record goes to
+  `known_divergences.json` in the run's output directory, and is counted
+  as `known_divergences`;
+* anything else is a new finding, counted as `distinct_findings` and
+  written to `findings.json`.
+
+Nothing is thrown away. A known divergence that stops reproducing is a
+signal that the kernel changed, and it has to stay visible.
+
+The two orderings of the signature are not the same. The canary writes
+`name:kernel_got:model_wants`; the engine's own L2 key is
+`name:model_wants:kernel_got`. The loader reverses the canary's order
+before comparing, and checks both forms, so an entry cannot silently stop
+matching because the two halves were written the other way round.
+
+The engine's baseline is loaded from the *repository root as compiled in*.
+An engine built somewhere else finds no baseline and says so:
+
+```
+[afl] WARNING: no known-divergence baseline at <path>; every known
+divergence will be reported as a new finding
+```
+
+On the `.14` KVM host, with the instrumented upstream `f540f12` image and
+twelve signatures on the record, a twelve-round run reported:
+
+```
+[afl] done: boots=50 corpus=42 distinct_findings=0 known_divergences=7 ...
+```
+
+The seven are `chown:1:0`, `fchmodat:1:0`, `utimensat:13:0`,
+`unlinkat:1:13`, `setxattr:2:95`, `removexattr:0:22` and `setxattr:7:95`
+-- every one of them a row in the table above, read from the other side.
+
+### Two findings that were the fuzzer's own fault
+
+Two findings in that run were not the kernel's. Both were blind spots in
+the harness, and both were fixed:
+
+* **`integrity:f29bccb07870`** -- "size /d1/a_rw: 4096 != 100". The guest's
+  `fallocate(fd, 0, 0, 4096)` left a 100-byte file 4096 bytes long. The
+  model returned success but never grew the file, and the shadow tree
+  that the L3 size check compares against did not either. The plain
+  allocate now grows the file in both.
+* **`priv:5776f4b8a748`** -- "horizontal /d1/a_ro: content changed
+  ecc89d41.. -> d41d8cd9..". The guest's `openat("d1/a_ro",
+  O_WRONLY|O_TRUNC)` truncated the file to 0 bytes. The privilege check
+  asked "did anything write this file" by looking for calls whose *name*
+  means write, and an open with O_TRUNC is not one of them -- so the check
+  reported the opposite of the truth: that nothing had written the file,
+  in a round whose only change was the truncation the check had failed to
+  see. An open with O_TRUNC now counts as the byte-changing call it is.
+
+Both are covered by `tests/test_l3_truncate_and_allocate.py`.
+
+### Four more findings that were the fuzzer's own fault
+
+A longer forty-round run on the same host reported four findings. None was
+the kernel's; all four were the harness's, and all four are fixed:
+
+* **`metadata:ec7854b44dd2`** -- "mode /d1/hub: rw-r--r-- -> --------x",
+  and the same for four other paths the program had never mentioned. The
+  program did `fchmodat2("d2/sub/alias", 0111)`. The six paths are six
+  *names* of one inode (`nlink=6`), and the guest changed the mode of all
+  six. The model gave every path its own node, so it changed one of them
+  and the L3 metadata check reported the other five as drift.
+
+  The loader now gives the paths naming one inode one node, and the copies
+  the shadow replay and the L3 comparison work on preserve that sharing.
+
+* **`metadata:5941f7b9e5ed`** and **`integrity:bd00c1dbd15a`** -- "mode
+  /many/n1/m57: r--r--r-- -> rw-r--r--" and "missing /many/n2/m30". The
+  program did `renameat("many/n2/m30", "many/n1/m57")`. The destination's
+  inode goes away and the source's takes its place, so the destination
+  keeps the *source's* mode -- Linux 5.15 agrees: renaming a 0644 file
+  onto a 0000 file leaves it 0644.
+
+  The model's rename was right. The *shadow tree* was wrong: it handled
+  `renameat2` only, so a rename through `renameat` or `rename` left the
+  shadow tree unchanged, and the L3 comparison reported the source as
+  missing and the destination's new mode as a mismatch. The shadow tree
+  now handles all three renames, and `unlink` as well as `unlinkat`.
+
+* **`metadata:09a92ba4b37a`** -- "mode /d1/a_none: --------- -> rw-r--r--".
+  The same rename, seen from the other side: the destination was a
+  `0000` file and came away `0644`, which is what the source's mode says
+  it should be.
+
+All four are covered by `tests/test_l3_hardlink_and_rename.py`.
+
+### And four more, from a longer run
+
+A forty-round run after the fixes above reported four more. Two were the
+same rename, one was a `creat`, and one is a real divergence:
+
+* **`metadata:09a92ba4b37a`** and **`metadata:21e1c7f8df4c`** -- the
+  rename again, this time through `renameat2` and through `rename`. The
+  model's rename was right; the *metadata check* was wrong. It asked
+  "which paths did the program target with a metadata call?" and its list
+  held only `chmod`, `fchmodat`, `fchmodat2`, `chown`, `lchown` and
+  `fchownat` -- no rename. So the destination of a rename was not a path
+  the program had touched, and its new mode was reported as drift nobody
+  had caused. The check now counts a rename's destination as touched,
+  for all three renames.
+
+* **`priv:4b68ce5bd874`** -- "horizontal /ro/m51: content changed
+  ecc89d41.. -> d41d8cd9..". The guest's `creat("ro/m51", 0600)` took a
+  100-byte file down to 0 bytes. `creat` is `open(path, O_WRONLY|O_CREAT|
+  O_TRUNC, mode)`: it always truncates and it has no flags word to look
+  at. The privilege check looked for an open *with* O_TRUNC, so a `creat`
+  was invisible to it, and it reported the opposite of the truth -- that
+  nothing had written the file, in a round whose only change was the
+  truncation. A `creat` now counts as the write it is, and the descriptor
+  table tracks it.
+
+* **`listxattr:7:0`** -- a genuine Asterinas-vs-Linux divergence, and the
+  first one this campaign found that is not already on the record.
+  Asterinas caps the size of an xattr *list* at `XATTR_LIST_MAX_LEN`
+  (65536) and answers E2BIG above it; Linux has no such cap. Measured on
+  Linux 5.15 with `list_len = 2^64-2`: the call succeeds and returns the
+  list. Measured on the guest with the same call: errno 7. The model
+  follows Linux -- it has no cap -- so this entry's third field is the
+  model's own answer, and the case that pins it is
+  `c31-listxattr-list-too-long`.
+
+### A uid is 32 bits, and the model was reading 64
+
+The forty-round run also produced `chown:0:22` twice -- "op1 chown
+expect errno=0 got errno=22". That one is a model defect, and finding
+it took a measurement rather than a reading.
+
+The model reads its arguments as 64-bit words. A uid is a `uid_t`: 32
+bits. The kernel truncates the argument *before* it compares it against
+the "leave this id alone" sentinel, so a model that compares the raw
+word gets the boundary wrong in both directions:
+
+* `0xfffffffe` -- an ordinary uid on Linux -- looked like a negative
+  number and was treated as "leave alone";
+* `0xffffffff00000000` -- uid 0 on Linux -- looked like a negative
+  number too;
+* `0x7fffffffffffffff` -- the sentinel on Linux -- looked like a large
+  positive number and was treated as a real uid.
+
+Measured on Linux 5.15, as root:
+
+```text
+chown(f, 0xffffffff, -1)          -> OK, file uid unchanged
+chown(f, 0xfffffffe, -1)          -> OK, file uid = 4294967294
+chown(f, 0xffffffff00000000, -1)  -> OK, file uid = 0
+chown(f, 0x00000001ffffffff, -1)  -> OK, file uid = 4294967291
+```
+
+The truncation is now done once, where the argument is read
+(`oracle/model/syscalls/cred.py::_uid32`), and `setresuid`/`setresgid`
+share it -- they had the same defect, in the same place, and the
+differential test against the measured Linux rule caught it there.
+
+The reference implementation inside
+`tests/test_model_cred_differential.py` had the same bug -- it compared
+the raw 64-bit word against `0xFFFFFFFF` instead of truncating first --
+so it agreed with the broken model and hid the defect. Both are fixed,
+and the reference now carries the measurements that pin the order.
+
+### Two kernels read the uid differently
+
+The guest's answer to `chown(f, 0xfffffffb, -1)` is **EINVAL (22)**, and
+that is not a model bug: it is a real divergence.
+
+Linux truncates the argument to an *unsigned* 32-bit value, so 0xfffffffb
+is the ordinary uid 4294967291, and the call succeeds. Asterinas reads
+the argument as a *signed* 32-bit value, so the same call asks for -5 --
+which is neither a valid id nor the -1 sentinel -- and the kernel's
+`to_optional_id` answers EINVAL.
+
+Measured on both sides:
+
+```text
+Linux 5.15, as root:  chown(f, 0xfffffffb, -1) -> 0, file uid = 4294967291
+the guest:            chown(f, 0xfffffffb, -1) -> 22
+```
+
+The model follows Linux, so the divergence is recorded as `chown:22:0`
+and the case that pins it is `c32-chown-uid-above-i32`.
+
+### Three checks the model had in the wrong order
+
+The next forty-round run produced `ftruncate:9:22`, `unlinkat:2:13`
+and `metadata:53b1e73b1e86`. All three were the model's answer, not the
+kernel's, and all three were about the *order* of the checks.
+
+**The length of a truncate is checked before the descriptor and before
+the path.** Measured on Linux 5.15, raw syscalls:
+
+```text
+ftruncate(999, 100)                 -> EBADF (9)
+ftruncate(999, -1)                  -> EINVAL (22)
+ftruncate(999, 0xffffffffffff0000)  -> EINVAL (22)
+truncate("/no/such/file", -1)       -> EINVAL (22)
+truncate("/no/such/file", 100)      -> ENOENT (2)
+```
+
+Asterinas's `sys_ftruncate` and `sys_truncate` both call
+`check_length()` before they touch the file table or resolve the path,
+so they answer the same way. The model checked the descriptor first and
+the path first, so it answered EBADF and ENOENT where both kernels say
+EINVAL.
+
+**The search permission on the way to a name is checked before the name
+is looked up, and a missing component does not stop the walk.** The
+kernel checks the execute bit on every directory it reaches, and it
+reaches the directories above a missing one before it discovers that the
+missing one is missing. Measured on Linux 5.15, as a user who does not
+own the directory ("/tmp/udA" is mode 0750 and owned by root):
+
+```text
+unlinkat("/tmp/udA/missing/file") -> EACCES (13)
+unlinkat("/tmp/udA/file")         -> EACCES (13)
+```
+
+The model's walk stopped at the missing component, and `unlinkat`,
+`linkat` and `readlinkat` resolved the name before consulting it at
+all.
+
+**A chown changes an inode, and an inode with several names has all of
+them changed.** The metadata check compared the listing path by path, so
+a program that chowned one name of a hardlinked inode had the *other*
+names reported back as drift nobody caused. The model's tree is what
+knows the grouping -- the paths naming one inode share one node object
+-- so the check now expands the touched set over the inode's other
+names.
+
+### The console is a character device, not a bad descriptor
+
+The run after that produced `fallocate:9:19` -- "op1 fallocate expect
+errno=9 got errno=19". The descriptor was 2, the console, and the
+program never opened it.
+
+The model treats a descriptor that is not open onto anything in the
+tree as a bad descriptor, and answered EBADF. But the console is a
+character device, and what a character device answers is a question
+about the *object*, not about the descriptor. The mode word is checked
+before the object type on both kernels, so the modes the filesystem
+does not support answer EOPNOTSUPP first.
+
+Measured on both sides:
+
+```text
+                         Linux 5.15      the guest
+fallocate(console, mode 0)   19 ENODEV      19 ENODEV
+fallocate(console, mode 1)   19 ENODEV      19 ENODEV
+fallocate(console, mode 2)   95 EOPNOTSUPP  95 EOPNOTSUPP
+fallocate(console, mode 3)   19 ENODEV      19 ENODEV
+fallocate(999, mode 0)        9 EBADF        9 EBADF
+```
+
+The two kernels agree, so this was never a divergence -- it was the
+model's answer, and the model now answers ENODEV for the console and
+keeps EBADF for a descriptor that was never opened.
+
+The first measurement of this said Linux answers ESPIPE. That was
+wrong: the measurement ran over a plain ssh, where the descriptor is a
+*socket*, and a socket answers ESPIPE. On a terminal -- which is what
+the console is -- Linux answers ENODEV, like the guest. The case
+`c33-fallocate-console` pins it.
+
+### A rename moves the name, not the file the name points at
+
+The run after that produced `integrity:e326cf2b82f0`: the listing and
+the model disagreed about the *type* of a name the program had renamed
+onto.
+
+The program renamed a symlink onto an existing file. The guest's
+listing said the destination was a symlink; the model said a file.
+The model was following the source's final symlink, so it renamed the
+*target* and left the link behind -- and the destination ended up with
+the target's inode, a file.
+
+Measured on Linux 5.15, with "link -> target" in the directory:
+
+```text
+renameat2(AT_FDCWD, "link", AT_FDCWD, "renamed", 0)
+```
+
+leaves "renamed -> target" in place and "target" untouched. Neither
+the source nor the destination's final symlink is followed: a rename
+replaces the *name*. The model now resolves both without following.
+
+### The ISO the runs were booting was not the ISO they were pointed at
+
+Two defects that made every measurement above suspect:
+
+**The engine ignored `ASTERFUZZ_ISO`.** The Python side honours it
+(`oracle/config.py`), the engine did not: it read only `ASTERFUZZ_WORKDIR`
+and always booted `<workdir>/asterfuzz.iso`. So a run pointed at one ISO
+booted another, and said nothing. The engine now honours
+`ASTERFUZZ_ISO`, `ASTERFUZZ_SEED_IMAGE`, `ASTERFUZZ_TARGET_IMAGE` and
+`ASTERFUZZ_WORKLOAD_IMAGE`, and prints the ISO it is booting:
+
+```
+[afl] seed image: /home/ubuntu/afnew122/work/seed_ext2.img
+[afl] guest ISO: /home/ubuntu/afnew122/work/asterfuzz.iso
+```
+
+**The instrumented ISO had no serial console.** Its kernel command line
+was
+
+```
+multiboot2 /boot/asterinas-osdk-bin PATH=/bin:/benchmark -- sh -l
+```
+
+with no `console=ttyS0`. A kernel without one writes to the VGA console,
+which QEMU runs with `-display none`, so the guest booted, worked, and
+printed nothing to the serial log. Every observation drawn from that log
+was an observation of nothing.
+
+The canary reported the result the way it reported any case that did not
+reproduce: **VANISHED -- a fix**. All twelve recorded divergences, on
+every case, in one run. The same three cases against the two ISOs:
+
+```
+asterfuzz.iso       -> 3 known divergences reproduced
+asterfuzz_cov.iso   -> 0 observed, 3 VANISHED
+```
+
+Two things are fixed:
+
+* The runner builds the kernel command line instead of patching it. It
+  used to insert `AFASTYPE=` before `loglevel=` with a `str.replace` that
+  did nothing when the pattern was absent -- a grub.cfg without
+  `loglevel=` got neither, and the ISO was built without a console. The
+  command line is now assembled, and a grub.cfg with no kernel line is an
+  error rather than a silently console-less ISO.
+* The canary notices. A console with neither the kernel's first line nor
+  the init script's is a boot whose output went somewhere else, and it is
+  reported as a harness error:
+
+```
+[af] ERROR p06-gpt-zero-entry-size: the guest produced no output at all
+```
+
+  The old code already had a `HARNESS` state for a case that could not be
+  judged; it just never used it for this. It does now.
 
 ## 1a. Measured under the corrected harness
 
@@ -811,6 +1167,41 @@ Against kernel HEAD `54f0ac2f7f56`:
 - **The §3.2 list and the reproduced list are disjoint.** `fallocate` appears
   zero times in §3.2; GPT appears zero times; `chown` appears zero times.
   They were two different bodies of work that were never reconciled.
+
+## 4a. Three model false positives, measured and fixed
+
+§1a listed four signature families that are the *model's* fault rather than
+the kernel's. Two of them are now fixed — the model knows about the three
+inherited descriptors, and it truncates a descriptor argument to 32 bits.
+The other two were still live when this was measured, and are now fixed too:
+
+| family | why it was the model's fault | state |
+|---|---|---|
+| `openat:9:2`, `openat:9:20`, `faccessat2:9:20` | the model answered `EBADF` for a literal dirfd that is not `AT_FDCWD`; the kernel accepts it. It had no notion of the three inherited descriptors. | fixed |
+| `close:9:0`, `fsync:9:22`, `flock:9:22` | same root plus the ABI's width: the model neither truncates an fd to 32 bits nor knows 0/1/2 are open. | fixed (the width part) |
+| `statx:0:14`, `listxattr:0:14`, `openat:0:14` | a literal buffer argument is an unmapped address, so the kernel faults; the model predicted success. | fixed |
+| `utimensat:0:1`, `setresuid:1:0` | two model defects: `utimensat` rejects the empty name, and the `(uid_t)-1` sentinel. | fixed (the uid part, PR #98) |
+
+Three measurements on Linux 5.15, one per defect:
+
+```text
+close(0x100000000)      ->  0          # the low 32 bits are 0: stdin
+statx(path, buf = -7)   -> EFAULT      # when the path exists
+stat(path, buf = -7)    -> ENOENT      # when it does not: the lookup comes first
+stat("")                -> ENOENT      # and so do eleven other path-taking calls
+```
+
+The empty-name case is worth its own line because it is not a Linux corner
+case: the model canonicalised `""` to the mount root, so `stat("")` came back
+0 while the guest said ENOENT, and `openat(99, "")` came back EBADF while the
+guest said ENOENT. The answer comes *before* the dirfd is consulted.
+
+Two calls are the exception, because they never resolve a name:
+`fstatat` and `statx` with `AT_EMPTY_PATH` operate on the descriptor itself,
+and an empty name is not an error there.
+
+The answers are pinned in `tests/test_model_linux_errno_parity.py` (24
+tests; 14 of them fail against the model as it was).
 
 ## 5. Harness faults found while doing this
 

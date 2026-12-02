@@ -25,6 +25,7 @@ E2BIG = 7
 E_INVAL = 22
 E_OPNOTSUPP = 95
 E_BADF = 9
+E_ENODEV = 19
 E_NXIO = 6
 AT_FDCWD = (1 << 64) - 100        # the wire form of -100
 
@@ -262,19 +263,32 @@ def test_a_write_on_the_descriptor_of_a_failed_open_is_ebadf():
     assert got[1] == E_BADF     # and the write is EBADF
 
 
-def test_fallocate_on_the_console_is_ebadf():
-    """The console is not a file the kernel can fallocate.
+def test_fallocate_on_the_console_is_enodev():
+    """The console is a character device, and a character device answers
+    ENODEV.
 
     The model used to answer ENODEV for any character descriptor, which is
     the answer for a character *device* -- and the campaign's
-    `fallocate:19:9` finding was one of those.
+    `fallocate:19:9` finding was one of those. It then answered EBADF,
+    which is the answer for a descriptor that was never opened at all.
+    Neither was right.
+
+    Measured on Linux 5.15, on a terminal:
+
+        fallocate(console, mode 0) -> ENODEV (19)
+        fallocate(console, mode 2) -> EOPNOTSUPP (95)
+
+    and on the guest, the same.
+
+    The mode word is checked before the object type, so the modes the
+    filesystem does not support answer EOPNOTSUPP first.
     """
     p = Program()
     fd = p.new_var("fd", 1, 8, b"\0" * 8)
     p.syscalls = [Syscall(NR["fallocate"], "fallocate",
                           [Arg(value=0), Arg(value=0),
                            Arg(value=0), Arg(value=4096)])]
-    assert _replay(0, p) == [E_BADF]
+    assert _replay(0, p) == [E_ENODEV]
 
 
 # --------------------------------------------------------------------------
@@ -291,10 +305,16 @@ def test_fallocate_on_the_console_is_ebadf():
 # --------------------------------------------------------------------------
 
 def test_fallocate_on_a_descriptor_that_was_never_allocated_is_ebadf():
+    """A descriptor number that was never allocated has no object behind
+    it at all, which is EBADF -- and it is not the console's ENODEV, no
+    matter how the descriptor got its number.
+
+    Measured on Linux 5.15: fallocate(999, mode 0) -> EBADF.
+    """
     p = Program()
     fd = p.new_var("fd", 1, 8, b"\0" * 8)
     p.syscalls = [Syscall(NR["fallocate"], "fallocate",
-                          [Arg(index=fd, is_variable=1), Arg(value=0),
+                          [Arg(value=999), Arg(value=0),
                            Arg(value=0), Arg(value=4096)])]
     assert _replay(0, p) == [E_BADF]
 

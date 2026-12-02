@@ -48,10 +48,42 @@ UNLINKAT_FLAG_VALUES = frozenset({0, AT_REMOVEDIR})
 FCHOWNAT_FLAG_VALUES = frozenset({0, AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH,
                                   AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH})
 
+# fchmodat2's flag word is a from_bits over exactly two bits:
+#     const AT_EMPTY_PATH       = 1 << 12;
+#     const AT_SYMLINK_NOFOLLOW = 1 << 8;
+# (kernel/core/src/syscall/chmod.rs). AT_REMOVEDIR (1 << 9) is not one of
+# them, so a word carrying it is EINVAL -- bitflags::from_bits rejects the
+# whole word, it does not mask off the bits it does not know.
+#
+# fchmodat (268) has no flag word at all: the kernel registers it as
+# `sys_fchmodat(args[..3])` and passes ChmodFlags::empty(), so its fourth
+# register is whatever the caller left there and is never read.
+FCHMODAT2_FLAG_VALUES = frozenset({0, AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH,
+                                   AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH})
+
 
 def _s64(v):
     """A wire word read as the signed integer the syscall would have seen."""
     return v - (1 << 64) if v >= (1 << 63) else v
+
+def _fd_num(v):
+    """A descriptor argument read the way the kernel reads it.
+
+    A descriptor is an `int`, and the kernel truncates it to 32 bits before
+    it looks it up. `close(0x100000000)` therefore closes descriptor 0 --
+    measured on Linux 5.15:
+
+        close(0x100000000)  ->  0   (the low 32 bits are 0: stdin)
+        close(0x100000001)  ->  0   (the low 32 bits are 1: stdout)
+
+    Reading the full 64-bit word instead makes both of those EBADF, and the
+    model then reports a divergence on a call the kernel answered exactly
+    as the model should have predicted. The truncation is not a corner
+    case: argument mutation draws 64-bit words, so a descriptor argument
+    lands above 2^32 regularly, and the sign has to go first -- an
+    `int` is signed, so 0xffffffff00000000 is 0, not 2^64.
+    """
+    return _s64(v) & 0xFFFFFFFF
 
 # renameat2's flags. A separate namespace from the AT_* bits above; see
 # syscalls.RENAME_FLAGS for why conflating the two is a false-positive

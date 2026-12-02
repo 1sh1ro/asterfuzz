@@ -35,6 +35,20 @@ Python runner 依赖 `[FDONE]` 选择轮后盘。快照引擎在超时、进程�
 解释基于这些记录的发现时，需要核对执行区段和清单的完整性。
 [解析实现](../oracle/oracle.py)
 
+engine（Rust）也报同一张表。`engine/oracle_bridge.py` 的信封里现在带 `oracles` 数组，
+`engine/src/oracle.rs` 解析它并在运行结束时打印：
+
+```
+[afl] oracle status over 42 round(s):
+[afl]   l1.crash             L1  applied  rounds 42   findings 0    gate: always
+[afl]   l4.leak              L4  applied  rounds 42   findings 0    gate: boot finished + strict image + both images
+[afl]   l5.crash-consistency L5  INACTIVE rounds 42   findings 0    gate: power cut + strict image + model
+```
+
+engine 的这张表覆盖**整个**运行（baseline、seed pass、mutation loop），
+不只是 mutation loop——以前只有 mutation loop 被统计，预算全花在 seed pass 上的 campaign 一张表都没有。
+没有这张表时，engine 只能说「没有发现」，而「oracle 跑了但没发现」和「oracle 根本没跑」在日志里长得一样。
+
 ## L1 崩溃与挂死
 
 `l1.crash` 解析 Asterinas 的原生 panic 记录及 OSTD 的早期兜底诊断，也识别独立的
@@ -42,6 +56,14 @@ Python runner 依赖 `[FDONE]` 选择轮后盘。快照引擎在超时、进程�
 类别，行号保留在详情中。具有相应错误值形态的内存耗尽记录归为 `resource`。注册的
 `l1.crash` 可以返回 `crash` 或 `resource`，Python runner 的 crash 语料只收
 `crash` 和 `hang`。`l1.hang` 使用执行超时及墙钟余量作为依据。
+
+错误类别由 `panic_kind()` 从 panic 消息本身判定。**unwrap 的错误值是类别的一部分**：
+`called `Result::unwrap()` on an `Err` value: InvalidArgs` 和 `... : BadFd` 是两个不同的 bug，
+旧签名在第一个冒号处截断，把它们并成了一个。
+
+`tools/canary.py` 现在复用 `oracle.checks.l1_crash.panic_kind`，
+不再自带一份分类表——两份表迟早会分叉，而分叉的两份表给出的基线无法比较。
+
 [L1 实现](../oracle/checks/l1_crash.py)
 
 ## L2 errno 对账
@@ -56,6 +78,18 @@ trace 行时停止对账，未启用的调用跳过。模型和 guest 在可能�
 [Linux/LKL 交叉验证](../tools/linux_crosscheck.py)是离线工具。参考内核适合核对
 可重放的 errno 或权限语义。对比结论需要同一份初始镜像、同一条程序和可比的调用前状态。
 对 L1 诊断和 L3/L4 的文件系统状态核对，主要证据来自实际执行的 guest。
+
+### 模型必须和 Linux 一样才不算误报
+
+L2 报出去的每一条 divergence 都是「模型说 X，guest 说 Y」。如果模型自己错了，那条 divergence 就是**误报**：guest 是对的，被指出来的是模型。三条规则曾经让模型在 Linux 明确有答案的地方给出另一个答案：
+
+**描述符是 `int`，内核截断到 32 位再查表。** 模型原来读整个 64 位字，于是 `close(0x100000000)` 成了 EBADF —— Linux 上那是关掉描述符 0，成功返回 0。参数变异会画出 64 位的字，落在 2^32 以上的描述符并不罕见。
+
+**缓冲区参数是指针，内核要往里写。** 字面量在那个位置就是一个没有映射的地址，写进去就 EFAULT。模型原来根本不看这个指针，预测成功：`statx` 带一个 -7 的缓冲区，模型说 0，guest 说 EFAULT。但不是每个缓冲区参数都会走到拷贝 —— `fcntl` 的那个参数是整数不是指针；属性不存在时内核先回 ENODATA，缓冲区根本没被碰；`readlink` 目标不是符号链接时先回 EINVAL。顺序也有讲究：路径查找在拷贝之前（`stat` 一个不存在的路径得到 ENOENT，不是 EFAULT），而描述符检查又在缓冲区检查之前（`write(99, -7, 10)` 是 EBADF）。
+
+**空路径名不是当前目录，也不是挂载根。** 它根本没有名字，内核回 ENOENT —— 十一个吃路径的调用（`stat`、`access`、`getxattr`、`mkdirat`、`unlinkat`、`readlinkat`、`utimensat`、`truncate`、`chdir`、`statx`、`symlinkat`）实测都是这个答案，而且它在 dirfd 之前：`openat(99, "")` 是 ENOENT，不是 EBADF。模型原来把空名规范化成挂载根，预测成功。只有两个调用例外，因为它们根本不解析名字：`fstatat` 和 `statx` 带 `AT_EMPTY_PATH` 时操作描述符自身，空名不是错误。
+
+这些答案在 Linux 5.15 上实测得到，记在 `tests/test_model_linux_errno_parity.py`。参考内核的对账（`tools/linux_crosscheck.py`）能抓到其中一部分 —— 它拿发现自己的程序在参考内核上重放 —— 但只有发现已经被报出来才轮得到对账，模型错了这一层就已经产生了一条误报。
 
 ## L3 持久与完整性
 

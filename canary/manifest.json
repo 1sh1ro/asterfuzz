@@ -389,6 +389,55 @@
       ]
     },
     {
+      "id": "c30-setxattr-name-before-size",
+      "kind": "program",
+      "domain": "xattr",
+      "note": "setxattr judges the name before the size on an existing path",
+      "ops": 1,
+      "file": "cases/c30-setxattr-name-before-size.prog",
+      "sha256": "397ec57622802f74",
+      "summary": [
+        "setxattr(path=v4, name=v2, value=v3, size=4194304, flags=0)"
+      ]
+    },
+    {
+      "id": "c31-listxattr-list-too-long",
+      "kind": "program",
+      "domain": "xattr",
+      "note": "listxattr caps the list size; Linux has no cap",
+      "ops": 2,
+      "file": "cases/c31-listxattr-list-too-long.prog",
+      "sha256": "cbe29754d291677a",
+      "summary": [
+        "setxattr(path=v4, name=v2, value=v3, size=3, flags=0)",
+        "listxattr(path=v5, list=v6, size=-2)"
+      ]
+    },
+    {
+      "id": "c32-chown-uid-above-i32",
+      "kind": "program",
+      "domain": "permission",
+      "note": "chown takes a u32 on Linux and an i32 on Asterinas",
+      "ops": 1,
+      "file": "cases/c32-chown-uid-above-i32.prog",
+      "sha256": "e8fa3a1fd144b63b",
+      "summary": [
+        "chown(path=v2, uid=4294967291, gid=4294967295)"
+      ]
+    },
+    {
+      "id": "c33-fallocate-console",
+      "kind": "program",
+      "domain": "fallocate",
+      "note": "fallocate on the console is ENODEV",
+      "ops": 1,
+      "file": "cases/c33-fallocate-console.prog",
+      "sha256": "0b9489181691dfc0",
+      "summary": [
+        "fallocate(fd=2, mode=0, offset=0, len=4096)"
+      ]
+    },
+    {
       "id": "p11-ext2-root-inode-deleted",
       "kind": "image",
       "domain": "block",

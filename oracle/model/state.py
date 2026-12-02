@@ -86,9 +86,7 @@ class CrashState:
 
     def __init__(self, tree: Tree):
         self.names: set[str] = set(tree.nodes)          # dirents on disk
-        self.nodes: dict[str, dict] = {                  # inodes on disk
-            p: self._copy_node(n) for p, n in tree.nodes.items()
-        }
+        self.nodes: dict[str, dict] = self._copy_tree(tree.nodes)
         # Paths mutated since the last sync boundary (`_unsync_inode_by_id`).
         self.unsync: set[str] = set()
         # Paths removed from memory since the last boundary: the name may
@@ -102,6 +100,26 @@ class CrashState:
         c = dict(n)
         c["xattrs"] = dict(n.get("xattrs") or {})
         return c
+
+    @classmethod
+    def _copy_tree(cls, nodes: dict[str, dict]) -> dict[str, dict]:
+        """Copy the tree's nodes, preserving which paths share one.
+
+        A hard link is another name for the same inode, so the paths naming
+        it share one node: a chmod through any of them changes all of
+        them. Copying per path would break that, and the crash image is
+        compared against the guest's own tree.
+        """
+        seen: dict[int, dict] = {}
+        out: dict[str, dict] = {}
+        for p, n in nodes.items():
+            key = id(n)
+            c = seen.get(key)
+            if c is None:
+                c = cls._copy_node(n)
+                seen[key] = c
+            out[p] = c
+        return out
 
     # --- mutation notifications -------------------------------------------
     def touch(self, path: str) -> None:
@@ -122,7 +140,7 @@ class CrashState:
     def sync_all(self, tree: Tree) -> None:
         """sync()/syncfs(): every name and inode in memory reaches disk."""
         self.names = set(tree.nodes)
-        self.nodes = {p: self._copy_node(n) for p, n in tree.nodes.items()}
+        self.nodes = self._copy_tree(tree.nodes)
         self.unsync.clear()
         self.removed.clear()
         self.renames.clear()
@@ -144,13 +162,20 @@ class CrashState:
         n = tree.nodes.get(path)
         if n is None:
             return
+        # The paths that name this inode share it, so syncing one of them
+        # commits all of them: they are the same inode, and the disk has
+        # one copy of it.
+        siblings = [p for p, m in self.nodes.items() if m is n]
         if data_only:
             c = self._copy_node(n)
             old = self.nodes.get(path)
             c["size"] = old["size"] if old is not None else 0
-            self.nodes[path] = c
+            for p in (siblings or [path]):
+                self.nodes[p] = c
             return
-        self.nodes[path] = self._copy_node(n)
+        c = self._copy_node(n)
+        for p in (siblings or [path]):
+            self.nodes[p] = c
         self.unsync.discard(path)
         if n["type"] == "dir":
             prefix = path + "/" if path else ""
@@ -164,7 +189,7 @@ class CrashState:
 
     def snapshot(self) -> dict[str, dict]:
         """A crash image: what a power cut now could leave on disk."""
-        return {p: self._copy_node(n) for p, n in self.nodes.items()}
+        return self._copy_tree(self.nodes)
 
     def legal_states(self, tree: Tree) -> dict[str, list[dict]]:
         """Per path, the states a crash may legally leave for it.

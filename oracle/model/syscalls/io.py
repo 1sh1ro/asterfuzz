@@ -21,6 +21,13 @@ class _IoOps:
         k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF, fd, 0
+        # The buffer is fault-checked before the count is: Linux answers
+        # EFAULT for `write(fd, -7, -1)` and for `write(fd, -7, 0)`, and the
+        # count's own EINVAL never gets a chance to fire. The descriptor
+        # check does come first -- `write(99, -7, 10)` is EBADF.
+        e = self._check_buf(sc, 1)
+        if e:
+            return e, fd, 0
         count = self._int(self._a(sc, 2))
         if count < 0:
             return E_INVAL, fd, 0
@@ -109,6 +116,9 @@ class _IoOps:
         k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
+        e = self._check_buf(sc, 1)
+        if e:
+            return e
         off = self._int(self._a(sc, 3))
         if off is not None and off < 0:
             return E_INVAL
@@ -135,6 +145,9 @@ class _IoOps:
         k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
+        e = self._check_buf(sc, 1)
+        if e:
+            return e
         off = self._int(self._a(sc, 3))
         if off is not None and off < 0:
             return E_INVAL
@@ -198,6 +211,21 @@ class _IoOps:
         fd.pos = pos
         return E_OK
     def sc_ftruncate(self, sc):
+        # The length is checked BEFORE the descriptor, and both kernels
+        # agree on that. Measured on Linux 5.15, raw syscall 77:
+        #
+        #   ftruncate(999, 100)              -> EBADF (9)
+        #   ftruncate(999, -1)               -> EINVAL (22)
+        #   ftruncate(999, 0xffffffffffff0000) -> EINVAL (22)
+        #
+        # Asterinas's sys_ftruncate calls check_length() before it touches
+        # the file table, so it answers the same way. The model checked the
+        # descriptor first, so a truncate with a negative length on a
+        # descriptor that was never opened came back EBADF where both
+        # kernels say EINVAL -- the campaign's ftruncate:9:22 finding.
+        length = self._int(self._a(sc, 1))
+        if length < 0:
+            return E_INVAL
         k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
@@ -210,9 +238,6 @@ class _IoOps:
             return E_INVAL
         if not (fd.flags & O_ACCMODE):
             return E_BADF
-        length = self._int(self._a(sc, 1))
-        if length < 0:
-            return E_INVAL
         # No can() here: write access on a descriptor is fixed at open, so
         # ftruncate succeeds where a path-based truncate would say EACCES.
         # Measured on the control kernel; this was the ftruncate:13:0 finding.
@@ -223,6 +248,19 @@ class _IoOps:
         self.crash.touch(canon(fd.path))
         return E_OK
     def sc_truncate(self, sc):
+        # The length is checked before the path, on both kernels. Measured
+        # on Linux 5.15, raw syscall 76:
+        #
+        #   truncate("/no/such/file", -1)  -> EINVAL (22)
+        #   truncate("/no/such/file", 100) -> ENOENT (2)
+        #
+        # Asterinas's sys_truncate calls check_length() before it resolves
+        # the path, so it answers the same way. The model resolved the path
+        # first, so a truncate with a negative length on a path that was
+        # never created came back ENOENT where both kernels say EINVAL.
+        length = self._int(self._a(sc, 1))
+        if length < 0:
+            return E_INVAL
         path = self._path_of(self._a(sc, 0))
         e, node, _ = self._lookup(path)
         if e:
@@ -231,9 +269,6 @@ class _IoOps:
             return E_ISDIR
         if not self.can(node, "w"):
             return E_ACCES
-        length = self._int(self._a(sc, 1))
-        if length < 0:
-            return E_INVAL
         node["size"] = length
         node["size_tol"] = EXACT_SIZE_TOLERANCE
         self.crash.touch(canon(path))
@@ -311,6 +346,35 @@ class _IoOps:
         if node is None:
             # A descriptor that is not open onto anything in the tree: the
             # console, or one the program closed.
+            #
+            # The console is a character device, and a character device is
+            # ENODEV -- but the *mode word* is checked before the object
+            # type, so a mode the filesystem does not support still
+            # answers EOPNOTSUPP first.
+            #
+            # Measured on the guest:
+            #
+            #   fallocate(console, mode 0) -> ENODEV (19)
+            #   fallocate(console, mode 1) -> ENODEV (19)
+            #   fallocate(console, mode 2) -> EOPNOTSUPP (95)
+            #   fallocate(console, mode 3) -> ENODEV (19)
+            #
+            # and on Linux 5.15, on a terminal, the same:
+            #
+            #   fallocate(console, mode 0) -> ENODEV (19)
+            #   fallocate(console, mode 2) -> EOPNOTSUPP (95)
+            #
+            # A descriptor the program closed is a different thing: there
+            # is no object behind it at all, and that is EBADF.
+            if fd.kind == "char":
+                if mode & ~FA_SUPPORTED_MASK:
+                    return E_OPNOTSUPP
+                if mode & (FA_PUNCH_HOLE | FA_ZERO_RANGE) == \
+                        (FA_PUNCH_HOLE | FA_ZERO_RANGE):
+                    return E_OPNOTSUPP
+                if (mode & FA_PUNCH_HOLE) and not (mode & FA_KEEP_SIZE):
+                    return E_OPNOTSUPP
+                return E_NODEV
             return E_BADF
         # A descriptor that was not opened for writing is EBADF, not EACCES.
         # Linux rejects it before it ever looks at the inode's mode bits, so
@@ -365,7 +429,28 @@ class _IoOps:
         if mode & (FA_PUNCH_HOLE | FA_ZERO_RANGE | FA_COLLAPSE_RANGE |
                    FA_INSERT_RANGE | FA_UNSHARE_RANGE):
             return E_OPNOTSUPP
-        return E_OK                           # the plain allocate; the size grows
+        # The plain allocate reserves blocks and *the file grows*: the
+        # guest's `fallocate(fd, 0, 0, 4096)` on a 100-byte file left it
+        # 4096 bytes long, and the L3 size check compared the guest's tree
+        # against the model's, which still said 100 -- so every plain
+        # allocate raised a bogus "size /d1/a_rw: 4096 != 100" integrity
+        # finding (dedup integrity:f29bccb07870).
+        #
+        # The reservation is a hole: the bytes past the old end read as
+        # zero, so the *content* does not change, only the length. That is
+        # what the guest's md5 walk sees, and it is why the growth is a
+        # size change and not a content change.
+        node = self.t.nodes.get(fd.path)
+        if node is not None:
+            end = off + length
+            if end > node["size"]:
+                node["size"] = end
+                # The length is now stated exactly, so the L3 size check
+                # compares it exactly rather than with the inherited
+                # block of slack.
+                node["size_tol"] = EXACT_SIZE_TOLERANCE
+            self.crash.touch(canon(fd.path))
+        return E_OK
     def sc_fsync(self, sc):
         k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
@@ -436,6 +521,9 @@ class _IoOps:
         k, fd = self._arg(self._a(sc, 0), fd=True)
         if k != "fd":
             return E_BADF
+        e = self._check_buf(sc, 1)
+        if e:
+            return e
         if fd.kind != "dir":
             return E_NOTDIR
         # Same open-time rule as the file side: a held DIR* keeps listing
