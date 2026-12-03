@@ -47,17 +47,18 @@ def run_case(case, work, env, timeout, seed, kernel):
     file = case + ".prog"
     blob = (CASE_DIR / file).read_bytes()
     prog = deserialize(blob)
-    # boot_case and LKL use the same program bytes even if the checkout changes.
+    # QEMU and LKL use the same program bytes even if the checkout changes.
     work.mkdir()
     (work / file).write_bytes(blob)
     record = {"id": case, "kind": "program", "file": file}
-    obs = canary.boot_case(record, {"dir": work}, seed, work, env, timeout)
+    with canary.start_case(record, {"dir": work}, seed, work, env, timeout) as collect:
+        reference = Replayer(prog, str(work), kernel, seed).run()
+        obs = collect()
     console = obs["console"]
     if (obs["rc"] != canary.EXIT_OK or "[X1] MOUNT_OK" not in console
             or not executor_reached_end(console)):
         raise RuntimeError(f"guest did not complete the mounted case (rc={obs['rc']}) "
                            f"{obs['stderr'].strip()}")
-    reference = Replayer(prog, str(work), kernel, seed).run()
     names = [sc.name for sc in prog.syscalls]
     return compare_steps(names, parse_sx(console, len(names)), reference)
 
