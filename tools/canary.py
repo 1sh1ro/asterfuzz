@@ -22,6 +22,7 @@ import concurrent.futures as futures
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -114,12 +115,12 @@ def unmodelled(notes=()):
 # one boot
 # --------------------------------------------------------------------------
 
-def qemu_cmd(iso, ovmf, work, timeout_s):
+def qemu_cmd(iso, ovmf, work, timeout_s, accel="tcg"):
     return (
         "qemu-system-x86_64 "
         "-drive file=%s,format=raw,index=2,media=cdrom "
         "-cpu Icelake-Server,+x2apic,+vmx -smp 1 -m 1G --no-reboot "
-        "-machine q35,kernel-irqchip=split -accel tcg "
+        "-machine q35,kernel-irqchip=split -accel %s "
         "-serial file:%s -display none "
         "-device isa-debug-exit,iobase=0xf4,iosize=0x04 "
         "-device virtio-blk-pci,bus=pcie.0,addr=0x6,drive=x0,serial=vfz,"
@@ -131,8 +132,11 @@ def qemu_cmd(iso, ovmf, work, timeout_s):
         "disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1 "
         "-drive if=none,format=raw,id=x3,file=%s "
         "-bios %s"
-    ) % (iso, os.path.join(work, "console"), os.path.join(work, "disk.img"),
-         os.path.join(work, "ops.img"), ovmf)
+    ) % (shlex.quote(os.fspath(iso).replace(",", ",,")), shlex.quote(accel),
+         shlex.quote(os.path.join(work, "console")),
+         shlex.quote(os.path.join(work, "disk.img").replace(",", ",,")),
+         shlex.quote(os.path.join(work, "ops.img").replace(",", ",,")),
+         shlex.quote(os.fspath(ovmf)))
 
 
 def boot_case(rec, manifest, seed_bytes, work, env, timeout_s=150):
@@ -171,8 +175,8 @@ def boot_case(rec, manifest, seed_bytes, work, env, timeout_s=150):
 
     started = time.time()
     proc = subprocess.run(
-        "timeout %d %s" % (timeout_s, qemu_cmd(env["iso"], env["ovmf"],
-                                               work, timeout_s)),
+        "timeout %d %s" % (timeout_s, qemu_cmd(env["iso"], env["ovmf"], work,
+                                               timeout_s, env.get("accel", "tcg"))),
         shell=True, capture_output=True)
     rc = proc.returncode
     timed_out = rc == 124
