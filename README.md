@@ -40,3 +40,35 @@ and offline diagnostics.
 [Snapshot execution](docs/SNAPSHOT.md) governs VM reuse separately. A resident
 guest executor and the transition to two execution modes are proposed in
 [issue #99](https://github.com/1sh1ro/asterfuzz/issues/99).
+
+### Fixed ext2 regression with LKL
+
+This optional regression runs the same three programs (open/close, truncate,
+and mkdir/remove) on Asterinas and the Linux Kernel Library (LKL). It compares
+errno after each call. The Asterinas side uses the existing canary guest ISO,
+OVMF firmware and ext2 seed. The Linux side needs a separately built `liblkl.so`.
+
+From the AsterFuzz repository root on a Linux host with a kernel build
+toolchain, fetch the pinned LKL source into a new sibling directory and build it
+once. [Upstream build guide](https://github.com/lkl/linux/blob/d0f76a77e8c2ca68bd7d96190b8da09040eab072/Documentation/lkl/lkl.txt#L28-L46)
+
+```sh
+git init ../lkl-linux
+git -C ../lkl-linux fetch --depth=1 https://github.com/lkl/linux.git d0f76a77e8c2ca68bd7d96190b8da09040eab072
+git -C ../lkl-linux checkout --detach FETCH_HEAD
+make -C ../lkl-linux/tools/lkl -j4
+export LKL_LIB="$(realpath ../lkl-linux/tools/lkl/lib/liblkl.so)"
+```
+
+If you already have this library, set `LKL_LIB` to its absolute path. Set
+`SMOKE_ISO`, `SMOKE_OVMF` and `SMOKE_SEED` to your canary ISO, firmware and
+ext2 seed file paths. Run from the AsterFuzz root with KVM, or use `--accel tcg`
+for software emulation.
+
+```sh
+python3 -m tools.lkl_regression --lkl-lib "$LKL_LIB" \
+  --iso "$SMOKE_ISO" --ovmf "$SMOKE_OVMF" --seed "$SMOKE_SEED" --accel kvm
+```
+
+The report prints both errno values per step. Exit `0` means every step matched,
+`1` means a difference, and `2` means the evidence was incomplete.
