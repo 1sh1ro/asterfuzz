@@ -370,6 +370,57 @@ def per_case_coverage(results, baseline):
     return out
 
 
+def _find_queue_dir():
+    """Where the engine's queue is.
+
+    The nightly and the weekly both run the engine into a work directory
+    and then judge what it left in ``out/queue``. The name of that
+    directory is a convention of the run rather than a fact this tool is
+    told, so it is looked for: the work directory the run was given, the
+    directories the workflows use, and the repository's own out/.
+
+    The weekly invokes canary.py with no --only and no --queue-dir at
+    all, so without this it replayed the committed canary and never the
+    engine's output, while its report said "no new findings".
+    """
+    roots = []
+    for var in ("ASTERFUZZ_WORKDIR", "WORKDIR"):
+        v = os.environ.get(var)
+        if v:
+            roots.append(v)
+    # The nightly and the weekly both name their work directory in the
+    # workflow environment; canary.py is run from the repository, so the
+    # directories the workflows use are tried as well.
+    for name in ("asterfuzz-nightly", "asterfuzz-weekly"):
+        roots.append("/home/ubuntu/" + name)
+    roots.append(os.path.join(ROOT, "out"))
+    for root in roots:
+        cand = os.path.join(root, "out", "queue")
+        if os.path.isdir(cand):
+            return cand
+        if os.path.basename(root) == "queue" and os.path.isdir(root):
+            return root
+    return None
+
+
+def _names_queue_entries(queue_dir, wanted):
+    """Do these names look like the engine's queue rather than canary ids?
+
+    A queue entry is named after the worker that produced it:
+    ``0-12345-seed7``. A canary case id is ``c01-open-rw`` or ``p0``.
+    The test is whether the name matches a file in the queue, because a
+    name that is in the queue is a queue name by definition.
+    """
+    if not wanted or not os.path.isdir(queue_dir):
+        return False
+    present = set(os.listdir(queue_dir))
+    for w in wanted:
+        for cand in (w, w + ".prog"):
+            if cand in present:
+                return True
+    return False
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--canary", default=os.path.join(ROOT, "canary"))
@@ -432,17 +483,48 @@ def main():
 
     if args.only:
         wanted = [w.strip() for w in args.only.split(",") if w.strip()]
-        cases = [c for c in cases if any(c["id"] == w or c["id"].startswith(w)
-                                         for w in wanted)]
-        if not cases:
-            # --only selects canary case ids. Passing anything else -- the
-            # engine's queue filenames, say -- selects nothing, and a run
-            # that selected nothing must not be mistaken for a run that
-            # found nothing.
-            print("INFRA: --only %s selected none of the %d available cases"
-                  % (",".join(wanted[:8]), available))
-            return 3
+        # The engine's queue is named after the worker that produced each
+        # entry ("0-12345-seed7"), not after a canary case, so --only --
+        # which matches canary case ids -- never matches a queue entry.
+        # The nightly used to pass the queue's filenames to --only, which
+        # selected nothing and exited 0: a green nightly that judged
+        # nothing at all. A --only that names queue entries is therefore
+        # resolved to the queue, not to the manifest.
+        #
+        # The queue's location is taken from --queue-dir when it is given,
+        # and otherwise from the run's work directory, which is where the
+        # engine leaves it.
+        queue_dir = args.queue_dir
+        if queue_dir is None:
+            queue_dir = _find_queue_dir()
+        if queue_dir and _names_queue_entries(queue_dir, wanted):
+            args.queue_dir = queue_dir
+            args.only = None
+            wanted = []
+        elif wanted:
+            cases = [c for c in cases if any(c["id"] == w or c["id"].startswith(w)
+                                             for w in wanted)]
+            if not cases:
+                # --only selects canary case ids. Passing anything else --
+                # the engine's queue filenames, say -- selects nothing,
+                # and a run that selected nothing must not be mistaken for
+                # a run that found nothing.
+                print("INFRA: --only %s selected none of the %d available cases"
+                      % (",".join(wanted[:8]), available))
+                return 3
 
+
+    # The queue is also found without being told. The weekly judges what
+    # the engine found, and it invokes canary.py with no --only at all --
+    # so before this, it replayed the committed canary and never the
+    # engine's output, while its report said "no new findings". The
+    # queue's location is a convention of the run, so it is looked for
+    # when the caller does not say where it is.
+    if args.queue_dir is None:
+        found = _find_queue_dir()
+        if found:
+            args.queue_dir = found
+            print("queue: %s" % found)
     # The engine's queue: the inputs the campaign found. They are named
     # after the worker that produced them ("0-12345-seed7"), not after
     # canary cases, which is why they cannot be selected with --only.
@@ -479,6 +561,15 @@ def main():
                 # model.
                 pass
             cases = cases + [qrec]
+
+    # How many queue entries there were, and how many of them ran. The
+    # two numbers are the difference between "the judge looked at the
+    # queue and found nothing" and "the judge never looked at the queue".
+    queue_total = 0
+    if args.queue_dir and os.path.isdir(args.queue_dir):
+        queue_total = len([n for n in os.listdir(args.queue_dir)
+                           if n.endswith(".prog")])
+    # queue_judged is counted after the run, when the results exist.
 
     for path, what in ((args.iso, "ISO"), (args.ovmf, "OVMF")):
         if not os.path.exists(path):
@@ -523,6 +614,14 @@ def main():
     errors = [o for o in results if o.get("error")]
     verdict = classify(all_sigs, baseline)
 
+    # How many of the queue's entries ran. Together with queue_total this
+    # is the difference between "the judge looked at the queue and found
+    # nothing" and "the judge never looked at the queue".
+    queue_judged = len([o for o in results
+                        if str(o.get("id", "")).startswith("q-")])
+    if queue_total:
+        print("queue: %d entries, %d judged" % (queue_total, queue_judged))
+
     # A case that never ran cannot be evidence that a bug stopped happening.
     # Without this a broken harness -- which is exactly what a rebase onto a
     # rebuilt ISO looks like -- reports every recorded divergence as vanished,
@@ -560,6 +659,14 @@ def main():
               "harness_errors": [o["id"] for o in errors],
               "cases_selected": len(cases),
               "cases_run": len(results),
+              # The queue's own count, so a reader can tell "the judge ran
+              # the queue" from "the judge ran the canary and the queue
+              # was never looked at". The weekly's report said "no new
+              # findings" while judging the committed canary, which reads
+              # as "the engine's queue is clean" -- the opposite of what
+              # happened.
+              "queue_entries": queue_total,
+              "queue_judged": queue_judged,
               "results": [{k: o.get(k) for k in
                            ("id", "rc", "secs", "findings", "l2",
                             "panic_at", "unmodelled", "error")}
@@ -602,6 +709,15 @@ def main():
     # nothing at all.
     if len(results) == 0 and len(cases) > 0:
         print("INFRA: %d cases selected, 0 ran" % len(cases))
+        return 3
+    # A queue that was there and was not judged is the same failure one
+    # level up: the run reported on the committed canary while the
+    # engine's queue -- the thing the nightly is for -- went unexamined,
+    # and the report said "no new findings", which reads as "the queue is
+    # clean". The workflow cannot tell that from the report alone, so the
+    # tool has to refuse to call it a clean run.
+    if queue_total and not queue_judged:
+        print("INFRA: %d queue entries, 0 judged" % queue_total)
         return 3
     if verdict["new"] and not args.no_new_is_fine:
         return 1
