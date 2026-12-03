@@ -39,18 +39,17 @@ Rust 引擎和 Python runner 用 `ASTERFUZZ_ACCEL` 选择 KVM 或 TCG。
 覆盖打开并关闭文件、调整文件长度、创建并删除目录，每一步都比较两边的 errno。
 Asterinas 一侧复用 canary 的 guest ISO、OVMF 固件和 ext2 种子镜像。Linux 一侧需要单独构建的 `liblkl.so`。
 
-在装有内核编译工具链的 Linux 主机上，从 AsterFuzz 仓库根目录执行以下命令。
-命令将指定版本的 LKL 下载到新建的同级目录 `../lkl-linux`，只需构建一次。[LKL 上游构建说明](https://github.com/lkl/linux/blob/d0f76a77e8c2ca68bd7d96190b8da09040eab072/Documentation/lkl/lkl.txt#L28-L46)
+在 Linux 主机上准备好 `curl`、`tar`、Bash、`flock`、Python 3 和内核编译工具链（GCC、GNU Make、
+binutils、flex、bison、bc），然后从 AsterFuzz 根目录运行下面这条命令。脚本把固定版本的
+LKL 下载到同级目录 `../lkl-linux`，编译共享库并检查 Python 能否加载它。命令把生成的库路径
+保存到 `LKL_LIB`，供下面的回归命令使用。[LKL 上游构建说明](https://github.com/lkl/linux/blob/d0f76a77e8c2ca68bd7d96190b8da09040eab072/Documentation/lkl/lkl.txt#L28-L46)
 
 ```sh
-git init ../lkl-linux
-git -C ../lkl-linux fetch --depth=1 https://github.com/lkl/linux.git d0f76a77e8c2ca68bd7d96190b8da09040eab072
-git -C ../lkl-linux checkout --detach FETCH_HEAD
-make -C ../lkl-linux/tools/lkl -j4
-export LKL_LIB="$(realpath ../lkl-linux/tools/lkl/lib/liblkl.so)"
+LKL_LIB="$(bash tools/build_lkl.sh)"
 ```
 
-已有这个库时，把 `LKL_LIB` 设为库文件的绝对路径即可。将 `SMOKE_ISO`、`SMOKE_OVMF`、
+再次运行会复用源码并增量构建。要改用其他源码目录，把路径作为脚本的第一个参数传入。
+已有兼容的 `liblkl.so` 时，将 `LKL_LIB` 设为其绝对路径即可。将 `SMOKE_ISO`、`SMOKE_OVMF`、
 `SMOKE_SEED` 分别设为 canary ISO、固件和 ext2 种子镜像的文件路径，然后在 AsterFuzz
 仓库根目录运行。下面使用 KVM，使用软件模拟时可将 `--accel kvm` 改为 `--accel tcg`。
 

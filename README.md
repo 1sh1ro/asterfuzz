@@ -48,19 +48,19 @@ and mkdir/remove) on Asterinas and the Linux Kernel Library (LKL). It compares
 errno after each call. The Asterinas side uses the existing canary guest ISO,
 OVMF firmware and ext2 seed. The Linux side needs a separately built `liblkl.so`.
 
-From the AsterFuzz repository root on a Linux host with a kernel build
-toolchain, fetch the pinned LKL source into a new sibling directory and build it
-once. [Upstream build guide](https://github.com/lkl/linux/blob/d0f76a77e8c2ca68bd7d96190b8da09040eab072/Documentation/lkl/lkl.txt#L28-L46)
+Run the setup script from the AsterFuzz root on a Linux host with `curl`, `tar`,
+Bash, `flock`, Python 3 and a kernel build toolchain (GCC, GNU Make, binutils,
+flex, bison and bc). It fetches the pinned LKL revision into `../lkl-linux`, builds
+the shared library and checks that Python can load it. The command saves its
+absolute path for the regression below. [Upstream build guide](https://github.com/lkl/linux/blob/d0f76a77e8c2ca68bd7d96190b8da09040eab072/Documentation/lkl/lkl.txt#L28-L46)
 
 ```sh
-git init ../lkl-linux
-git -C ../lkl-linux fetch --depth=1 https://github.com/lkl/linux.git d0f76a77e8c2ca68bd7d96190b8da09040eab072
-git -C ../lkl-linux checkout --detach FETCH_HEAD
-make -C ../lkl-linux/tools/lkl -j4
-export LKL_LIB="$(realpath ../lkl-linux/tools/lkl/lib/liblkl.so)"
+LKL_LIB="$(bash tools/build_lkl.sh)"
 ```
 
-If you already have this library, set `LKL_LIB` to its absolute path. Set
+Rerunning the script uses the existing checkout and an incremental build. To use
+a different source directory, pass its path to the script. If you already have a
+compatible `liblkl.so`, set `LKL_LIB` to its absolute path. Set
 `SMOKE_ISO`, `SMOKE_OVMF` and `SMOKE_SEED` to your canary ISO, firmware and
 ext2 seed file paths. Run from the AsterFuzz root with KVM, or use `--accel tcg`
 for software emulation.
