@@ -75,32 +75,6 @@ pub enum PublishPolicy {
     CampaignNoveltyPlusDiversity,
 }
 
-impl PublishPolicy {
-    /// Read the policy out of the environment.
-    ///
-    /// `ASTERFUZZ_PUBLISH_POLICY` names it: `campaign` (the default),
-    /// `always`, or `diversity`.
-    pub fn from_env() -> Self {
-        match std::env::var("ASTERFUZZ_PUBLISH_POLICY")
-            .unwrap_or_default()
-            .as_str()
-        {
-            "always" => PublishPolicy::Always,
-            "diversity" => PublishPolicy::CampaignNoveltyPlusDiversity,
-            _ => PublishPolicy::CampaignNovelty,
-        }
-    }
-}
-
-/// The share of the non-novel inputs that are published anyway, as a
-/// percentage.
-pub fn publish_diversity_percent() -> u64 {
-    std::env::var("ASTERFUZZ_PUBLISH_DIVERSITY")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
-}
-
 pub struct SharedCorpus {
     /// The directory the workers exchange inputs through.
     dir: PathBuf,

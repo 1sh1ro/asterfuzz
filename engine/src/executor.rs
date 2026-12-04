@@ -581,12 +581,8 @@ impl QemuExec {
         if monitor_memsave_live(snap.mon_sock(), &vaddr, len, &out).is_err() {
             return None;
         }
-        let t_dump = t0.elapsed().as_secs_f64();
         let size = std::fs::metadata(&out).map(|m| m.len() as usize).ok();
         if size == Some(len) {
-            if std::env::var("ASTERFUZZ_TRACE_ROUND").is_ok() {
-                eprintln!("[afl] cov: dump={t_dump:.3} bytes={len}");
-            }
             Some(out)
         } else {
             None

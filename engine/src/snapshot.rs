@@ -603,14 +603,6 @@ impl SnapshotExec {
         if !timed_out && !died && !text.trim().is_empty() {
             self.post_image_fresh = self.export_post_image().is_ok();
         }
-        let t_export = t_export.elapsed().as_secs_f64();
-
-        if std::env::var("ASTERFUZZ_TRACE_ROUND").is_ok() {
-            eprintln!(
-                "[afl] round: stop={t_stop:.3} loadvm={t_load:.3} write={t_write:.3} \
-                 guest={dur:.3} export={t_export:.3}",
-            );
-        }
 
         Ok(SnapRun {
             dead: died || text.trim().is_empty(),

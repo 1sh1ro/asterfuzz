@@ -41,10 +41,6 @@ minicov profile。用 `ASTERFUZZ_LLVM_PROFDATA` 指定匹配的解析工具，�
 | 配置 | 作用 |
 |---|---|
 | `ASTERFUZZ_COV_FILTER` | 只保留函数名匹配的覆盖数据。 |
-| `ASTERFUZZ_COV_BASELINE` | 预载用同一 ISO 采集的基线 profile。 |
-| `ASTERFUZZ_COV_AUTOBASELINE=0` | 未给显式基线时，关闭默认的空程序基线。 |
-| `ASTERFUZZ_COV_MEASURE_ONLY=1` | 收集覆盖率，停用按覆盖新颖性入队。 |
-| `ASTERFUZZ_KEEP_ON_FINDING=0` | 引导运行只按覆盖率入队。默认也保留带来新发现签名的输入。 |
 | `ASTERFUZZ_LKL_LIB` | `liblkl.so` 路径。设置后，每轮与 QEMU 并行运行 LKL，并用 LKL 的逐调用 errno 结果作为 L2 判据，不再使用 Python 模型的 errno 预测。 |
 
 种子和变异用例达到可判定阶段时，都会经过 [Python bridge](oracle_bridge.py)。

@@ -601,69 +601,12 @@ fn main() {
     let cov_filter = std::env::var("ASTERFUZZ_COV_FILTER")
         .ok()
         .filter(|s| !s.is_empty());
-    let cov_baseline = std::env::var("ASTERFUZZ_COV_BASELINE")
-        .ok()
-        .filter(|s| !s.is_empty());
-    // Measurement without steering. Blobs are still dumped and parsed and the
-    // coverage numbers are still reported, but a boot that reaches new
-    // functions is never marked interesting, so the corpus and the mutation
-    // pool stay exactly the seed set -- the selection behaviour of the blind
-    // arm. It exists so that "does the signal help?" can be asked of two arms
-    // that both produce coverage data; without it the coverage-free arm has no
-    // blobs to measure.
-    // An empty value is not "set": the run scripts build the engine's
-    // environment from `${VAR:-}`-style placeholders, so an unset option
-    // arrives as `VAR=`, and `is_ok()` alone would turn every empty variable
-    // into an enabled one.
-    let cov_measure_only = std::env::var("ASTERFUZZ_COV_MEASURE_ONLY")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .is_some();
-    // Finding-driven admission. The coverage signal says "code ran that had
-    // not"; the oracle's says "the kernel answered differently than Linux
-    // would" -- and every confirmed bug in the ledger arrived by the second
-    // signal and none by the first (§1f: 15x the boots bought +2% coverage
-    // while findings kept scaling). An input whose boot produced a finding
-    // the run has not seen is therefore kept even when it added no feature,
-    // so the shape that reached a divergence stays in the queue to be
-    // mutated further. Rediscovery does not re-keep: the dedup key gates it,
-    // which is the dual-axis rule the Python corpus's vitality decay
-    // implements for the same reason.
-    //
-    // Scope is deliberate. It applies to the guided arm only (coverage on,
-    // measure-only off): the blind and measure-only arms are controls whose
-    // definition is "nothing is ever kept on novelty", and letting findings
-    // keep inputs there would silently change what those arms measure. "0"
-    // is the only disable; any other value, empty included, means on.
-    let keep_on_finding = std::env::var("ASTERFUZZ_KEEP_ON_FINDING")
-        .map(|s| s != "0")
-        .unwrap_or(true);
-    // Whether the mix between the two classes of mutation is settled from
-    // the run's own yield, or pinned at the old hardcoded 0.5. "fixed"
-    // pins it, and is what the measurement compares against; anything else
-    // leaves it adaptive.
-    let adaptive_mix = std::env::var("ASTERFUZZ_MUTATION_MIX")
-        .map(|s| s != "fixed")
-        .unwrap_or(true);
-    // How often a worker takes an input another worker found interesting.
-    // The old value was a hardcoded 5; the measurement needs to be able to
-    // set it, and 0 means "never share".
-    let shared_every: u64 = std::env::var("ASTERFUZZ_SHARED_EVERY")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(5);
-    // Auto-minted baselines. §1b's denoised signal exists only when the
-    // harness-shaped boot path is pre-spent, and the switch is an env var
-    // that is easy to forget: an un-baselined guided run reports +35,666
-    // functions on its first boot and the keep rule chases boot noise, which
-    // is exactly the regime §2 measured steering losing in. When minicov is
-    // on and no explicit ASTERFUZZ_COV_BASELINE is given, the engine boots
-    // the empty program once per fixture itself and pre-spends that union --
-    // the same blob the manual calibration names. "0" restores the old
-    // behaviour.
-    let no_auto_baseline = std::env::var("ASTERFUZZ_COV_AUTOBASELINE")
-        .map(|s| s == "0")
-        .unwrap_or(false);
+    let cov_baseline: Option<String> = None;
+    let cov_measure_only = false;
+    let keep_on_finding = true;
+    let adaptive_mix = true;
+    let shared_every: u64 = 5;
+    let no_auto_baseline = false;
     let mut auto_baselined = false;
 
     if coverage {
@@ -826,8 +769,7 @@ fn main() {
         }
         if keep_on_finding && !cov_measure_only {
             eprintln!(
-                "[afl] keep rule: feature novelty OR a finding new to this run \
-                 (ASTERFUZZ_KEEP_ON_FINDING=0 restores coverage-only admission)"
+                "[afl] keep rule: feature novelty OR a finding new to this run"
             );
         }
     }
@@ -966,9 +908,7 @@ fn run_round(
     //
     // It is off by default and turned on with ASTERFUZZ_SHARED_MAP=1, so
     // the old behaviour stays the default and the two can be compared.
-    let shared_map = std::env::var("ASTERFUZZ_SHARED_MAP")
-        .map(|s| s != "0")
-        .unwrap_or(false);
+    let shared_map = false;
     let mut shared_features: Option<shared::SharedFeatures> = if shared_map && !shared_dir.is_empty() {
         let tag = format!("{worker_id}-{}", std::process::id());
         Some(shared::SharedFeatures::open(
@@ -995,8 +935,8 @@ fn run_round(
     // publish what reached something nobody had reached -- and the other
     // two policies exist so the question can be measured instead of
     // argued about.
-    let publish_policy = shared::PublishPolicy::from_env();
-    let diversity_percent = shared::publish_diversity_percent();
+    let publish_policy = shared::PublishPolicy::CampaignNovelty;
+    let diversity_percent = 0;
     // Every round this worker has judged. The diversity policy uses it as
     // the denominator, so the share it publishes is a share of the rounds
     // and not a share of the corpus.
@@ -1242,15 +1182,8 @@ fn run_round(
     for s in &pool {
         keys.insert(s.key());
     }
-    // Round-robin cursor over the pool (AFL's queue walk). `ASTERFUZZ_SCHEDULE=random`
-    // restores the old tail-biased draw, so the schedule itself can be A/B'd.
+    // Round-robin cursor over the pool (AFL's queue walk).
     let mut pool_cursor = 0usize;
-    let schedule_random = std::env::var("ASTERFUZZ_SCHEDULE")
-        .map(|s| s == "random")
-        .unwrap_or(false);
-    if schedule_random {
-        eprintln!("[afl] schedule: random (pre-AFL tail-biased draw)");
-    }
     // The round whose coverage is still being parsed. The parse is the only
     // expensive step that does not need the guest, so it runs on its own
     // thread while the next round's guest works.
@@ -1368,11 +1301,7 @@ fn run_round(
             }
         }
         // Image drawn and fixed; then the parent (AFL queue walk).
-        let (parent_idx, base) = if schedule_random {
-            pick_random(&pool, &mut rng)
-        } else {
-            pick_queue(&pool, &mut pool_cursor)
-        };
+        let (parent_idx, base) = pick_queue(&pool, &mut pool_cursor);
         let mut inp = base.clone();
         let nsteps = 1 + rng.random_range(0..3);
         let mut changed = false;
@@ -1950,16 +1879,6 @@ fn pick_queue(pool: &[SysInput], cursor: &mut usize) -> (usize, SysInput) {
     (i, pool[i].clone())
 }
 
-/// The pre-AFL rule: uniform over the pool, half the time from the tail.
-fn pick_random(pool: &[SysInput], rng: &mut StdRng) -> (usize, SysInput) {
-    let i = if pool.len() <= 4 || rng.random_bool(0.5) {
-        rng.random_range(0..pool.len())
-    } else {
-        pool.len() - 4 + rng.random_range(0..4)
-    };
-    (i, pool[i].clone())
-}
-
 /// Extract the coverage features of one profraw blob.
 ///
 /// Under KVM, QEMU TCG plugins never execute, so Asterinas' built-in minicov
@@ -2102,14 +2021,6 @@ fn parse_profraw_features_cutoff(
         }
     }
     let _ = child.wait();
-    if std::env::var("ASTERFUZZ_TRACE_ROUND").is_ok() {
-        eprintln!(
-            "[afl] cov: parse={:.3} fns={} feats={}",
-            t0.elapsed().as_secs_f64(),
-            functions.len(),
-            features.len()
-        );
-    }
     Ok((functions, features, matching_names.len(), feature_ids))
 }
 
