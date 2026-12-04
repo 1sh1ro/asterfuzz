@@ -358,11 +358,12 @@ impl SnapshotExec {
     /// `-U` is what lets this read a disk QEMU still has open.
     fn export_post_image(&self) -> Result<(), String> {
         let _ = std::fs::remove_file(&self.post_image);
-        let out = Command::new("qemu-img")
+        let mut convert = Command::new("qemu-img");
+        convert
             .args(["convert", "-U", "-f", "qcow2", "-O", "raw"])
             .arg(&self.fs_disk)
-            .arg(&self.post_image)
-            .output()
+            .arg(&self.post_image);
+        let out = crate::stop::wait_output(&mut convert, crate::stop::HELPER_TIMEOUT)
             .map_err(|e| format!("qemu-img convert: {e}"))?;
         if !out.status.success() {
             return Err(format!(
@@ -380,11 +381,12 @@ impl SnapshotExec {
     /// file, so the pristine bytes are never rewritten.
     fn build_overlay(&self) -> Result<(), String> {
         let _ = std::fs::remove_file(&self.fs_disk);
-        let out = Command::new("qemu-img")
+        let mut convert = Command::new("qemu-img");
+        convert
             .args(["convert", "-f", "raw", "-O", "qcow2"])
             .arg(&self.base_image)
-            .arg(&self.fs_disk)
-            .output()
+            .arg(&self.fs_disk);
+        let out = crate::stop::wait_output(&mut convert, crate::stop::HELPER_TIMEOUT)
             .map_err(|e| format!("qemu-img convert: {e}"))?;
         if !out.status.success() {
             return Err(format!(

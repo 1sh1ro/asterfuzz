@@ -453,11 +453,12 @@ impl Oracle {
         // host's default python3 was the wrong one -- silently lost those
         // rounds' findings.
         let python = "python3";
-        let ver = Command::new(python)
+        let mut version_check = Command::new(python);
+        version_check
             .arg("-c")
             .arg("import sys; print('%d.%d' % sys.version_info[:2])")
-            .stdin(Stdio::null())
-            .output();
+            .stdin(Stdio::null());
+        let ver = crate::stop::wait_output(&mut version_check, crate::stop::HELPER_TIMEOUT);
         match ver {
             Ok(v) if v.status.success() => {
                 let text = String::from_utf8_lossy(&v.stdout);
@@ -481,7 +482,8 @@ impl Oracle {
             Err(e) => return Err(format!("spawn {python}: {e}")),
         }
 
-        let out = Command::new(python)
+        let mut bridge = Command::new(python);
+        bridge
             .arg(&self.script)
             .arg(&prog_path)
             .arg(&con_path)
@@ -504,8 +506,8 @@ impl Oracle {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default())
-            .stdin(Stdio::null())
-            .output();
+            .stdin(Stdio::null());
+        let out = crate::stop::wait_output(&mut bridge, crate::stop::HELPER_TIMEOUT);
         match out {
             Ok(o) if o.status.success() => {
                 let text = String::from_utf8_lossy(&o.stdout);
@@ -631,10 +633,13 @@ impl LklJob {
 
     /// Wait for the LKL replay process and return the trace JSON path on success.
     pub fn finish(mut self) -> Result<PathBuf, String> {
-        let child = self.child.take().ok_or_else(|| "lkl_replay already finished".to_string())?;
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("wait lkl_replay: {e}"))?;
+        let mut child = self
+            .child
+            .take()
+            .ok_or_else(|| "lkl_replay already finished".to_string())?;
+        let Some(out) = crate::stop::wait_child(&mut child, crate::stop::HELPER_TIMEOUT) else {
+            return Err("lkl_replay was interrupted or timed out".to_string());
+        };
         if out.status.success() && self.trace_path.is_file() {
             Ok(self.trace_path.clone())
         } else {

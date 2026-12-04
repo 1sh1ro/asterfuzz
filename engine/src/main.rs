@@ -30,9 +30,9 @@ mod pool;
 mod prog;
 mod shared;
 mod snapshot;
-mod tuner;
-
+mod stop;
 mod syscalls;
+mod tuner;
 
 use std::collections::HashSet;
 use std::process::{Command, Stdio};
@@ -78,6 +78,9 @@ fn main() {
     }
     let cwd = std::env::current_dir().unwrap_or_else(|e| startup_error(e));
     let options = cli::Options::parse(&args, &cwd).unwrap_or_else(|e| startup_error(e));
+    // After option parsing, so a bad invocation still dies on the default
+    // disposition, and before any guest starts.
+    stop::install();
     // The clock starts here, at the very top of the run, before the
     // baseline phase and the seed pass. It used to start after the seed
     // pass, so `wall_s` measured only the mutation phase: a run that spent
@@ -89,18 +92,24 @@ fn main() {
     // The budget is wall-clock time and nothing else. There is no round
     // limit: a round's length depends on whether the guest hangs (up to
     // `BOOT_TIMEOUT_S`) and on the machine, so a round count was never a
-    // budget anyone could plan around. `cli::Options::parse` has already
-    // refused a run without a positive `-t`.
+    // budget anyone could plan around.
+    //
+    // Without `-t` there is no deadline either, and the run ends on Ctrl+C
+    // (`stop::requested`). Both end the same way: the loop notices between
+    // two guest executions and takes the ordinary exit, so the summary is
+    // printed and the last round's coverage is collected either way.
     let time_budget = options.seconds;
     // The deadline is measured from the same instant as `wall_s`, so the
     // budget and the reported duration are the same quantity. Otherwise
     // the run stops at `budget` seconds from the deadline's own origin and
     // then reports a different (shorter) `wall_s`, and the two numbers
     // cannot be compared.
-    let deadline = t0
-        .checked_add(std::time::Duration::from_secs(time_budget))
-        .unwrap_or_else(|| startup_error("-t exceeds the supported clock range"));
-    let total_disp = format!("t{time_budget}s");
+    let deadline = (time_budget > 0)
+        .then(|| {
+            t0.checked_add(std::time::Duration::from_secs(time_budget))
+                .unwrap_or_else(|| startup_error("-t exceeds the supported clock range"))
+        });
+    let total_disp = deadline.map_or("unbounded".to_string(), |_| format!("t{time_budget}s"));
     let seed = options.seed;
     let repo_root = &options.repo;
     let manifest_dir = repo_root.join("engine");
@@ -521,11 +530,10 @@ fn main() {
                 for fx in &targets {
                     // The baseline phase is part of the run, so the budget
                     // covers it too.
-                    if Instant::now() >= deadline {
+                    if run_should_stop(deadline) {
                         eprintln!(
-                            "[afl] time budget {}s reached during the \
-                             baseline phase, stopping",
-                            time_budget
+                            "[afl] {} during the baseline phase, stopping",
+                            stop_reason(deadline, time_budget)
                         );
                         break;
                     }
@@ -787,11 +795,11 @@ fn run_round(
         // and `-t 600` overshot by the seed pass's 215s. The overshoot is
         // unbounded -- it grows with the number of seeds -- and a budget
         // that can be overrun by 43x is not a budget.
-        if Instant::now() >= deadline {
+        if run_should_stop(deadline) {
             eprintln!(
-                "[afl] time budget {}s reached during the seed pass, after \
-                 {} seed(s), stopping",
-                time_budget, si
+                "[afl] {} during the seed pass, after {} seed(s), stopping",
+                stop_reason(deadline, time_budget),
+                si
             );
             break;
         }
@@ -975,13 +983,10 @@ fn run_round(
         }
     }
     if pool.is_empty() {
-        if Instant::now() >= deadline {
-            // The budget ran out before the first seed was booted. That is
-            // not a broken corpus; it is a run that had no time to start.
-            eprintln!(
-                "[afl] time budget {}s reached before any seed was booted",
-                time_budget
-            );
+        if run_should_stop(deadline) {
+            // The run ended before the first seed was booted. That is not a
+            // broken corpus; it is a run that had no time to start.
+            eprintln!("[afl] {} before any seed was booted", stop_reason(deadline, time_budget));
             return;
         }
         eprintln!("[afl] FATAL: nothing to mutate");
@@ -1019,12 +1024,12 @@ fn run_round(
     let mut pending: Option<PendingRound> = None;
 
     // An endless range keeps `for`'s own increment, so the `continue`s
-    // below still advance `i`; the deadline is the only way out.
+    // below still advance `i`; the deadline or Ctrl+C is the only way out.
     for i in 0u64.. {
-        if Instant::now() >= deadline {
+        if run_should_stop(deadline) {
             eprintln!(
-                "[afl] time budget {}s reached after {} boots, stopping",
-                time_budget,
+                "[afl] {} after {} boots, stopping",
+                stop_reason(deadline, time_budget),
                 exec.boots
             );
             break;
@@ -1446,7 +1451,10 @@ fn run_round(
         // figure as if it meant something. Exiting non-zero makes it
         // impossible for a caller -- or a person reading a log -- to mistake
         // "the plumbing never worked" for "the code was already covered".
-        if exec.minicov_dumps == 0 {
+        //
+        // An interrupted run is not that: Ctrl+C before the first round
+        // finished leaves no blob to judge, and that is the user's doing.
+        if exec.minicov_dumps == 0 && !stop::requested() {
             eprintln!(
                 "[afl] FATAL: minicov was requested but no boot produced a \
                  coverage blob; functions_covered={} is not a measurement.",
@@ -1531,6 +1539,22 @@ fn startup_error(message: impl std::fmt::Display) -> ! {
     std::process::exit(2);
 }
 
+/// Whether the run should end now: its budget ran out, or Ctrl+C asked.
+///
+/// `deadline` is `None` for an unbounded run, where only Ctrl+C ends it.
+fn run_should_stop(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d) || stop::requested()
+}
+
+/// The phrase the stop messages share: which of the two reasons applies.
+fn stop_reason(deadline: Option<Instant>, time_budget: u64) -> String {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        format!("time budget {time_budget}s reached")
+    } else {
+        "interrupted".to_string()
+    }
+}
+
 /// Run N workers and wait for them.
 ///
 /// Each worker receives the same run options and its own index.
@@ -1591,7 +1615,25 @@ fn run_scheduler(args: &[String], workers: usize, out_dir: &std::path::Path) -> 
     );
 
     // Wait for the workers, restarting the ones that die.
+    //
+    // A stop reaches the scheduler through its own SIGINT handler. The
+    // workers are separate processes with the same handler, and a Ctrl+C
+    // from a terminal reaches all of them at once, but `kill -INT <pid>`
+    // reaches only the scheduler. So the stop is forwarded: each live
+    // worker gets the signal, and each takes the ordinary exit path --
+    // status 0, which the loop below already treats as "finished".
+    let mut forwarded = false;
     loop {
+        if stop::requested() && !forwarded {
+            for child in children.iter_mut().flatten() {
+                // `Child::kill_with` is not stable; the pid is.
+                unsafe {
+                    libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+                }
+            }
+            eprintln!("[afl] scheduler: interrupted, stopping the workers");
+            forwarded = true;
+        }
         let mut alive = 0usize;
         for id in 0..workers {
             let Some(child) = children[id].as_mut() else {
@@ -1614,7 +1656,9 @@ fn run_scheduler(args: &[String], workers: usize, out_dir: &std::path::Path) -> 
                     // would otherwise take its share of the campaign with
                     // it. The restarted worker picks the corpus back up
                     // from the shared directory.
-                    if restarts[id] < MAX_RESTARTS {
+                    // Not after a stop: a worker that died in the race
+                    // between the signal and its exit must stay down.
+                    if restarts[id] < MAX_RESTARTS && !stop::requested() {
                         restarts[id] += 1;
                         eprintln!(
                             "[afl] scheduler: worker {id} exited with {code}, restarting ({}/{})",

@@ -22,7 +22,7 @@ Rust 引擎负责 ext2 用例执行、程序变异、覆盖率反馈和语料管
 | `-workdir DIR` | 运行目录，默认为当前目录。报告和队列写入其中的 `out/`。 |
 | `-iso PATH`、`-seedimg PATH` | guest ISO 和种子磁盘，默认取运行目录中的 `asterfuzz.iso` 和 `seed_ext2.img`。 |
 | `-repo DIR`、`-seeds DIR` | 源码目录默认为构建时的仓库，提供 `engine/` 下的两张表和 Python bridge。程序语料默认取仓库的 `canary/cases`。 |
-| `-t SECONDS`、`-seed N` | 整个运行的总时间预算（含启动和种子阶段）和随机种子。`-t` 必填：引擎没有轮数上限，时间预算是唯一的停止条件。 |
+| `-t SECONDS`、`-seed N` | 整个运行的总时间预算（含启动和种子阶段）和随机种子。不写 `-t` 就一直跑到按 Ctrl+C，引擎会先打印汇总再退出；连按两次则立即结束。 |
 | `-workers N`、`-snapshot`、`-accel MODE` | worker 数量、复用快照和加速方式（`kvm` 或 `tcg`）。默认单 worker、冷启动、KVM。 |
 | `-lkl LIB` | 指定用于比较 errno 的 LKL 库。 |
 | `-coverage`、`-coverage=SUBSTRING` | 启用覆盖率，原始 profile 写入 `mc/`。可按函数名子串筛选。 |

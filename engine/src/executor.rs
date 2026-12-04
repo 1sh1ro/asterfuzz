@@ -892,6 +892,15 @@ fn wait_with_timeout(
                 }
             }
         }
+        // Ctrl+C: the run is ending, so the guest goes with it. Checked
+        // here because this poll is where the engine spends nearly all of
+        // its time, and a guest mid-execution would otherwise run on for
+        // the rest of the boot timeout.
+        if crate::stop::requested() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return (true, None);
+        }
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();

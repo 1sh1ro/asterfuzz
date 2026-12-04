@@ -1,11 +1,11 @@
 use std::path::{Path, PathBuf};
 
-pub(crate) const HELP: &str = "Usage: asterafl -t SECONDS [-workdir DIR] [options]
+pub(crate) const HELP: &str = "Usage: asterafl [-t SECONDS] [-workdir DIR] [options]
        asterafl -checkcov FILE [-toolchain DIR] [-coverage=SUBSTRING]
 
 Run options:
   -t SECONDS              Wall-clock budget for the whole run, including setup.
-                          Required: a run has no other stop condition.
+                          Optional: without it the run goes until Ctrl+C.
   -workdir DIR            Run directory (default: current directory); results in DIR/out
   -seed N                 Random seed (default: 0)
   -iso FILE               Guest ISO (default: WORKDIR/asterfuzz.iso)
@@ -110,12 +110,6 @@ impl Options {
                 return Err("worker index outside the configured worker count".into());
             }
         }
-        // A run stops only when its wall-clock budget runs out, so there has
-        // to be one. The offline `-checkcov` diagnostic does no guest work
-        // and needs no budget.
-        if options.seconds == 0 && options.checkcov.is_none() {
-            return Err("a run needs -t SECONDS: there is no round limit to stop it otherwise".into());
-        }
         Ok(options)
     }
 
@@ -138,10 +132,11 @@ mod tests {
     }
 
     #[test]
-    fn a_run_needs_a_positive_wall_clock_budget() {
+    fn the_wall_clock_budget_is_optional_and_zero_means_unbounded() {
         for args in [&[][..], &["-t", "0"][..], &["-workdir", "run"][..]] {
-            let err = parse(args).unwrap_err();
-            assert!(err.contains("-t"), "{args:?}: {err}");
+            let o = parse(args).unwrap();
+            assert_eq!(o.seconds, 0, "{args:?}: 0 is the unbounded run");
+            assert!(o.worker_id.is_none() && o.checkcov.is_none());
         }
         assert_eq!(parse(&["-t", "4"]).unwrap().seconds, 4);
     }
