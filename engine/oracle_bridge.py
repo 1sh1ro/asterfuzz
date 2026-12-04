@@ -106,12 +106,19 @@ def main(argv):
     # and the model's expectations would be about a tree the guest never
     # mounted. So an unreadable named image disables the strict comparison
     # instead of substituting another one.
+    #
+    # The fallback is a development-host convenience, not a requirement: on a
+    # machine without that seed (CI, a fresh checkout) there is no tree to
+    # replay against, and `check` already treats `model_replay=None` as "the
+    # model-derived comparisons are off for this round". Crashing here failed
+    # the whole bridge call, and the engine records that as a bridge failure
+    # rather than as a round judged without the model.
     seed = None
     if image is not None:
         seed = M.tree_from_image(image)
-    else:
+    elif config.SEED_IMAGE.is_file():
         seed = M.tree_from_image(config.SEED_IMAGE.read_bytes())
-    replay = M.SysReplay(prog, seed).replay()
+    replay = (M.SysReplay(prog, seed).replay() if seed is not None else None)
 
     out = OR.check(
         console,

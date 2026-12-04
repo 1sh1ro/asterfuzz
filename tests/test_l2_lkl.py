@@ -1,5 +1,6 @@
 """Tests for parallel LKL L2 errno comparison in the live oracle path."""
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -75,6 +76,14 @@ def test_oracle_check_uses_lkl_trace_over_model():
 
 
 def test_oracle_bridge_accepts_lkl_trace_file(tmp_path):
+    """The bridge judges from the LKL trace with no seed image on the host.
+
+    The engine named no image, so the bridge would fall back to the seed in
+    `config.WORKDIR`. That seed is a development-host convenience; CI and a
+    fresh checkout do not have it, and reading it unconditionally failed the
+    whole call there. Pin the work directory to an empty one so this runs
+    without a seed on every machine, and the L2 verdict comes from LKL.
+    """
     prog = _prog(["openat"])
     prog_path = tmp_path / "p.prog"
     prog_path.write_bytes(serialize(prog))
@@ -83,11 +92,13 @@ def test_oracle_bridge_accepts_lkl_trace_file(tmp_path):
     lkl_path = tmp_path / "p.lkl.json"
     lkl_path.write_text(json.dumps([["openat", 13, None]]))
 
+    # No seed_ext2.img here on purpose: see the docstring.
     repo = Path(__file__).resolve().parent.parent
+    env = dict(os.environ, ASTERFUZZ_WORKDIR=str(tmp_path / "no-seed"))
     out = subprocess.check_output(
         [sys.executable, str(repo / "engine" / "oracle_bridge.py"),
          str(prog_path), str(con_path), "0", "1.0", "", "1", "", str(lkl_path)],
-        text=True,
+        text=True, env=env,
     )
     payload = json.loads(out)
     assert payload["version"] == 1
