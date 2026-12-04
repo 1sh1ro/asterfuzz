@@ -48,16 +48,16 @@ class Round:
 
     __slots__ = ("console", "prog", "ops", "trace", "strict_image",
                  "base_image", "post_image", "crash_state", "hung", "crashed",
-                 "model", "stop_at", "dur", "timeout_s",
+                 "model", "lkl_trace", "stop_at", "dur", "timeout_s",
                  "_pre_ct", "_post_ct", "_fixture", "_owners", "_paths",
                  "_real_ls", "_pre_ls", "_umount_error")
 
     def __init__(self, console, prog, model_replay, strict_image, base_image,
-                 post_image, crash_state, hung, crashed, stop_at, trace,
-                 dur=None, timeout_s=None):
+                 post_image, crash_state, hung, crashed, stop_at, trace, dur,
+                 timeout_s, lkl_trace=None):
         self.console = console
-        self.prog = prog                 # Program (carries .syscalls, .variables)
-        self.ops = prog.syscalls         # the op list, in order
+        self.prog = prog
+        self.ops = prog.syscalls
         self.trace = trace               # parse_sx output, one row per op
         self.strict_image = strict_image
         self.base_image = base_image
@@ -66,6 +66,7 @@ class Round:
         self.hung = hung
         self.crashed = crashed
         self.model = model_replay
+        self.lkl_trace = lkl_trace
         self.stop_at = stop_at
         self.dur = dur
         self.timeout_s = timeout_s

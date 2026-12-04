@@ -22,6 +22,7 @@ could have changed state if they had succeeded, so a divergence on one of
 those cuts the run off even when neither side's fingerprint noticed.
 """
 from ..model import E_NOSYS, E_PERM
+from ..model.mutators import is_mutating
 from ..base import Oracle
 
 
@@ -103,6 +104,43 @@ def find_divergence(r):
     return findings, stop_at
 
 
+def find_lkl_divergence(r):
+    """Compare guest errno against LKL replay results, stopping on desync."""
+    lkl_trace = getattr(r, "lkl_trace", None)
+    if lkl_trace is None:
+        return []
+    findings = []
+    for i, sc in enumerate(r.ops):
+        row = r.trace[i] if i < len(r.trace) else None
+        if row is None:
+            break
+        if i >= len(lkl_trace):
+            break
+        ref_name, want, note = lkl_trace[i]
+        if row["errno"] == E_NOSYS:
+            if is_mutating(sc.name) or sc.name in ATTRIBUTE_MUTATORS:
+                break
+            continue
+        if want is None or (ref_name is not None and ref_name != sc.name):
+            if is_mutating(sc.name) or sc.name in ATTRIBUTE_MUTATORS:
+                break
+            continue
+        if row["errno"] == want:
+            continue
+        moved = is_mutating(sc.name) or sc.name in ATTRIBUTE_MUTATORS
+        kind = ("permission" if want == E_PERM or row["errno"] == E_PERM
+                else "errno")
+        findings.append({
+            "kind": kind, "layer": "L2",
+            "dedup": f"{sc.name}:{want}:{row['errno']}",
+            "detail": (f"op{i} {sc.name} expect errno={want} "
+                       f"got errno={row['errno']} (r={row['ret']})"
+                       + ("  [lkl state differs from here on]" if moved else "  [lkl]")),
+        })
+        if moved:
+            break
+    return findings
+
 class ErrnoMatrixOracle(Oracle):
     """Gated on `strict_image`: only then did the model parse the same bytes
     the guest mounted.
@@ -119,7 +157,11 @@ class ErrnoMatrixOracle(Oracle):
     gate = "strict image + model"
 
     def applies(self, r):
+        if getattr(r, "lkl_trace", None) is not None:
+            return True
         return r.strict_image and r.model is not None
 
     def check(self, r):
+        if getattr(r, "lkl_trace", None) is not None:
+            return find_lkl_divergence(r)
         return find_divergence(r)[0]

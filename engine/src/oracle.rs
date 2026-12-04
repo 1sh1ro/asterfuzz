@@ -9,8 +9,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-
+use std::process::{Child, Command, Stdio};
 use crate::input::SysInput;
 
 #[derive(Clone, Debug, Default)]
@@ -70,6 +69,8 @@ pub struct Oracle {
     /// config, so a call made before that skips L4 rather than guessing a
     /// path.
     post_image: Option<PathBuf>,
+    /// Optional path to LKL trace JSON for the current round.
+    lkl_trace: Option<PathBuf>,
     /// The last round's per-oracle gate status, as the bridge reported it.
     /// Empty until the first round completes.
     pub last_status: Vec<OracleStatus>,
@@ -391,6 +392,7 @@ impl Oracle {
             script: PathBuf::from(script),
             workdir: wd,
             post_image: None,
+            lkl_trace: None,
             last_status: Vec::new(),
             status_tally: std::collections::BTreeMap::new(),
         }
@@ -403,6 +405,11 @@ impl Oracle {
     /// the start of each boot and the oracle runs before the next staging.
     pub fn set_post_image(&mut self, p: Option<std::path::PathBuf>) {
         self.post_image = p;
+    }
+
+    /// Set the LKL replay JSON path produced in parallel with QEMU for this round.
+    pub fn set_lkl_trace(&mut self, p: Option<std::path::PathBuf>) {
+        self.lkl_trace = p;
     }
 
     /// Run the bridge over one program + console.
@@ -493,6 +500,11 @@ impl Oracle {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default())
+            .arg(self
+                .lkl_trace
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default())
             .stdin(Stdio::null())
             .output();
         match out {
@@ -561,6 +573,78 @@ impl Oracle {
                 Err(format!("oracle failed rc={}: {}", o.status, lines.join(" | ")))
             }
             Err(e) => Err(format!("oracle spawn failed: {e}")),
+        }
+
+    }
+}
+
+/// Background LKL replay child spawned before QEMU starts so both kernels run in parallel.
+pub struct LklJob {
+    child: Option<Child>,
+    trace_path: PathBuf,
+}
+
+impl Drop for LklJob {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl LklJob {
+    /// Spawn `tools/lkl_replay.py` on a serialized program and image.
+    pub fn spawn(
+        python: &str,
+        script: &Path,
+        lkl_lib: &Path,
+        image: &Path,
+        input: &SysInput,
+        workdir: &Path,
+        tag: &str,
+    ) -> Result<Self, String> {
+        let prog_path = workdir.join(format!("{tag}.lkl.prog"));
+        let trace_path = workdir.join(format!("{tag}.lkl.json"));
+        let _ = std::fs::remove_file(&trace_path);
+        std::fs::write(&prog_path, input.prog.serialize())
+            .map_err(|e| format!("write {}: {e}", prog_path.display()))?;
+        let child = Command::new(python)
+            .arg(script)
+            .arg("--lkl-lib")
+            .arg(lkl_lib)
+            .arg("--image")
+            .arg(image)
+            .arg("--prog")
+            .arg(&prog_path)
+            .arg("--out")
+            .arg(&trace_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn lkl_replay: {e}"))?;
+        Ok(LklJob {
+            child: Some(child),
+            trace_path,
+        })
+    }
+
+    /// Wait for the LKL replay process and return the trace JSON path on success.
+    pub fn finish(mut self) -> Result<PathBuf, String> {
+        let child = self.child.take().ok_or_else(|| "lkl_replay already finished".to_string())?;
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("wait lkl_replay: {e}"))?;
+        if out.status.success() && self.trace_path.is_file() {
+            Ok(self.trace_path.clone())
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let msg = err.lines().last().unwrap_or("");
+            Err(format!(
+                "lkl_replay failed ({}): {msg}",
+                out.status.code().unwrap_or(-1)
+            ))
         }
     }
 }

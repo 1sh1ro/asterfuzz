@@ -58,10 +58,10 @@ def envelope(findings, oracles=None):
 
 
 def main(argv):
-    if len(argv) not in (3, 4, 5, 6, 7, 8):
+    if len(argv) not in (3, 4, 5, 6, 7, 8, 9):
         sys.stderr.write(
             "usage: oracle_bridge.py <prog> <console> [timed_out] [dur]"
-            " [image] [dirty] [post_image]\n")
+            " [image] [dirty] [post_image] [lkl_trace]\n")
         return 2
 
     timed_out = len(argv) >= 4 and argv[3] == "1"
@@ -81,6 +81,12 @@ def main(argv):
             post_image = open(argv[7], "rb").read()
         except OSError as e:
             sys.stderr.write("unreadable post image %s: %s\n" % (argv[7], e))
+    lkl_trace = None
+    if len(argv) >= 9 and argv[8] not in ("", "-"):
+        try:
+            lkl_trace = json.loads(open(argv[8], "r").read())
+        except (OSError, ValueError) as e:
+            sys.stderr.write("unreadable lkl trace %s: %s\n" % (argv[8], e))
     blob = open(argv[1], "rb").read()
     console = open(argv[2], "r", errors="replace").read()
 
@@ -131,6 +137,7 @@ def main(argv):
         timed_out=timed_out,
         base_image=image,
         post_image=post_image,
+        lkl_trace=lkl_trace,
     )
     print(json.dumps(envelope(out.get("findings", []), out.get("oracles", []))))
     return 0

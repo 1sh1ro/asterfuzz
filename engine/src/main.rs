@@ -131,6 +131,13 @@ fn main() {
     let seeds_default = repo_root.join("canary").join("cases");
     let oracle_default = manifest_dir.join("oracle_bridge.py");
     let operators_default = manifest_dir.join("operators.txt");
+    let lkl_replay_script = repo_root.join("tools").join("lkl_replay.py");
+    let lkl_lib: Option<std::path::PathBuf> = std::env::var("ASTERFUZZ_LKL_LIB")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    let lkl_python =
+        std::env::var("ASTERFUZZ_PYTHON").unwrap_or_else(|_| "python3".to_string());
     let table_path = arg("-table", table_default.to_str().unwrap_or("syscalls.txt"));
     let seed_dir = arg("-seeds", seeds_default.to_str().unwrap_or("canary/cases"));
     let oracle_script = arg(
@@ -315,6 +322,9 @@ fn main() {
     eprintln!("[afl] guest ISO: {}", exec.cfg.iso.display());
     let mut oracle = Oracle::new(&oracle_script, &out_dir);
     oracle.set_post_image(Some(exec.cfg.target_image.clone()));
+    if let Some(lib) = &lkl_lib {
+        eprintln!("[afl] L2 reference: parallel LKL ({})", lib.display());
+    }
     let mut dedup = Dedup::default();
     let mut all_findings: Vec<Finding> = Vec::new();
 
@@ -743,7 +753,7 @@ fn main() {
                         }
                     }
                     let empty = SysInput::new(prog::Prog::default());
-                    let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &empty, *fx) {
+                    let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &empty, *fx, None) {
                         Ok(r) => r,
                         Err(e) => {
                             fails += 1;
@@ -847,7 +857,23 @@ fn run_round(
     oracle: &mut Oracle,
     input: &SysInput,
     fixture: usize,
+    lkl_ctx: Option<(&str, &std::path::Path, &std::path::Path, &std::path::Path, &str)>,
 ) -> Result<executor::RunResult, String> {
+    oracle.set_lkl_trace(None);
+    let lkl_image = pool
+        .as_ref()
+        .and_then(|p| p.image(fixture))
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| exec.cfg.seed_image.clone());
+    let lkl_job = lkl_ctx.and_then(|(py, script, lib, workdir, tag)| {
+        match oracle::LklJob::spawn(py, script, lib, &lkl_image, input, workdir, tag) {
+            Ok(j) => Some(j),
+            Err(e) => {
+                eprintln!("[afl] WARN: LKL spawn failed for {tag}: {e}");
+                None
+            }
+        }
+    });
     if let Some(p) = pool.as_mut() {
         if let Some(snap) = p.get(fixture) {
             let r = exec.run_snapshot(snap, input)?;
@@ -857,6 +883,12 @@ fn run_round(
             // whose export failed has none, and the post-state checks have
             // to stay silent rather than read an earlier round's bytes.
             oracle.set_post_image(snap.fresh_post_image().map(|p| p.to_path_buf()));
+            if let Some(job) = lkl_job {
+                match job.finish() {
+                    Ok(p) => oracle.set_lkl_trace(Some(p)),
+                    Err(e) => eprintln!("[afl] WARN: {e}"),
+                }
+            }
             return Ok(r);
         }
     }
@@ -875,7 +907,14 @@ fn run_round(
     exec.stage_image(&stage_src)
         .map_err(|e| format!("cannot stage {}: {e}", stage_src.display()))?;
     oracle.set_post_image(Some(exec.cfg.target_image.clone()));
-    exec.run(input)
+    let res = exec.run(input);
+    if let Some(job) = lkl_job {
+        match job.finish() {
+            Ok(p) => oracle.set_lkl_trace(Some(p)),
+            Err(e) => eprintln!("[afl] WARN: {e}"),
+        }
+    }
+    res
 }
 
     // Evaluate the seeds first: they are the inputs most likely to produce
@@ -990,7 +1029,17 @@ fn run_round(
         // The seed pass runs against the pristine image unless the run
         // pins a fixture, so the fixture index is 0 or the pinned one.
         let seed_fixture = force_fixture.unwrap_or(0);
-        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &s, seed_fixture) {
+        let seed_tag = format!("seed{si}");
+        let lkl_ctx = lkl_lib.as_deref().map(|lib| {
+            (
+                lkl_python.as_str(),
+                lkl_replay_script.as_path(),
+                lib,
+                std::path::Path::new(&out_dir),
+                seed_tag.as_str(),
+            )
+        });
+        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &s, seed_fixture, lkl_ctx) {
             Ok(r) => r,
             Err(e) => {
                 // Consecutive launch failures mean the environment is broken
@@ -1377,7 +1426,17 @@ fn run_round(
         if !keys.insert(inp.key()) {
             continue;
         }
-        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &inp, fx) {
+        let iter_tag = format!("int{i}");
+        let lkl_ctx = lkl_lib.as_deref().map(|lib| {
+            (
+                lkl_python.as_str(),
+                lkl_replay_script.as_path(),
+                lib,
+                std::path::Path::new(&out_dir),
+                iter_tag.as_str(),
+            )
+        });
+        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &inp, fx, lkl_ctx) {
             Ok(r) => r,
             Err(e) => {
                 launch_failures += 1;

@@ -271,7 +271,7 @@ def check(console: str, ops, model_replay, strict_image: bool,
           dur: float | None = None, timeout_s: int | None = None,
           timed_out: bool = False, base_image: bytes | None = None,
           post_image: bytes | None = None,
-          crash_state=None) -> dict:
+          crash_state=None, lkl_trace=None) -> dict:
     """Returns findings + per-op verdicts.
 
     strict_image: True when the guest mounted a filesystem the symbolic model
@@ -325,7 +325,7 @@ def check(console: str, ops, model_replay, strict_image: bool,
 
     r = Round(console, prog, model_replay, strict_image, base_image,
               post_image, crash_state, hung, crashed, stop_at, trace, dur,
-              timeout_s)
+              timeout_s, lkl_trace=lkl_trace)
 
     oracle_status: list[dict] = []
     findings = list(base.run_registry(r, trace=oracle_status))

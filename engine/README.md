@@ -54,6 +54,7 @@ the engine reports a blind run.
 | `ASTERFUZZ_COV_AUTOBASELINE=0` | Disable the default empty-program baselines when no explicit baseline is provided. |
 | `ASTERFUZZ_COV_MEASURE_ONLY=1` | Collect coverage without using novelty to admit new inputs. |
 | `ASTERFUZZ_KEEP_ON_FINDING=0` | In a guided run, use coverage alone for corpus admission. The default also keeps inputs with a new finding signature. |
+| `ASTERFUZZ_LKL_LIB` | Path to `liblkl.so`. When set, each round runs LKL in parallel with QEMU and uses LKL's errno trace for L2 instead of the Python model's errno predictions. |
 
 Seed and mutation cases that reach judgement go through
 [`oracle_bridge.py`](oracle_bridge.py) independently of new coverage. The
