@@ -32,7 +32,7 @@ reference runner also supports exFAT.
 | [Python runner](runner/README.md) | Reference driver and exFAT support | Cold boot per case. |
 | [Canary](docs/CI.md#l1-差分-canary) | Replay checked-in regression cases | Cold boot per case. |
 
-See the [engine guide](engine/README.md#running-it) for build, fixture and
+See the [engine guide](engine/README.md#quick-start) for build, fixture and
 configuration instructions. The [tool index](tools/README.md) covers seed images
 and offline diagnostics.
 
