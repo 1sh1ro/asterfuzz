@@ -29,7 +29,7 @@ AsterFuzz 为 [Asterinas](https://github.com/asterinas/asterinas) 文件系统�
 构建、fixture 和配置见[引擎运行说明](engine/README.zh-CN.md#运行)。生成种子镜像和
 离线检查见[工具索引](tools/README.md)。
 
-Rust 引擎和 Python runner 用 `ASTERFUZZ_ACCEL` 选择 KVM 或 TCG。
+Rust 引擎用 `-accel` 选择 KVM 或 TCG，Python runner 使用 `ASTERFUZZ_ACCEL`。
 [快照模式](docs/SNAPSHOT.md)单独管理 VM 的复用。常驻 guest 执行器及两种模式的
 迁移方案见 [Issue #99](https://github.com/1sh1ro/asterfuzz/issues/99)。
 

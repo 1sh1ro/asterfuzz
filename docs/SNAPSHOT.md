@@ -7,7 +7,7 @@ guest，并复用成功建立快照的 QEMU 进程。某个 fixture 的快照初
 当前实现对该 fixture 回退到冷启动。启动日志的 `snapshot mode: X/Y guests up`
 显示快照池可用情况。
 
-KVM 和 TCG 由 `ASTERFUZZ_ACCEL` 选择，和是否启用快照独立。Python runner、独立
+Rust 引擎用 `-accel` 选择 KVM 或 TCG，和是否启用快照独立。Python runner、独立
 canary 和仓库的 nightly、weekly 引擎调用目前使用冷启动路径。
 [引擎调度](../engine/src/main.rs) · [CI](CI.md)
 
@@ -47,8 +47,7 @@ bridge 收不到轮后镜像。依赖目录清单的检查仍受串口解析完�
 [执行器](../engine/src/executor.rs)
 
 运行日志中 `boots` 在冷启动和快照轮都会递增，表示执行次数。`deaths` 与
-`recoveries` 用于观察进程退出及快照恢复。设定 `ASTERFUZZ_TRACE_ROUND=1`
-可查看当前的停止、恢复、写程序、guest 执行和导出耗时。
+`recoveries` 用于观察进程退出及快照恢复。
 
 ## 隔离验证
 

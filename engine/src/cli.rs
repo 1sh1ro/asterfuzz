@@ -1,0 +1,172 @@
+use std::path::{Path, PathBuf};
+
+pub(crate) const HELP: &str = "Usage: asterafl [-workdir DIR] [-n ROUNDS] [-t SECONDS] [options]
+       asterafl -checkcov FILE [-toolchain DIR] [-coverage=SUBSTRING]
+
+Run options:
+  -workdir DIR            Run directory (default: current directory); results in DIR/out
+  -n ROUNDS               Mutation round limit (default: 60 without -t)
+  -t SECONDS              Wall-clock limit, including setup; 0 disables it
+  -seed N                 Random seed (default: 0)
+  -iso FILE               Guest ISO (default: WORKDIR/asterfuzz.iso)
+  -seedimg FILE           Initial filesystem (default: WORKDIR/seed_ext2.img)
+  -seeds DIR              Program seeds (default: REPO/canary/cases)
+  -repo DIR               AsterFuzz checkout for bundled assets and tools
+  -accel kvm|tcg          QEMU acceleration (default: kvm)
+  -snapshot               Restore fixture snapshots between executions
+  -workers N              Number of workers (default: 1)
+  -fixtures DIR           Reuse a prebuilt fixture pool (default: build one)
+  -fixture INDEX          Pin a fixture (0 is pristine)
+  -coverage[=SUBSTRING]   Collect profiles under WORKDIR/mc; optionally filter names
+  -toolchain DIR          Rust toolchain root containing matching LLVM tools
+  -lkl FILE               Use this LKL shared library for L2 comparison
+
+  --help                  Show this help";
+
+#[derive(Debug, Default)]
+pub(crate) struct Options {
+    pub workdir: PathBuf,
+    pub repo: PathBuf,
+    pub iso: Option<PathBuf>,
+    pub seed_image: Option<PathBuf>,
+    pub seeds: Option<PathBuf>,
+    pub lkl: Option<PathBuf>,
+    pub fixtures: Option<PathBuf>,
+    pub fixture: Option<usize>,
+    pub toolchain: Option<PathBuf>,
+    pub checkcov: Option<PathBuf>,
+    // An empty string enables coverage without filtering function names.
+    pub coverage: Option<String>,
+    pub accel: String,
+    pub seed: u64,
+    pub rounds: Option<u64>,
+    pub seconds: u64,
+    pub snapshot: bool,
+    pub workers: usize,
+    pub worker_id: Option<usize>,
+}
+
+impl Options {
+    pub fn parse(args: &[String], cwd: &Path) -> Result<Self, String> {
+        let mut options = Self {
+            workdir: cwd.to_owned(),
+            repo: Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent().unwrap().to_owned(),
+            workers: 1,
+            accel: "kvm".into(),
+            ..Self::default()
+        };
+        let mut words = args.iter().map(String::as_str).peekable();
+        if words.next_if_eq(&"__worker").is_some() {
+            let id = words.next().and_then(|s| s.parse().ok()).ok_or("invalid worker index")?;
+            options.worker_id = Some(id);
+        }
+        while let Some(key) = words.next() {
+            let mut value = || {
+                words.next()
+                    .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                    .ok_or_else(|| format!("{key} needs a value"))
+            };
+            let bad_number = |_| format!("{key} needs a non-negative integer");
+            match key {
+                "-workdir" => options.workdir = cwd.join(value()?),
+                "-repo" => options.repo = cwd.join(value()?),
+                "-iso" => options.iso = Some(cwd.join(value()?)),
+                "-seedimg" => options.seed_image = Some(cwd.join(value()?)),
+                "-seeds" => options.seeds = Some(cwd.join(value()?)),
+                "-fixtures" => options.fixtures = Some(cwd.join(value()?)),
+                "-lkl" => options.lkl = Some(cwd.join(value()?)),
+                "-toolchain" => options.toolchain = Some(cwd.join(value()?)),
+                "-checkcov" => options.checkcov = Some(cwd.join(value()?)),
+                "-fixture" => options.fixture = Some(value()?.parse().map_err(bad_number)?),
+                "-n" => options.rounds = Some(value()?.parse().map_err(bad_number)?),
+                "-t" => options.seconds = value()?.parse().map_err(bad_number)?,
+                "-seed" => options.seed = value()?.parse().map_err(bad_number)?,
+                "-workers" => {
+                    options.workers = value()?.parse().map_err(bad_number)?;
+                    if options.workers == 0 {
+                        return Err("-workers must be at least 1".into());
+                    }
+                }
+                "-accel" => {
+                    let mode = value()?;
+                    if !matches!(mode, "kvm" | "tcg") {
+                        return Err("-accel expects kvm or tcg".into());
+                    }
+                    options.accel = mode.to_string();
+                }
+                "-snapshot" => options.snapshot = true,
+                "-coverage" => options.coverage = Some(String::new()),
+                key if key.starts_with("-coverage=") => {
+                    let filter = &key["-coverage=".len()..];
+                    if filter.is_empty() {
+                        return Err("use -coverage to collect without a filter".into());
+                    }
+                    options.coverage = Some(filter.to_string());
+                }
+                _ => return Err(format!("unknown option {key}")),
+            }
+        }
+        if let Some(id) = options.worker_id {
+            if options.workers <= 1 || id >= options.workers {
+                return Err("worker index outside the configured worker count".into());
+            }
+        }
+        Ok(options)
+    }
+
+    pub fn rounds(&self) -> u64 {
+        self.rounds.unwrap_or(if self.seconds == 0 { 60 } else { u64::MAX })
+    }
+
+    pub fn worker_dir(&self, root: PathBuf) -> PathBuf {
+        match self.worker_id {
+            Some(id) => root.join(format!("w{id}")),
+            None => root,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(words: &[&str]) -> Result<Options, String> {
+        let args: Vec<_> = words.iter().map(|s| s.to_string()).collect();
+        Options::parse(&args, Path::new("/launch"))
+    }
+
+    #[test]
+    fn round_and_wall_clock_limits_can_be_used_separately_or_together() {
+        assert_eq!(parse(&[]).unwrap().rounds(), 60);
+        assert_eq!(parse(&["-t", "4"]).unwrap().rounds(), u64::MAX);
+        assert_eq!(parse(&["-t", "4", "-n", "0"]).unwrap().rounds(), 0);
+    }
+
+    #[test]
+    fn workers_share_inputs_but_write_to_separate_directories() {
+        let o = parse(&[
+            "__worker", "1", "-workers", "2", "-workdir", "my run", "-iso", "guest.iso",
+        ]).unwrap();
+        assert_eq!(o.workdir, Path::new("/launch/my run"));
+        assert_eq!(o.iso.as_deref(), Some(Path::new("/launch/guest.iso")));
+        assert_eq!(o.worker_dir(o.workdir.join("out")), Path::new("/launch/my run/out/w1"));
+    }
+
+    #[test]
+    fn coverage_distinguishes_disabled_unfiltered_and_filtered() {
+        assert_eq!(parse(&[]).unwrap().coverage, None);
+        assert_eq!(parse(&["-coverage"]).unwrap().coverage.as_deref(), Some(""));
+        assert_eq!(parse(&["-coverage=ext2"]).unwrap().coverage.as_deref(), Some("ext2"));
+    }
+
+    #[test]
+    fn malformed_options_fail_before_startup() {
+        for args in [
+            &["-workdir"][..], &["-iso", "-snapshot"], &["-coverage="], &["-workers", "0"],
+            &["-n", "oops"], &["-accel", "fake"], &["-out", "out"], &["__worker", "2", "-workers", "2"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+}

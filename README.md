@@ -36,7 +36,7 @@ See the [engine guide](engine/README.md#running-it) for build, fixture and
 configuration instructions. The [tool index](tools/README.md) covers seed images
 and offline diagnostics.
 
-`ASTERFUZZ_ACCEL` selects KVM or TCG in the Rust engine and Python runner.
+The Rust engine selects KVM or TCG with `-accel`. The Python runner uses `ASTERFUZZ_ACCEL`.
 [Snapshot execution](docs/SNAPSHOT.md) governs VM reuse separately. A resident
 guest executor and the transition to two execution modes are proposed in
 [issue #99](https://github.com/1sh1ro/asterfuzz/issues/99).

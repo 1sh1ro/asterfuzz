@@ -452,8 +452,8 @@ impl Oracle {
         // failed rc=1", and a run that failed only *sometimes* -- when the
         // host's default python3 was the wrong one -- silently lost those
         // rounds' findings.
-        let python = std::env::var("ASTERFUZZ_PYTHON").unwrap_or_else(|_| "python3".to_string());
-        let ver = Command::new(&python)
+        let python = "python3";
+        let ver = Command::new(python)
             .arg("-c")
             .arg("import sys; print('%d.%d' % sys.version_info[:2])")
             .stdin(Stdio::null())
@@ -467,8 +467,7 @@ impl Oracle {
                 if major < 3 || (major == 3 && minor < 10) {
                     return Err(format!(
                         "{python} is {}.{}, but the oracle needs 3.10 or newer \
-                         (it uses X | None annotations). Set ASTERFUZZ_PYTHON to \
-                         a newer interpreter.",
+                         (it uses X | None annotations). Select a newer python3 on PATH.",
                         major, minor
                     ));
                 }
@@ -482,7 +481,7 @@ impl Oracle {
             Err(e) => return Err(format!("spawn {python}: {e}")),
         }
 
-        let out = Command::new(&python)
+        let out = Command::new(python)
             .arg(&self.script)
             .arg(&prog_path)
             .arg(&con_path)

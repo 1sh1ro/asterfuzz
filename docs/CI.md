@@ -34,6 +34,8 @@ diff 路由。自托管的 `kb-drift` 对已部署的内核树核对知识库，
 ## L2 每夜
 
 Nightly 用自托管机上的已部署引擎执行用例，并尝试蒸馏输出队列。
+Nightly 和 weekly 共用 `/home/ubuntu/asterafl/target/release/asterafl`。更新工作流时，
+自托管机上也要部署支持 `-workdir` 和 `-repo` 的引擎版本。
 Canary 的 `--only` 只筛选已载入清单的用例 ID。当前 workflow 把队列文件名传给
 这个参数，队列程序未加入 canary 清单。因此回放步骤无法保证逐条评估新队列。
 [当前 nightly](../.github/workflows/l2-nightly.yml) ·
@@ -42,8 +44,8 @@ Canary 的 `--only` 只筛选已载入清单的用例 ID。当前 workflow 把�
 ## L3 每周
 
 Weekly 重新构造两份种子镜像并比较哈希。Canary 显式使用新种子，执行的是
-仓库清单中的用例。引擎调用没有传入新种子的 `-seedimg`，也没有接线把引擎队列
-作为同一批用例交给 canary。当前两段报告的对照关系要以各自输入为准。
+仓库清单中的用例。引擎的 `-seedimg` 指向自托管机上的 `seed_ext2.img`，
+canary 也独立选取用例。解读两段报告时需要区分各自的输入。
 [当前 weekly](../.github/workflows/l3-weekly.yml)
 
 Nightly 与 weekly 读取 canary 报告的 `new` 生成 Markdown 草稿。草稿记录待复核的

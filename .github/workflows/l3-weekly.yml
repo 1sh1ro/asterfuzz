@@ -36,7 +36,6 @@ concurrency:
 
 env:
   ENGINE: /home/ubuntu/asterafl/target/release/asterafl
-  SYSCALLS: /home/ubuntu/asterafl/syscalls.txt
   WORKDIR: /home/ubuntu/asterfuzz-weekly
   SEED_SCRIPT: tools/mkseed2.sh
 
@@ -75,14 +74,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$WORKDIR/corpus/weekly" "$WORKDIR/out"
-          NIGHTLY=~/.rustup/toolchains/nightly-2026-07-21-x86_64-unknown-linux-gnu
-          export ASTERFUZZ_LLVM_PROFDATA="$NIGHTLY/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata"
-          export ASTERFUZZ_LD_LIBRARY_PATH="$NIGHTLY/lib"
           "$ENGINE" \
             -seeds "$GITHUB_WORKSPACE/canary/cases" \
             -n "${{ inputs.rounds || '400' }}" \
-            -table "$SYSCALLS" \
-            -out "$WORKDIR/out" \
+            -workdir "$WORKDIR" -repo "$GITHUB_WORKSPACE" \
+            -iso /home/ubuntu/asterfuzz/asterfuzz.iso -seedimg /home/ubuntu/asterfuzz/seed_ext2.img \
             2>&1 | tee "$WORKDIR/engine.log"
 
       # Arm 2: replay the same entries with the oracle's strict L3/L4 layers
