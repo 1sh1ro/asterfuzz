@@ -53,8 +53,20 @@ class Round:
                  "_real_ls", "_pre_ls", "_umount_error")
 
     def __init__(self, console, prog, model_replay, strict_image, base_image,
-                 post_image, crash_state, hung, crashed, stop_at, trace, dur,
-                 timeout_s, lkl_trace=None):
+                 post_image, crash_state, hung, crashed, stop_at, trace,
+                 dur=None, timeout_s=None, lkl_trace=None):
+        """One round's evidence.
+
+        `dur` and `timeout_s` stay optional: the single-check wrappers that
+        build a Round of their own -- the read-side privilege check, the
+        readback and content checks -- have no timing to report and never
+        read these two. Making them required meant every one of those
+        wrappers had to invent a value it does not have.
+
+        `lkl_trace` is the LKL replay's per-syscall answers, when the round
+        ran one. With it the errno matrix compares the guest against LKL
+        rather than against the model.
+        """
         self.console = console
         self.prog = prog
         self.ops = prog.syscalls
