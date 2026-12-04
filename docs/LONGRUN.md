@@ -11,7 +11,7 @@ Rust 引擎的构建和参数见[引擎说明](../engine/README.zh-CN.md)。
 
 ```bash
 # Rust engine
-asterafl -t 3600 -seed 1 -out $WD/out ...
+asterafl -t 3600 -seed 1 -workdir "$WD"
 
 # Python driver
 python3 -m runner.main run -t 3600 --seed 1
@@ -46,7 +46,7 @@ engine 的 `-t 5` 实测跑了 217 秒然后报 `wall_s=0.0`——因为时钟�
 
 bridge 需要 Python ≥ 3.10（oracle 用了 `X | None` 注解）。engine 在 spawn bridge 前检查版本，
 过低就带名字报错退出，而不是让每一轮都报「oracle failed rc=1」。
-需要指定别的解释器时用 `ASTERFUZZ_PYTHON=/path/to/python3.11`。
+引擎从 `PATH` 查找 `python3`。
 
 ### `deaths=` 必须是真的
 
@@ -65,12 +65,7 @@ QEMU 启动失败时 stderr 第一行往往是加速器的 feature warning（`ho
 
 ## 工作目录
 
-独立运行可以共享只读的 ISO、种子镜像和 OVMF。每个实例为可变的磁盘、程序、
-串口日志、monitor socket 和覆盖率输出指定自己的路径。引擎的 `-out` 控制报告
-和语料的输出位置，QEMU 路径通过 `ASTERFUZZ_WORKDIR` 和
-`ASTERFUZZ_MON_SOCK` 等配置。自行构建 fixture 的并发引擎也需要独立的 fixture
-目录。内置 `-workers` 调度器只拆分 `-out` 目录，worker 继承相同的 QEMU 工作路径和
-fixture 配置。涉及并发冷启动或快照回退时，要核对这些路径是否存在共享写入。
+独立运行可共享只读 ISO、种子镜像和 OVMF。为每次运行指定独立的 `-workdir`，结果写入其中的 `out/`。单 worker 的运行磁盘位于工作目录；多 worker 时，第 N 个 worker 的运行文件、结果和原始覆盖率 profile 分别位于 `wN/`、`out/wN/` 和 `mc/wN/`。
 [Rust 配置](../engine/README.zh-CN.md#运行) · [Python 配置](../oracle/config.py)
 
 ## 运行日志

@@ -43,7 +43,6 @@ concurrency:
 
 env:
   ENGINE: /home/ubuntu/asterafl/target/release/asterafl
-  SYSCALLS: /home/ubuntu/asterafl/syscalls.txt
   WORKDIR: /home/ubuntu/asterfuzz-nightly
   KERNEL_ISO: /home/ubuntu/asterfuzz/asterfuzz.iso
 
@@ -88,14 +87,13 @@ jobs:
             SEEDS="$GITHUB_WORKSPACE/canary/cases"
           fi
           NIGHTLY=~/.rustup/toolchains/nightly-2026-07-21-x86_64-unknown-linux-gnu
-          export ASTERFUZZ_MINICOV="$WORKDIR/mc"
-          export ASTERFUZZ_LLVM_PROFDATA="$NIGHTLY/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata"
-          export ASTERFUZZ_LD_LIBRARY_PATH="$NIGHTLY/lib"
+          # The deployed engine uses assets from this checkout.
           "$ENGINE" \
             -seeds "$SEEDS" \
             -n "${{ inputs.rounds || '500' }}" \
-            -table "$SYSCALLS" \
-            -out "$WORKDIR/out" \
+            -workdir "$WORKDIR" -repo "$GITHUB_WORKSPACE" \
+            -iso "$KERNEL_ISO" -seedimg /home/ubuntu/asterfuzz/seed_ext2.img \
+            -coverage -toolchain "$NIGHTLY" \
             2>&1 | tee "$WORKDIR/engine.log"
           echo "engine exit $?"
 

@@ -19,9 +19,11 @@ is the kernel under test.
 
 import argparse
 import concurrent.futures as futures
+from contextlib import contextmanager
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -114,12 +116,12 @@ def unmodelled(notes=()):
 # one boot
 # --------------------------------------------------------------------------
 
-def qemu_cmd(iso, ovmf, work, timeout_s):
+def qemu_cmd(iso, ovmf, work, timeout_s, accel="tcg"):
     return (
         "qemu-system-x86_64 "
         "-drive file=%s,format=raw,index=2,media=cdrom "
         "-cpu Icelake-Server,+x2apic,+vmx -smp 1 -m 1G --no-reboot "
-        "-machine q35,kernel-irqchip=split -accel tcg "
+        "-machine q35,kernel-irqchip=split -accel %s "
         "-serial file:%s -display none "
         "-device isa-debug-exit,iobase=0xf4,iosize=0x04 "
         "-device virtio-blk-pci,bus=pcie.0,addr=0x6,drive=x0,serial=vfz,"
@@ -131,12 +133,16 @@ def qemu_cmd(iso, ovmf, work, timeout_s):
         "disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1 "
         "-drive if=none,format=raw,id=x3,file=%s "
         "-bios %s"
-    ) % (iso, os.path.join(work, "console"), os.path.join(work, "disk.img"),
-         os.path.join(work, "ops.img"), ovmf)
+    ) % (shlex.quote(os.fspath(iso).replace(",", ",,")), shlex.quote(accel),
+         shlex.quote(os.path.join(work, "console")),
+         shlex.quote(os.path.join(work, "disk.img").replace(",", ",,")),
+         shlex.quote(os.path.join(work, "ops.img").replace(",", ",,")),
+         shlex.quote(os.fspath(ovmf)))
 
 
-def boot_case(rec, manifest, seed_bytes, work, env, timeout_s=150):
-    """Run one case in its own directory; return its raw observations."""
+@contextmanager
+def start_case(rec, manifest, seed_bytes, work, env, timeout_s=150):
+    """Start a canary guest and collect it before releasing its work directory."""
     os.makedirs(work, exist_ok=True)
 
     if rec["kind"] == "program":
@@ -169,21 +175,36 @@ def boot_case(rec, manifest, seed_bytes, work, env, timeout_s=150):
         workload + b"\x00" * ((-len(workload)) % 512))
     open(os.path.join(work, "disk.img"), "wb").write(disk)
 
-    started = time.time()
-    proc = subprocess.run(
-        "timeout %d %s" % (timeout_s, qemu_cmd(env["iso"], env["ovmf"],
-                                               work, timeout_s)),
-        shell=True, capture_output=True)
-    rc = proc.returncode
-    timed_out = rc == 124
+    command = qemu_cmd(env["iso"], env["ovmf"], work, timeout_s, env.get("accel", "tcg"))
+    started = time.monotonic()
+    with subprocess.Popen(["timeout", str(timeout_s), *shlex.split(command)],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
+        def collect():
+            _, stderr = proc.communicate()
+            return case_observations(rec["id"], work, proc.returncode, stderr, started)
+
+        try:
+            yield collect
+        finally:
+            if proc.returncode is None:
+                proc.communicate()
+
+
+def case_observations(case_id, work, rc, stderr, started):
     con_path = os.path.join(work, "console")
     console = (open(con_path, errors="replace").read()
                if os.path.exists(con_path) else "")
     console = re.sub(r"\x1b\[[0-9;]*m", "", console)
 
-    return {"id": rec["id"], "rc": rc, "timed_out": timed_out,
-            "console": console, "secs": round(time.time() - started, 1),
-            "stderr": (proc.stderr or b"").decode(errors="replace")[-400:]}
+    return {"id": case_id, "rc": rc, "timed_out": rc == 124,
+            "console": console, "secs": round(time.monotonic() - started, 1),
+            "stderr": stderr.decode(errors="replace")[-400:]}
+
+
+def boot_case(rec, manifest, seed_bytes, work, env, timeout_s=150):
+    """Run one case in its own directory; return its raw observations."""
+    with start_case(rec, manifest, seed_bytes, work, env, timeout_s) as collect:
+        return collect()
 
 
 # --------------------------------------------------------------------------

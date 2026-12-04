@@ -19,6 +19,7 @@
 //! tuple, an event manager and exit-kind plumbing that a full-system boot does
 //! not use -- the executor here does one thing, and does it directly.
 
+mod cli;
 mod executor;
 mod image;
 mod input;
@@ -70,7 +71,13 @@ fn load_seeds(dir: &str) -> Vec<SysInput> {
 }
 
 fn main() {
-    let a: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--help"] {
+        println!("{}", cli::HELP);
+        return;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|e| startup_error(e));
+    let options = cli::Options::parse(&args, &cwd).unwrap_or_else(|e| startup_error(e));
     // The clock starts here, at the very top of the run, before the
     // baseline phase and the seed pass. It used to start after the seed
     // pass, so `wall_s` measured only the mutation phase: a run that spent
@@ -79,35 +86,16 @@ fn main() {
     // The budget is a promise about the whole run, so the clock has to
     // cover the whole run.
     let t0 = Instant::now();
-    let arg = |k: &str, d: &str| -> String {
-        a.iter()
-            .position(|x| x == k)
-            .and_then(|i| a.get(i + 1))
-            .cloned()
-            .unwrap_or_else(|| d.to_string())
-    };
-    // Two budget units. `-n` is rounds -- the deterministic budget every
-    // published comparison in this repo depends on (equal-round coverage
-    // curves, frozen-corpus A/B replay). `-t` is seconds of wall clock, for
-    // the nightly layer: a scheduled window has a deadline, not a round
-    // count. Only `-t` given lifts the round cap; both given means whichever
-    // runs out first stops the run. The check happens between boots, so the
-    // overshoot is bounded by one exec (a hang is bounded by its timeout).
-    let time_budget: u64 = arg("-t", "0").parse().unwrap_or(0);
-    let iters: u64 = if a.iter().any(|x| x == "-n") {
-        arg("-n", "60").parse().unwrap_or(60)
-    } else if time_budget > 0 {
-        u64::MAX
-    } else {
-        60
-    };
+    let time_budget = options.seconds;
+    let iters = options.rounds();
     // The deadline is measured from the same instant as `wall_s`, so the
     // budget and the reported duration are the same quantity. Otherwise
     // the run stops at `budget` seconds from the deadline's own origin and
     // then reports a different (shorter) `wall_s`, and the two numbers
     // cannot be compared.
     let deadline = if time_budget > 0 {
-        Some(t0 + std::time::Duration::from_secs(time_budget))
+        Some(t0.checked_add(std::time::Duration::from_secs(time_budget))
+            .unwrap_or_else(|| startup_error("-t exceeds the supported clock range")))
     } else {
         None
     };
@@ -116,98 +104,15 @@ fn main() {
     } else {
         iters.to_string()
     };
-    let seed: u64 = arg("-seed", "0").parse().unwrap_or(0);
-    // Defaults are resolved from the checkout this crate was built in, not a
-    // hardcoded deployment directory: the old `/home/ubuntu/asterafl/*`
-    // defaults named a `_oracle_bridge.py` that no longer exists, so a run
-    // that omitted `-oracle` judged nothing while looking healthy. Paths
-    // passed on the command line still win.
-    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let table_default = manifest_dir.join("syscalls.txt");
-    let seeds_default = repo_root.join("canary").join("cases");
-    let oracle_default = manifest_dir.join("oracle_bridge.py");
-    let operators_default = manifest_dir.join("operators.txt");
-    let table_path = arg("-table", table_default.to_str().unwrap_or("syscalls.txt"));
-    let seed_dir = arg("-seeds", seeds_default.to_str().unwrap_or("canary/cases"));
-    let oracle_script = arg(
-        "-oracle",
-        oracle_default.to_str().unwrap_or("oracle_bridge.py"),
-    );
-    let out_dir = arg("-out", "out");
-    // The output directory and the corpus queue inside it. The queue is what
-    // the nightly pipeline reads: `tools/cmin.py` distils a corpus by
-    // reading `<tag>.feats` files, and the workflow looks for them under
-    // `$WORKDIR/out/queue`. The engine wrote its artifacts flat into `out/`
-    // and never created the queue, so every nightly step that wanted it
-    // found nothing and the distill/promote/inherit chain was a no-op that
-    // still looked green.
-    let queue_dir = std::path::Path::new(&out_dir).join("queue");
-    if let Err(e) = std::fs::create_dir_all(&queue_dir) {
-        eprintln!(
-            "[afl] WARN: cannot create the corpus queue {}: {e}",
-            queue_dir.display()
-        );
-    }
-    // The knowledge base is a prior, so a missing default file is not an
-    // error -- but a path named on the command line that cannot be read is.
-    let ops_path = arg(
-        "-operators",
-        operators_default.to_str().unwrap_or("operators.txt"),
-    );
-    let ops_explicit = a.iter().any(|x| x == "-operators");
-    // Snapshot mode: one boot, many rounds.
-    //
-    // A cold boot costs ~7.3s under TCG and the guest itself takes well
-    // under a second, so the boot is where a fuzzing run spends nearly all
-    // of its wall clock. `-snapshot` takes the boot out of the per-round
-    // cost by snapshotting the guest once and restoring it before every
-    // round; see `engine/src/snapshot.rs` for the mechanism and the
-    // measurements.
-    //
-    // It is off by default because it changes what a round *is*: the
-    // filesystem is rewound by the restore rather than copied per round,
-    // and the guest's RAM comes back with it -- including the kernel's
-    // coverage counters, so each round measures its own program rather
-    // than accumulating over the run.
-    let snapshot_mode = a.iter().any(|x| x == "-snapshot");
-
-    // The worker scheduler.
-    //
-    // `-workers N` runs N worker processes instead of one. Each worker is
-    // the same engine with its own guest, its own coverage map and its own
-    // mutations; what they share is the corpus, through `-shared <dir>`.
-    //
-    // The workers are separate processes rather than threads because the
-    // guest is a separate process anyway and the engine's state is all
-    // process-local: the coverage map, the mutation RNG and the corpus are
-    // per worker. A thread would need all of that behind a lock, and the
-    // guest would still be a process.
-    //
-    // `-shared <dir>` names the directory the workers exchange inputs
-    // through. Without it each worker keeps its own corpus and the run is
-    // N independent fuzzers, which is a throughput measurement and not a
-    // fuzzing campaign.
-    let workers: usize = arg("-workers", "1").parse().unwrap_or(1);
-    let shared_dir = arg("-shared", "");
-    // A worker that only reads the shared corpus is useful as a control --
-    // it shows what the shared corpus is worth -- so `-workers` with no
-    // `-shared` still runs the workers, they just do not exchange.
-    let worker_id: usize = arg("-worker-id", "0").parse().unwrap_or(0);
-    // The tag the corpus queue entries carry. A worker needs its own, or
-    // two workers writing the same round index would overwrite each
-    // other's queue entry.
-    let queue_tag = format!("{worker_id}-{}", std::process::id());
-    let worker_count: usize = arg("-worker-count", "0").parse().unwrap_or(0);
-    let is_worker = worker_count > 1 && worker_id < worker_count;
-    if workers > 1 && !is_worker {
-        // This is the scheduler: spawn the workers and wait for them.
-        let rc = run_scheduler(&a, workers, &out_dir);
-        std::process::exit(rc);
-    }
+    let seed = options.seed;
+    let repo_root = &options.repo;
+    let manifest_dir = repo_root.join("engine");
+    let seed_dir = options.seeds.clone().unwrap_or_else(|| repo_root.join("canary/cases"));
+    let lkl_replay_script = repo_root.join("tools/lkl_replay.py");
+    let lkl_lib = &options.lkl;
+    let snapshot_mode = options.snapshot;
+    let (profdata_bin, profdata_ld) = executor::profdata_tools(options.toolchain.as_deref());
+    let cov_filter = options.coverage.as_deref().filter(|s| !s.is_empty());
 
     // `-checkcov <blob>`: check that the coverage channel's counter cutoff
     // does not change the feature set.
@@ -218,18 +123,10 @@ fn main() {
     // counter contributes no feature either way. This parses the same blob
     // both ways and compares, so the claim is checked on real data rather
     // than argued.
-    if let Some(i) = a.iter().position(|x| x == "-checkcov") {
-        let blob = a.get(i + 1).map(std::path::PathBuf::from).unwrap_or_default();
-        if blob.as_os_str().is_empty() {
-            eprintln!("[afl] FATAL -checkcov needs a blob path");
-            std::process::exit(2);
-        }
-        let pd = std::path::PathBuf::from(crate::executor::profdata_path());
-        let ld = std::path::PathBuf::from(crate::executor::profdata_libdir());
-        let filter = std::env::var("ASTERFUZZ_COV_FILTER").ok();
+    if let Some(blob) = &options.checkcov {
         let t = Instant::now();
         let (fns_a, feats_a, _, _) =
-            parse_profraw_features_cutoff(&pd, &ld, &blob, filter.as_deref(), 0)
+            parse_profraw_features_cutoff(&profdata_bin, &profdata_ld, blob, cov_filter, 0)
                 .unwrap_or_else(|e| {
                     eprintln!("[afl] FATAL {e}");
                     std::process::exit(2);
@@ -237,7 +134,7 @@ fn main() {
         let t_uncut = t.elapsed().as_secs_f64();
         let t = Instant::now();
         let (fns_b, feats_b, _, _) =
-            parse_profraw_features_cutoff(&pd, &ld, &blob, filter.as_deref(), 1)
+            parse_profraw_features_cutoff(&profdata_bin, &profdata_ld, blob, cov_filter, 1)
                 .unwrap_or_else(|e| {
                     eprintln!("[afl] FATAL {e}");
                     std::process::exit(2);
@@ -270,7 +167,21 @@ fn main() {
         std::process::exit(if same { 0 } else { 1 });
     }
 
-    let table = match SysTable::load(&table_path) {
+    let output_root = options.workdir.join("out");
+    if options.workers > 1 && options.worker_id.is_none() {
+        std::process::exit(run_scheduler(&args, options.workers, &output_root));
+    }
+    let worker_id = options.worker_id.unwrap_or(0);
+    let queue_tag = format!("{worker_id}-{}", std::process::id());
+    let shared_dir = options.worker_id.map(|_| output_root.join("shared").display().to_string()).unwrap_or_default();
+    let out_dir = options.worker_dir(output_root).display().to_string();
+    let queue_dir = std::path::Path::new(&out_dir).join("queue");
+    let runtime_dir = options.worker_dir(options.workdir.clone());
+    for dir in [&runtime_dir, &queue_dir] {
+        std::fs::create_dir_all(dir).unwrap_or_else(|e| startup_error(format!("{}: {e}", dir.display())));
+    }
+
+    let table = match SysTable::load(&manifest_dir.join("syscalls.txt").to_string_lossy()) {
         Ok(t) => {
             eprintln!("[afl] syscall table: {} templates", t.tmpls.len());
             t
@@ -280,14 +191,10 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let kb = match OpKb::load(&ops_path) {
+    let kb = match OpKb::load(&manifest_dir.join("operators.txt").to_string_lossy()) {
         Ok(k) => {
             eprintln!("[afl] operator knowledge base: {} entries", k.len());
             k
-        }
-        Err(e) if ops_explicit => {
-            eprintln!("[afl] FATAL {e}");
-            std::process::exit(2);
         }
         Err(e) => {
             eprintln!("[afl] operator knowledge base: none ({e})");
@@ -295,26 +202,17 @@ fn main() {
         }
     };
 
-    let cfg = QemuCfg::from_env();
-    let mut exec = QemuExec::new(cfg);
-    // Which image this run fuzzes. Left as a compiled-in default it is the
-    // one thing most likely to be silently wrong: an earlier run pointed
-    // at `seed_ext2.img` while a much denser `seed_ext2_v2.img` sat next to it,
-    // and the only symptom was fixtures that were built from, and programs that
-    // were judged against, the older image. The path pool below reports which
-    // image it actually read, which is the check that would have caught it.
-    if let Some(p) = a.iter().position(|x| x == "-seedimg").and_then(|i| a.get(i + 1)) {
-        exec.cfg.seed_image = std::path::PathBuf::from(p);
-    }
-    // The ISO is printed for the same reason the seed image is: it is the
-    // one thing most likely to be silently wrong, and the symptom is a run
-    // that measured a kernel other than the one it was pointed at. The
-    // engine used to read `ASTERFUZZ_ISO` from nowhere, so a run pointed at
-    // one ISO booted `<workdir>/asterfuzz.iso` and said nothing.
+    let minicov = options.coverage.as_ref().map(|_| options.worker_dir(options.workdir.join("mc")));
+    let cfg = QemuCfg::for_run(&options.workdir, &runtime_dir, options.iso.as_deref(),
+        options.seed_image.as_deref(), &options.accel, minicov);
+    let mut exec = QemuExec::new(cfg, &profdata_bin);
     eprintln!("[afl] seed image: {}", exec.cfg.seed_image.display());
     eprintln!("[afl] guest ISO: {}", exec.cfg.iso.display());
-    let mut oracle = Oracle::new(&oracle_script, &out_dir);
+    let mut oracle = Oracle::new(&manifest_dir.join("oracle_bridge.py").to_string_lossy(), &out_dir);
     oracle.set_post_image(Some(exec.cfg.target_image.clone()));
+    if let Some(lib) = lkl_lib {
+        eprintln!("[afl] L2 reference: parallel LKL ({})", lib.display());
+    }
     let mut dedup = Dedup::default();
     let mut all_findings: Vec<Finding> = Vec::new();
 
@@ -355,22 +253,8 @@ fn main() {
     // months of measured corrections that a Rust port would get wrong first.
     const P_DIRTY: f64 = 0.25;
     const N_FIXTURES: usize = 4;
-    // Per-run fixture directory. The default is the historical path, but two
-    // engines starting at once both call the builder, which deletes and
-    // repopulates this directory -- so parallel runs (or a repro booting
-    // alongside a campaign) need their own copy or they race on the files.
-    let fixdir = std::path::PathBuf::from(
-        std::env::var("ASTERFUZZ_FIXDIR")
-            .unwrap_or_else(|_| "/home/ubuntu/asterfuzz/fixtures".to_string()),
-    );
-    // A pre-minted pool replaces the builder: a calibration phase writes its
-    // kept images into the fixdir and starts the run with the builder
-    // disabled, so the pool is exactly what was measured rather than four
-    // fresh random pokes.
-    let no_fixbuild = std::env::var("ASTERFUZZ_NO_FIXBUILD")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .is_some();
+    let no_fixbuild = options.fixtures.is_some();
+    let fixdir = options.fixtures.clone().unwrap_or_else(|| runtime_dir.join("fixtures"));
     // The builder is `oracle.fixtures`, resolved from the repository this
     // crate was built in, not from a hardcoded deployment path. It used to say
     // `asterfuzz.fixtures`, the pre-rename package name, which does not exist
@@ -408,7 +292,7 @@ fn main() {
         );
     } else if no_fixbuild {
         eprintln!(
-            "[afl] WARNING: ASTERFUZZ_NO_FIXBUILD is set but {} has no \
+            "[afl] WARNING: -fixtures {} has no \
              fix* images; running pristine-only",
             fixdir.display()
         );
@@ -464,19 +348,11 @@ fn main() {
     // never runs against two images. Pinning the index turns that into a
     // five-run matrix over one program set, and it is also what a finding's
     // repro wants when the image turned out to matter.
-    let force_fixture: Option<usize> = std::env::var("ASTERFUZZ_FIXTURE")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            s.parse().unwrap_or_else(|_| {
-                eprintln!("[afl] FATAL: ASTERFUZZ_FIXTURE={s} is not a number");
-                std::process::exit(2);
-            })
-        });
+    let force_fixture = options.fixture;
     if let Some(i) = force_fixture {
         if i >= fixtures.len() {
             eprintln!(
-                "[afl] FATAL: ASTERFUZZ_FIXTURE={i} but only {} fixtures exist",
+                "[afl] FATAL: -fixture {i} but only {} fixtures exist",
                 fixtures.len()
             );
             std::process::exit(2);
@@ -523,7 +399,7 @@ fn main() {
     // the count is the whole state.
     let mut corpus: usize = 0;
 
-    let seeds = load_seeds(&seed_dir);
+    let seeds = load_seeds(&seed_dir.to_string_lossy());
     eprintln!(
         "[afl] seeds={} iters={} boot_timeout={}s",
         seeds.len(),
@@ -531,7 +407,7 @@ fn main() {
         exec.cfg.boot_timeout_s
     );
     if seeds.is_empty() {
-        eprintln!("[afl] WARNING: no seeds in {seed_dir}; starting from one built-in");
+        eprintln!("[afl] WARNING: no seeds in {}; starting from one built-in", seed_dir.display());
     }
 
     // Coverage is on iff a dump directory was given. Without it the run is
@@ -541,16 +417,10 @@ fn main() {
     let coverage = exec.cfg.minicov.is_some();
     if !coverage {
         eprintln!(
-            "[afl] WARNING: ASTERFUZZ_MINICOV is unset -- running BLIND \
+            "[afl] WARNING: running BLIND without -coverage \
              (no coverage collected, nothing kept on novelty)"
         );
     }
-    // Same default as the executor's preflight (engine/src/executor.rs): the
-    // rustup toolchain that builds the kernel. A system llvm-profdata is
-    // usually older than the kernel's instrumentation and silently parses
-    // every blob to zero features.
-    let profdata_bin = std::path::PathBuf::from(crate::executor::profdata_path());
-    let profdata_ld = std::path::PathBuf::from(crate::executor::profdata_libdir());
     let mut seen_functions: HashSet<u64> = HashSet::new();
     // The feature set is what the keep rule reads (functions + bucketed
     // counters, see parse_profraw_features); the function set is kept beside it
@@ -570,90 +440,12 @@ fn main() {
     // run than the one that happened.
     let mut hangs = 0u64;
 
-    // Coverage filtering, both optional and both off by default so a run with
-    // neither behaves exactly as before.
-    //
-    // `ASTERFUZZ_COV_FILTER` keeps only functions whose mangled name contains
-    // the string -- `10aster_core2fs` is the length-prefixed v0-mangling form
-    // of the crate `aster_core`'s `fs` module, and substring matching on bare
-    // words like "fs" is not usable because `2fs` occurs inside generic `core`
-    // symbols. `ASTERFUZZ_COV_BASELINE` names a blob from the same ISO whose
-    // covered functions are seeded into the seen set before the run starts:
-    // the harness mounts the image and recursively lists it on every boot, so
-    // without subtracting that boot-shaped baseline the first testcase already
-    // looks like it covered 4,654 filesystem functions and every later "new
-    // function" is allocator drift.
-    //
-    // Exiting when a requested baseline cannot be read is deliberate. An
-    // unreadable baseline would degrade silently to "no baseline", i.e. every
-    // boot looks novel and the run reports a number that means something other
-    // than what its command line says.
-    let cov_filter = std::env::var("ASTERFUZZ_COV_FILTER")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let cov_baseline = std::env::var("ASTERFUZZ_COV_BASELINE")
-        .ok()
-        .filter(|s| !s.is_empty());
-    // Measurement without steering. Blobs are still dumped and parsed and the
-    // coverage numbers are still reported, but a boot that reaches new
-    // functions is never marked interesting, so the corpus and the mutation
-    // pool stay exactly the seed set -- the selection behaviour of the blind
-    // arm. It exists so that "does the signal help?" can be asked of two arms
-    // that both produce coverage data; without it the coverage-free arm has no
-    // blobs to measure.
-    // An empty value is not "set": the run scripts build the engine's
-    // environment from `${VAR:-}`-style placeholders, so an unset option
-    // arrives as `VAR=`, and `is_ok()` alone would turn every empty variable
-    // into an enabled one.
-    let cov_measure_only = std::env::var("ASTERFUZZ_COV_MEASURE_ONLY")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .is_some();
-    // Finding-driven admission. The coverage signal says "code ran that had
-    // not"; the oracle's says "the kernel answered differently than Linux
-    // would" -- and every confirmed bug in the ledger arrived by the second
-    // signal and none by the first (§1f: 15x the boots bought +2% coverage
-    // while findings kept scaling). An input whose boot produced a finding
-    // the run has not seen is therefore kept even when it added no feature,
-    // so the shape that reached a divergence stays in the queue to be
-    // mutated further. Rediscovery does not re-keep: the dedup key gates it,
-    // which is the dual-axis rule the Python corpus's vitality decay
-    // implements for the same reason.
-    //
-    // Scope is deliberate. It applies to the guided arm only (coverage on,
-    // measure-only off): the blind and measure-only arms are controls whose
-    // definition is "nothing is ever kept on novelty", and letting findings
-    // keep inputs there would silently change what those arms measure. "0"
-    // is the only disable; any other value, empty included, means on.
-    let keep_on_finding = std::env::var("ASTERFUZZ_KEEP_ON_FINDING")
-        .map(|s| s != "0")
-        .unwrap_or(true);
-    // Whether the mix between the two classes of mutation is settled from
-    // the run's own yield, or pinned at the old hardcoded 0.5. "fixed"
-    // pins it, and is what the measurement compares against; anything else
-    // leaves it adaptive.
-    let adaptive_mix = std::env::var("ASTERFUZZ_MUTATION_MIX")
-        .map(|s| s != "fixed")
-        .unwrap_or(true);
-    // How often a worker takes an input another worker found interesting.
-    // The old value was a hardcoded 5; the measurement needs to be able to
-    // set it, and 0 means "never share".
-    let shared_every: u64 = std::env::var("ASTERFUZZ_SHARED_EVERY")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(5);
-    // Auto-minted baselines. §1b's denoised signal exists only when the
-    // harness-shaped boot path is pre-spent, and the switch is an env var
-    // that is easy to forget: an un-baselined guided run reports +35,666
-    // functions on its first boot and the keep rule chases boot noise, which
-    // is exactly the regime §2 measured steering losing in. When minicov is
-    // on and no explicit ASTERFUZZ_COV_BASELINE is given, the engine boots
-    // the empty program once per fixture itself and pre-spends that union --
-    // the same blob the manual calibration names. "0" restores the old
-    // behaviour.
-    let no_auto_baseline = std::env::var("ASTERFUZZ_COV_AUTOBASELINE")
-        .map(|s| s == "0")
-        .unwrap_or(false);
+    let cov_baseline: Option<String> = None;
+    let cov_measure_only = false;
+    let keep_on_finding = true;
+    let adaptive_mix = true;
+    let shared_every: u64 = 5;
+    let no_auto_baseline = false;
     let mut auto_baselined = false;
 
     if coverage {
@@ -743,7 +535,7 @@ fn main() {
                         }
                     }
                     let empty = SysInput::new(prog::Prog::default());
-                    let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &empty, *fx) {
+                    let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &empty, *fx, None) {
                         Ok(r) => r,
                         Err(e) => {
                             fails += 1;
@@ -816,8 +608,7 @@ fn main() {
         }
         if keep_on_finding && !cov_measure_only {
             eprintln!(
-                "[afl] keep rule: feature novelty OR a finding new to this run \
-                 (ASTERFUZZ_KEEP_ON_FINDING=0 restores coverage-only admission)"
+                "[afl] keep rule: feature novelty OR a finding new to this run"
             );
         }
     }
@@ -847,7 +638,23 @@ fn run_round(
     oracle: &mut Oracle,
     input: &SysInput,
     fixture: usize,
+    lkl_ctx: Option<(&str, &std::path::Path, &std::path::Path, &std::path::Path, &str)>,
 ) -> Result<executor::RunResult, String> {
+    oracle.set_lkl_trace(None);
+    let lkl_image = pool
+        .as_ref()
+        .and_then(|p| p.image(fixture))
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| exec.cfg.seed_image.clone());
+    let lkl_job = lkl_ctx.and_then(|(py, script, lib, workdir, tag)| {
+        match oracle::LklJob::spawn(py, script, lib, &lkl_image, input, workdir, tag) {
+            Ok(j) => Some(j),
+            Err(e) => {
+                eprintln!("[afl] WARN: LKL spawn failed for {tag}: {e}");
+                None
+            }
+        }
+    });
     if let Some(p) = pool.as_mut() {
         if let Some(snap) = p.get(fixture) {
             let r = exec.run_snapshot(snap, input)?;
@@ -857,6 +664,12 @@ fn run_round(
             // whose export failed has none, and the post-state checks have
             // to stay silent rather than read an earlier round's bytes.
             oracle.set_post_image(snap.fresh_post_image().map(|p| p.to_path_buf()));
+            if let Some(job) = lkl_job {
+                match job.finish() {
+                    Ok(p) => oracle.set_lkl_trace(Some(p)),
+                    Err(e) => eprintln!("[afl] WARN: {e}"),
+                }
+            }
             return Ok(r);
         }
     }
@@ -875,7 +688,14 @@ fn run_round(
     exec.stage_image(&stage_src)
         .map_err(|e| format!("cannot stage {}: {e}", stage_src.display()))?;
     oracle.set_post_image(Some(exec.cfg.target_image.clone()));
-    exec.run(input)
+    let res = exec.run(input);
+    if let Some(job) = lkl_job {
+        match job.finish() {
+            Ok(p) => oracle.set_lkl_trace(Some(p)),
+            Err(e) => eprintln!("[afl] WARN: {e}"),
+        }
+    }
+    res
 }
 
     // Evaluate the seeds first: they are the inputs most likely to produce
@@ -924,12 +744,7 @@ fn run_round(
     // same feature set. The shared map is the union of what every worker
     // has seen, so an input that reached nothing new *to the campaign* is
     // not kept again.
-    //
-    // It is off by default and turned on with ASTERFUZZ_SHARED_MAP=1, so
-    // the old behaviour stays the default and the two can be compared.
-    let shared_map = std::env::var("ASTERFUZZ_SHARED_MAP")
-        .map(|s| s != "0")
-        .unwrap_or(false);
+    let shared_map = false;
     let mut shared_features: Option<shared::SharedFeatures> = if shared_map && !shared_dir.is_empty() {
         let tag = format!("{worker_id}-{}", std::process::id());
         Some(shared::SharedFeatures::open(
@@ -956,8 +771,8 @@ fn run_round(
     // publish what reached something nobody had reached -- and the other
     // two policies exist so the question can be measured instead of
     // argued about.
-    let publish_policy = shared::PublishPolicy::from_env();
-    let diversity_percent = shared::publish_diversity_percent();
+    let publish_policy = shared::PublishPolicy::CampaignNovelty;
+    let diversity_percent = 0;
     // Every round this worker has judged. The diversity policy uses it as
     // the denominator, so the share it publishes is a share of the rounds
     // and not a share of the corpus.
@@ -990,7 +805,17 @@ fn run_round(
         // The seed pass runs against the pristine image unless the run
         // pins a fixture, so the fixture index is 0 or the pinned one.
         let seed_fixture = force_fixture.unwrap_or(0);
-        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &s, seed_fixture) {
+        let seed_tag = format!("seed{si}");
+        let lkl_ctx = lkl_lib.as_deref().map(|lib| {
+            (
+                "python3",
+                lkl_replay_script.as_path(),
+                lib,
+                std::path::Path::new(&out_dir),
+                seed_tag.as_str(),
+            )
+        });
+        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &s, seed_fixture, lkl_ctx) {
             Ok(r) => r,
             Err(e) => {
                 // Consecutive launch failures mean the environment is broken
@@ -1193,15 +1018,8 @@ fn run_round(
     for s in &pool {
         keys.insert(s.key());
     }
-    // Round-robin cursor over the pool (AFL's queue walk). `ASTERFUZZ_SCHEDULE=random`
-    // restores the old tail-biased draw, so the schedule itself can be A/B'd.
+    // Round-robin cursor over the pool (AFL's queue walk).
     let mut pool_cursor = 0usize;
-    let schedule_random = std::env::var("ASTERFUZZ_SCHEDULE")
-        .map(|s| s == "random")
-        .unwrap_or(false);
-    if schedule_random {
-        eprintln!("[afl] schedule: random (pre-AFL tail-biased draw)");
-    }
     // The round whose coverage is still being parsed. The parse is the only
     // expensive step that does not need the guest, so it runs on its own
     // thread while the next round's guest works.
@@ -1319,11 +1137,7 @@ fn run_round(
             }
         }
         // Image drawn and fixed; then the parent (AFL queue walk).
-        let (parent_idx, base) = if schedule_random {
-            pick_random(&pool, &mut rng)
-        } else {
-            pick_queue(&pool, &mut pool_cursor)
-        };
+        let (parent_idx, base) = pick_queue(&pool, &mut pool_cursor);
         let mut inp = base.clone();
         let nsteps = 1 + rng.random_range(0..3);
         let mut changed = false;
@@ -1377,7 +1191,17 @@ fn run_round(
         if !keys.insert(inp.key()) {
             continue;
         }
-        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &inp, fx) {
+        let iter_tag = format!("int{i}");
+        let lkl_ctx = lkl_lib.as_deref().map(|lib| {
+            (
+                "python3",
+                lkl_replay_script.as_path(),
+                lib,
+                std::path::Path::new(&out_dir),
+                iter_tag.as_str(),
+            )
+        });
+        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &inp, fx, lkl_ctx) {
             Ok(r) => r,
             Err(e) => {
                 launch_failures += 1;
@@ -1708,11 +1532,14 @@ fn run_round(
     }
 }
 
+fn startup_error(message: impl std::fmt::Display) -> ! {
+    eprintln!("[afl] {message}. Use --help for startup options.");
+    std::process::exit(2);
+}
+
 /// Run N workers and wait for them.
 ///
-/// The workers are the same binary with `-worker-id` and `-worker-count`
-/// set, each with its own output directory. The scheduler's job is to
-/// start them, keep them alive, and report what happened.
+/// Each worker receives the same run options and its own index.
 ///
 /// A worker that dies is *restarted*, up to a limit. That is the whole
 /// point of running workers under a scheduler: a worker that hit a guest
@@ -1724,7 +1551,7 @@ fn run_round(
 /// has its own, and the shared corpus is what carries the information
 /// between them -- an input that found something new is in the shared
 /// directory, and the other workers will replay it.
-fn run_scheduler(args: &[String], workers: usize, out_dir: &str) -> i32 {
+fn run_scheduler(args: &[String], workers: usize, out_dir: &std::path::Path) -> i32 {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -1734,7 +1561,7 @@ fn run_scheduler(args: &[String], workers: usize, out_dir: &str) -> i32 {
     };
     // The shared corpus directory. It lives beside the workers' output so
     // that a run is self-contained: one directory to look at afterwards.
-    let shared = std::path::PathBuf::from(out_dir).join("shared");
+    let shared = out_dir.join("shared");
     if let Err(e) = std::fs::create_dir_all(&shared) {
         eprintln!("[afl] FATAL: cannot create {}: {e}", shared.display());
         return 2;
@@ -1750,42 +1577,9 @@ fn run_scheduler(args: &[String], workers: usize, out_dir: &str) -> i32 {
     let mut exits: Vec<Option<i32>> = vec![None; workers];
     let t0 = Instant::now();
 
-    // The worker's command line is the scheduler's command line with the
-    // scheduler's own flags replaced. `-out` and `-workers` are dropped and
-    // re-added, because the scheduler's `-out` is the run root and each
-    // worker needs its own directory under it: the round artifacts are
-    // named by round number and would collide.
-    let worker_args: Vec<String> = {
-        let mut v: Vec<String> = Vec::new();
-        let mut i = 0usize;
-        while i < args.len() {
-            let k = &args[i];
-            if k == "-out" || k == "-workers" || k == "-worker-id" || k == "-worker-count"
-                || k == "-shared"
-            {
-                i += 2;
-                continue;
-            }
-            v.push(k.clone());
-            i += 1;
-        }
-        v
-    };
-
     let spawn = |id: usize, children: &mut Vec<Option<std::process::Child>>| -> std::io::Result<()> {
         let mut cmd = std::process::Command::new(&exe);
-        cmd.args(&worker_args);
-        // The scheduler's own flags are replaced by the worker's identity.
-        cmd.arg("-worker-id");
-        cmd.arg(id.to_string());
-        cmd.arg("-worker-count");
-        cmd.arg(workers.to_string());
-        cmd.arg("-shared");
-        cmd.arg(shared.to_string_lossy().to_string());
-        // Each worker needs its own output directory: the round artifacts
-        // are named by round number and would collide.
-        cmd.arg("-out");
-        cmd.arg(std::path::PathBuf::from(out_dir).join(format!("w{id}")));
+        cmd.arg("__worker").arg(id.to_string()).args(args);
         let child = cmd.spawn()?;
         children[id] = Some(child);
         Ok(())
@@ -1888,16 +1682,6 @@ fn run_scheduler(args: &[String], workers: usize, out_dir: &str) -> i32 {
 fn pick_queue(pool: &[SysInput], cursor: &mut usize) -> (usize, SysInput) {
     let i = *cursor % pool.len();
     *cursor += 1;
-    (i, pool[i].clone())
-}
-
-/// The pre-AFL rule: uniform over the pool, half the time from the tail.
-fn pick_random(pool: &[SysInput], rng: &mut StdRng) -> (usize, SysInput) {
-    let i = if pool.len() <= 4 || rng.random_bool(0.5) {
-        rng.random_range(0..pool.len())
-    } else {
-        pool.len() - 4 + rng.random_range(0..4)
-    };
     (i, pool[i].clone())
 }
 
@@ -2042,14 +1826,9 @@ fn parse_profraw_features_cutoff(
             }
         }
     }
-    let _ = child.wait();
-    if std::env::var("ASTERFUZZ_TRACE_ROUND").is_ok() {
-        eprintln!(
-            "[afl] cov: parse={:.3} fns={} feats={}",
-            t0.elapsed().as_secs_f64(),
-            functions.len(),
-            features.len()
-        );
+    let status = child.wait().map_err(|e| format!("wait for llvm-profdata: {e}"))?;
+    if !status.success() {
+        return Err(format!("llvm-profdata could not read {} ({status})", blob.display()));
     }
     Ok((functions, features, matching_names.len(), feature_ids))
 }

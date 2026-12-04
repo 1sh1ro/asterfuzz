@@ -14,45 +14,26 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-
-/// The llvm-profdata that matches the kernel's minicov instrumentation.
-///
-/// The default is the one in the rustup toolchain that builds the kernel,
-/// NOT any system llvm-profdata: the kernel's profraw is written by the
-/// instrumentation the toolchain compiles in, and an older tool (Ubuntu's
-/// LLVM 14, say) rejects it with
-///
-///     warning: unsupported instrumentation profile format version
-///     error: no profile can be merged
-///
-/// Every parse then "fails open" to zero features and the run reports
-/// functions_covered=0 while the blobs themselves are fine -- which is
-/// exactly what happened: 25/25 blobs collected, 0 features extracted.
-/// `profdata_version_ok` guards the other failure direction (a profdata
-/// too new to exist).
-pub(crate) fn profdata_path() -> String {
-    std::env::var("ASTERFUZZ_LLVM_PROFDATA").unwrap_or_else(|_| {
-        format!(
-            "{}/.rustup/toolchains/nightly-2026-07-21-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata",
-            std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".to_string())
-        )
-    })
-}
-
-/// The toolchain's lib dir, for LD_LIBRARY_PATH when spawning profdata.
-pub(crate) fn profdata_libdir() -> String {
-    std::env::var("ASTERFUZZ_LD_LIBRARY_PATH").unwrap_or_else(|_| {
-        format!(
-            "{}/.rustup/toolchains/nightly-2026-07-21-x86_64-unknown-linux-gnu/lib",
-            std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".to_string())
-        )
-    })
-}
 use std::time::Instant;
 
 use crate::input::SysInput;
-
 use crate::snapshot::SnapshotExec;
+
+/// Use llvm-profdata and its libraries from the toolchain that wrote the profiles.
+pub(crate) fn profdata_tools(toolchain: Option<&Path>) -> (PathBuf, PathBuf) {
+    let libdir = match toolchain {
+        Some(root) => root.join("lib"),
+        None => {
+            let rustup = std::env::var_os("RUSTUP_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".rustup"));
+            rustup.join("toolchains/nightly-2026-07-21-x86_64-unknown-linux-gnu/lib")
+        }
+    };
+    let profdata = libdir.join("rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata");
+    (profdata, libdir)
+}
+
 /// `#### Coverage: 0xffff800026000000 14207272` -- the one line the coverage
 /// build prints on its way out. The guest pointer and the byte count are the
 /// only two things the dump needs, and the last occurrence wins: a line that
@@ -83,7 +64,7 @@ fn parse_minicov_marker(console: &str) -> Option<(String, usize)> {
 }
 
 pub struct QemuCfg {
-    pub asterinas: PathBuf,
+    runtime_dir: PathBuf,
     pub iso: PathBuf,
     pub seed_image: PathBuf,
     pub target_image: PathBuf,
@@ -105,97 +86,50 @@ pub struct QemuCfg {
     pub boot_timeout_s: u64,
 }
 
-impl Default for QemuCfg {
-    fn default() -> Self {
-        let w = PathBuf::from("/home/ubuntu/asterfuzz");
-        QemuCfg {
-            asterinas: PathBuf::from("/home/ubuntu/asterinas"),
-            accel: "kvm".to_string(),
-            mon_sock: w.join("mon.sock"),
-            minicov: None,
-            iso: w.join("asterfuzz.iso"),
-            seed_image: w.join("seed_ext2.img"),
-            target_image: w.join("disk.img"),
-            workload_image: w.join("ops.img"),
-            console: w.join("console.log"),
-            ovmf: PathBuf::from("/root/ovmf/release/OVMF.fd"),
+impl QemuCfg {
+    /// Inputs are shared across workers. Each worker owns its runtime files.
+    pub(crate) fn for_run(
+        workdir: &Path,
+        runtime_dir: &Path,
+        iso: Option<&Path>,
+        seed_image: Option<&Path>,
+        accel: &str,
+        minicov: Option<PathBuf>,
+    ) -> Self {
+        let local_firmware = workdir.join("OVMF.fd");
+        let ovmf = if local_firmware.is_file() {
+            local_firmware
+        } else {
+            [
+                "/usr/share/OVMF/OVMF.fd",
+                "/usr/share/ovmf/OVMF.fd",
+                "/usr/share/edk2/ovmf/OVMF.fd",
+            ]
+            .into_iter()
+            .map(Path::new)
+            .find(|path| path.is_file())
+            .unwrap_or(Path::new("/root/ovmf/release/OVMF.fd"))
+            .to_owned()
+        };
+        Self {
+            runtime_dir: runtime_dir.to_owned(),
+            iso: iso.map_or_else(|| workdir.join("asterfuzz.iso"), Path::to_owned),
+            seed_image: seed_image.map_or_else(|| workdir.join("seed_ext2.img"), Path::to_owned),
+            target_image: runtime_dir.join("disk.img"),
+            workload_image: runtime_dir.join("ops.img"),
+            console: runtime_dir.join("console.log"),
+            mon_sock: runtime_dir.join("mon.sock"),
+            accel: accel.to_owned(),
+            minicov,
+            ovmf,
             boot_timeout_s: 150,
         }
     }
 }
 
-impl QemuCfg {
-    /// `QemuCfg::default()` with `ASTERFUZZ_WORKDIR` applied, when it is set.
-    ///
-    /// QEMU takes a write lock on `disk.img`, so only one guest at a time can
-    /// use a given image; pointing the workdir elsewhere lets a repro case (or
-    /// a parallel instance) be booted alongside the run, at the cost of its own
-    /// copy of every image, since the seed image is inside the workdir too.
-    ///
-    /// Unset means exactly the old paths, so the run in progress is
-    /// unaffected by this existing at all.
-    ///
-    /// The Python side already honours `ASTERFUZZ_ISO` and
-    /// `ASTERFUZZ_SEED_IMAGE` (`oracle/config.py`), and the two sides have to
-    /// agree: a run whose engine boots a different image from the runner
-    /// measures a different kernel than the one the findings are about.
-    ///
-    /// They used not to. The engine read only `ASTERFUZZ_WORKDIR`, so
-    /// `ASTERFUZZ_ISO` was accepted by the environment and ignored by the
-    /// engine -- the run booted `<workdir>/asterfuzz.iso` while the operator
-    /// watched a different ISO's md5 and drew conclusions from it.
-    ///
-    /// The explicit variables are applied *after* the workdir, so they win.
-    pub fn from_env() -> Self {
-        Self::from_env_with(|k| std::env::var(k).ok())
-    }
-
-    /// The resolution itself, with the environment passed in.
-    ///
-    /// The environment is process-wide and the tests run in parallel, so
-    /// the rule is checked against a map rather than against the real
-    /// environment.
-    pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Self {
-        let mut cfg = QemuCfg::default();
-        if let Some(w) = get("ASTERFUZZ_WORKDIR") {
-            let w = PathBuf::from(w);
-            cfg.seed_image = w.join("seed_ext2.img");
-            cfg.target_image = w.join("disk.img");
-            cfg.workload_image = w.join("ops.img");
-            cfg.console = w.join("console.log");
-            cfg.iso = w.join("asterfuzz.iso");
-        }
-        if let Some(s) = get("ASTERFUZZ_ISO") {
-            cfg.iso = PathBuf::from(s);
-        }
-        if let Some(s) = get("ASTERFUZZ_SEED_IMAGE") {
-            cfg.seed_image = PathBuf::from(s);
-        }
-        if let Some(s) = get("ASTERFUZZ_TARGET_IMAGE") {
-            cfg.target_image = PathBuf::from(s);
-        }
-        if let Some(s) = get("ASTERFUZZ_WORKLOAD_IMAGE") {
-            cfg.workload_image = PathBuf::from(s);
-        }
-        if let Some(s) = get("ASTERFUZZ_ASTERINAS") {
-            cfg.asterinas = PathBuf::from(s);
-        }
-        if let Some(s) = get("ASTERFUZZ_ACCEL") {
-            cfg.accel = s;
-        }
-        if let Some(s) = get("ASTERFUZZ_MON_SOCK") {
-            cfg.mon_sock = PathBuf::from(s);
-        }
-        if let Some(s) = get("ASTERFUZZ_MINICOV") {
-            cfg.minicov = Some(PathBuf::from(s));
-        }
-        cfg
-    }
-}
-
 /// What one guest run produced.
 pub struct RunResult {
-    /// Path to this run's minicov blob, when ASTERFUZZ_MINICOV is set and
+    /// Path to this run's minicov blob, when coverage is enabled and
     /// the guest reached system exit (a crash before it has no blob, and
     /// that is the correct answer rather than a failure).
     pub minicov_blob: Option<PathBuf>,
@@ -255,18 +189,7 @@ pub struct QemuExec {
 }
 
 impl QemuExec {
-    pub fn new(cfg: QemuCfg) -> Self {
-        // Refuse to start a minicov run whose plumbing is not actually wired,
-        // instead of spending the whole budget producing "+funcs=0" lines.
-        //
-        // Both settings are environment variables (`ASTERFUZZ_ACCEL`,
-        // `ASTERFUZZ_MINICOV`) rather than command-line flags, and a run that
-        // asks for KVM without asking for minicov is a run that will report
-        // zero coverage while looking entirely healthy: no error, no warning,
-        // and a progress line whose "funcs" field is simply absent. That is
-        // what happened to an hour-long run that reported a flat coverage
-        // curve. The two checks below are the ones that would have caught it
-        // in the first second rather than after 3600 seconds.
+    pub(crate) fn new(cfg: QemuCfg, profdata: &Path) -> Self {
         if let Some(dir) = &cfg.minicov {
             eprintln!(
                 "[afl] coverage mode: minicov -> {} (accel={})",
@@ -282,17 +205,13 @@ impl QemuExec {
             }
             if cfg.accel == "kvm" && !std::path::Path::new("/dev/kvm").exists() {
                 eprintln!(
-                    "[afl] WARNING: ASTERFUZZ_ACCEL=kvm but /dev/kvm is missing; \
-                     QEMU will refuse to start. Use ASTERFUZZ_ACCEL=tcg to run \
-                     without it, at ~4x the boot time -- coverage itself comes \
-                     from the guest and works either way."
+                    "[afl] WARNING: -accel kvm requires /dev/kvm. Use -accel tcg on this host."
                 );
             }
-            let profdata = profdata_path();
-            if !std::path::Path::new(&profdata).exists() {
+            if !profdata.is_file() {
                 eprintln!(
-                    "[afl] FATAL: minicov requested but llvm-profdata not found at {profdata}; \
-                     every parse would fail and the run would report zero coverage."
+                    "[afl] FATAL: -coverage requires llvm-profdata at {}. Use -toolchain DIR to select its toolchain.",
+                    profdata.display()
                 );
                 std::process::exit(2);
             }
@@ -309,7 +228,7 @@ impl QemuExec {
     }
 
     /// Stage a specific image as the run's filesystem: the pristine seed, one
-    /// of the frozen fixtures, or (with ASTERFUZZ_FIXTURE) a pinned one. The
+    /// of the frozen fixtures, or (with -fixture) a pinned one. The
     /// copy is the whole image every time -- images are immutable inputs here,
     /// never evolved in place.
     pub fn stage_image(&self, src: &std::path::Path) -> std::io::Result<()> {
@@ -360,7 +279,7 @@ impl QemuExec {
         let _ = std::fs::remove_file(&qerr);
         let qerr_file = std::fs::File::create(&qerr).ok();
         let mut child = Command::new("qemu-system-x86_64")
-            .current_dir(&self.cfg.asterinas)
+            .current_dir(&self.cfg.runtime_dir)
             .args(&args)
             .stdout(Stdio::null())
             .stderr(match qerr_file {
@@ -581,12 +500,8 @@ impl QemuExec {
         if monitor_memsave_live(snap.mon_sock(), &vaddr, len, &out).is_err() {
             return None;
         }
-        let t_dump = t0.elapsed().as_secs_f64();
         let size = std::fs::metadata(&out).map(|m| m.len() as usize).ok();
         if size == Some(len) {
-            if std::env::var("ASTERFUZZ_TRACE_ROUND").is_ok() {
-                eprintln!("[afl] cov: dump={t_dump:.3} bytes={len}");
-            }
             Some(out)
         } else {
             None
@@ -644,43 +559,12 @@ impl QemuExec {
     }
 
     fn qemu_args(&self) -> Vec<String> {
-        // A minicov run needs a monitor socket to read the blob back, and it
-        // must NOT carry isa-debug-exit, whose whole job is to end the QEMU
-        // before a monitor could be used. A blind run has no blob to fetch and
-        // takes the debug-exit device instead.
-        const EXIT_DEV: &str = "-device isa-debug-exit,iobase=0xf4,iosize=0x04";
-        let (monitor, debug_exit) = if self.cfg.minicov.is_some() {
-            (
-                format!("-monitor unix:{},server,nowait", self.cfg.mon_sock.display()),
-                String::new(),
-            )
-        } else {
-            (String::new(), EXIT_DEV.to_string())
-        };
-        let raw = format!(
-            "-drive file={},format=raw,index=2,media=cdrom \
-             -cpu Icelake-Server,+x2apic,+vmx -smp 1 -m 1G --no-reboot \
-             -machine q35,kernel-irqchip=split -accel {} \
-             -serial file:{} -display none {} {} \
-             -device virtio-blk-pci,bus=pcie.0,addr=0x6,drive=x0,serial=vfz,\
-disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1,\
-request-merging=off,backend_defaults=off,discard=off,\
-write-zeroes=off,event_idx=off,indirect_desc=off \
-             -drive if=none,format=raw,id=x0,file={} \
-             -device virtio-blk-pci,bus=pcie.0,addr=0xd,drive=x3,serial=vw2,\
-disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1 \
-             -drive if=none,format=raw,id=x3,file={} \
-             -bios {}",
-            self.cfg.iso.display(),
-            self.cfg.accel,
-            self.cfg.console.display(),
-            monitor,
-            debug_exit,
-            self.cfg.target_image.display(),
-            self.cfg.workload_image.display(),
-            self.cfg.ovmf.display(),
-        );
-        raw.split_whitespace().map(|s| s.to_string()).collect()
+        self.qemu_args_for(
+            &self.cfg.target_image,
+            &self.cfg.workload_image,
+            &self.cfg.console,
+            None,
+        )
     }
 
 
@@ -707,32 +591,69 @@ disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1 \
         console: &Path,
         workload: &Path,
     ) -> Vec<String> {
-        let raw = format!(
-            "-drive file={},format=raw,index=2,media=cdrom \
-             -cpu Icelake-Server,+x2apic,+vmx -smp 1 -m 1G --no-reboot \
-             -machine q35,kernel-irqchip=split -accel {} \
-             -serial file:{} -display none -no-shutdown \
-             -monitor unix:{},server,nowait \
-             -qmp unix:{},server,nowait \
-             -device virtio-blk-pci,bus=pcie.0,addr=0x6,drive=x0,serial=vfz,\
-disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1,\
-request-merging=off,backend_defaults=off,discard=off,\
-write-zeroes=off,event_idx=off,indirect_desc=off \
-             -drive if=none,format=qcow2,id=x0,file={} \
-             -device virtio-blk-pci,bus=pcie.0,addr=0xd,drive=x3,serial=vw2,\
-disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1 \
-             -drive if=none,format=raw,id=x3,file={},readonly=on,cache.direct=on \
-             -bios {}",
-            self.cfg.iso.display(),
-            self.cfg.accel,
-            console.display(),
-            mon_sock.display(),
-            qmp_sock.display(),
-            fs_disk.display(),
-            workload.display(),
-            self.cfg.ovmf.display(),
-        );
-        raw.split_whitespace().map(|s| s.to_string()).collect()
+        self.qemu_args_for(fs_disk, workload, console, Some((qmp_sock, mon_sock)))
+    }
+
+    fn qemu_args_for(
+        &self,
+        fs_disk: &Path,
+        workload: &Path,
+        console: &Path,
+        snapshot_sockets: Option<(&Path, &Path)>,
+    ) -> Vec<String> {
+        // QEMU parses commas within -drive values. Spaces are ordinary filename
+        // characters because each option value is passed as a single argv item.
+        fn drive_path(path: &Path) -> std::borrow::Cow<'_, str> {
+            let path = path.to_string_lossy();
+            if path.contains(',') {
+                path.replace(',', ",,").into()
+            } else {
+                path
+            }
+        }
+        let mut args = vec![
+            "-drive".into(),
+            format!("file={},format=raw,index=2,media=cdrom", drive_path(&self.cfg.iso)),
+            "-cpu".into(), "Icelake-Server,+x2apic,+vmx".into(),
+            "-smp".into(), "1".into(),
+            "-m".into(), "1G".into(),
+            "--no-reboot".into(),
+            "-machine".into(), "q35,kernel-irqchip=split".into(),
+            "-accel".into(), self.cfg.accel.clone(),
+            "-serial".into(), format!("file:{}", console.display()),
+            "-display".into(), "none".into(),
+        ];
+        let (fs_format, workload_options) = if let Some((qmp, monitor)) = snapshot_sockets {
+            args.extend([
+                "-no-shutdown".into(),
+                "-monitor".into(), format!("unix:{},server,nowait", monitor.display()),
+                "-qmp".into(), format!("unix:{},server,nowait", qmp.display()),
+            ]);
+            ("qcow2", ",readonly=on,cache.direct=on")
+        } else {
+            if self.cfg.minicov.is_some() {
+                args.extend([
+                    "-monitor".into(), format!("unix:{},server,nowait", self.cfg.mon_sock.display()),
+                ]);
+            } else {
+                args.extend(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"].map(str::to_owned));
+            }
+            ("raw", "")
+        };
+        args.extend([
+            "-device".into(),
+            "virtio-blk-pci,bus=pcie.0,addr=0x6,drive=x0,serial=vfz,\
+             disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1,\
+             request-merging=off,backend_defaults=off,discard=off,\
+             write-zeroes=off,event_idx=off,indirect_desc=off".into(),
+            "-drive".into(), format!("if=none,format={fs_format},id=x0,file={}", drive_path(fs_disk)),
+            "-device".into(),
+            "virtio-blk-pci,bus=pcie.0,addr=0xd,drive=x3,serial=vw2,\
+             disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1".into(),
+            "-drive".into(), format!("if=none,format=raw,id=x3,file={}{workload_options}", drive_path(workload)),
+            "-bios".into(), self.cfg.ovmf.display().to_string(),
+        ]);
+        args
     }
 }
 
@@ -994,99 +915,55 @@ mod tests {
     /// run to anyone who does not check the arithmetic.
     #[test]
     fn the_executor_starts_with_no_deaths_and_no_recoveries() {
-        let mut cfg = QemuCfg::default();
-        // The default paths point at a real fuzzing host. The executor only
-        // reads them, but a stray minicov directory would make it look for
-        // llvm-profdata and refuse to start.
-        cfg.minicov = None;
-        let exec = QemuExec::new(cfg);
+        let dir = std::env::temp_dir();
+        let cfg = QemuCfg::for_run(&dir, &dir, None, None, "kvm", None);
+        let exec = QemuExec::new(cfg, Path::new("unused"));
         assert_eq!(exec.guest_deaths, 0);
         assert_eq!(exec.guest_recoveries, 0);
     }
 
-    /// A default that names one account is a default that only works on
-    /// that account's box.
-    ///
-    /// The engine's defaults used to name `/home/ubuntu/...` outright. On a
-    /// box with a different account they point at files that are not there,
-    /// and the failure arrives late and looks like something else: a boot
-    /// that ends with no console output at all.
     #[test]
-    fn the_defaults_follow_home() {
-        let home = std::env::var("HOME").ok();
-        let cfg = QemuCfg::default();
-        let home = home.unwrap_or_else(|| "/home/ubuntu".to_string());
-        assert!(
-            cfg.iso.starts_with(&home) || cfg.iso.to_string_lossy().contains("/asterfuzz/"),
-            "iso default {} is not under {home}",
-            cfg.iso.display()
+    fn workers_share_inputs_and_own_runtime_files() {
+        let workdir = Path::new("/work dir");
+        let runtime = workdir.join("w1");
+        let coverage = workdir.join("mc/w1");
+        let cfg = QemuCfg::for_run(workdir, &runtime, None, None, "tcg", Some(coverage.clone()));
+        assert_eq!(cfg.iso, workdir.join("asterfuzz.iso"));
+        assert_eq!(cfg.seed_image, workdir.join("seed_ext2.img"));
+        assert_eq!(cfg.target_image, runtime.join("disk.img"));
+        assert_eq!(cfg.workload_image, runtime.join("ops.img"));
+        assert_eq!(cfg.console, runtime.join("console.log"));
+        assert_eq!(cfg.mon_sock, runtime.join("mon.sock"));
+        assert_eq!(cfg.minicov, Some(coverage));
+        assert_eq!(cfg.accel, "tcg");
+    }
+
+    #[test]
+    fn explicit_images_and_paths_with_spaces_reach_qemu() {
+        let workdir = Path::new("/work dir");
+        let iso = Path::new("/image dir/custom.iso");
+        let seed = Path::new("/image dir/custom.img");
+        let cfg = QemuCfg::for_run(workdir, workdir, Some(iso), Some(seed), "kvm", None);
+        assert_eq!(cfg.seed_image, seed);
+        let exec = QemuExec::new(cfg, Path::new("unused"));
+        let args = exec.qemu_args();
+        assert!(args.iter().any(|a| a == "file=/image dir/custom.iso,format=raw,index=2,media=cdrom"));
+        assert!(args.iter().any(|a| a == "file:/work dir/console.log"));
+
+        let args = exec.snapshot_qemu_args(
+            &workdir.join("fs.qcow2"), &workdir.join("qmp.sock"), &workdir.join("mon.sock"),
+            &workdir.join("snap.log"), &workdir.join("ops.img"),
         );
-        assert!(
-            cfg.asterinas.starts_with(&home)
-                || cfg.asterinas.to_string_lossy().contains("/asterinas"),
-            "asterinas default {} is not under {home}",
-            cfg.asterinas.display()
-        );
+        assert!(args.iter().any(|a| a == "unix:/work dir/qmp.sock,server,nowait"));
+        assert!(args.iter().any(|a| a == "if=none,format=qcow2,id=x0,file=/work dir/fs.qcow2"));
     }
 
-    /// The environment still wins: every one of these is overridable.
     #[test]
-    fn the_environment_overrides_the_defaults() {
-        let cfg = QemuCfg::from_env();
-        // from_env applies ASTERFUZZ_WORKDIR when it is set.
-        if let Ok(w) = std::env::var("ASTERFUZZ_WORKDIR") {
-            assert!(
-                cfg.seed_image.starts_with(&w),
-                "seed image {} is not under {w}",
-                cfg.seed_image.display()
-            );
-        }
-    }
-
-    /// The ISO the operator named is the ISO the guest boots.
-    ///
-    /// `ASTERFUZZ_ISO` used to be read by the Python side and ignored by
-    /// the engine, so a run pointed at one ISO booted another. The operator
-    /// compared md5s of the ISO they *meant* to be running and drew
-    /// conclusions from the wrong kernel -- and the two ISOs in that
-    /// particular case did not even have the same kernel command line, so
-    /// the whole run measured nothing.
-    #[test]
-    fn an_explicit_iso_wins_over_the_workdir() {
-        let env = |k: &str| -> Option<String> {
-            match k {
-                "ASTERFUZZ_WORKDIR" => Some("/w".to_string()),
-                "ASTERFUZZ_ISO" => Some("/explicit/other.iso".to_string()),
-                _ => None,
-            }
-        };
-        let cfg = QemuCfg::from_env_with(env);
-        assert_eq!(cfg.iso, PathBuf::from("/explicit/other.iso"));
-    }
-
-    /// The seed image, likewise, has to be the one that was named.
-    #[test]
-    fn an_explicit_seed_image_wins_over_the_workdir() {
-        let env = |k: &str| -> Option<String> {
-            match k {
-                "ASTERFUZZ_WORKDIR" => Some("/w".to_string()),
-                "ASTERFUZZ_SEED_IMAGE" => Some("/explicit/seed.img".to_string()),
-                _ => None,
-            }
-        };
-        let cfg = QemuCfg::from_env_with(env);
-        assert_eq!(cfg.seed_image, PathBuf::from("/explicit/seed.img"));
-    }
-
-    /// With nothing named, the workdir still decides.
-    #[test]
-    fn the_workdir_still_decides_when_nothing_is_named() {
-        let env = |k: &str| -> Option<String> {
-            (k == "ASTERFUZZ_WORKDIR").then(|| "/w".to_string())
-        };
-        let cfg = QemuCfg::from_env_with(env);
-        assert_eq!(cfg.iso, PathBuf::from("/w").join("asterfuzz.iso"));
-        assert_eq!(cfg.seed_image, PathBuf::from("/w").join("seed_ext2.img"));
+    fn an_explicit_toolchain_supplies_both_profdata_paths() {
+        let root = Path::new("/tool chains/nightly");
+        let (profdata, libdir) = profdata_tools(Some(root));
+        assert_eq!(libdir, root.join("lib"));
+        assert_eq!(profdata, root.join("lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata"));
     }
 
     /// A boot that never happened has to name the reason, and the reason is

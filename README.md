@@ -36,7 +36,39 @@ See the [engine guide](engine/README.md#running-it) for build, fixture and
 configuration instructions. The [tool index](tools/README.md) covers seed images
 and offline diagnostics.
 
-`ASTERFUZZ_ACCEL` selects KVM or TCG in the Rust engine and Python runner.
+The Rust engine selects KVM or TCG with `-accel`. The Python runner uses `ASTERFUZZ_ACCEL`.
 [Snapshot execution](docs/SNAPSHOT.md) governs VM reuse separately. A resident
 guest executor and the transition to two execution modes are proposed in
 [issue #99](https://github.com/1sh1ro/asterfuzz/issues/99).
+
+### Fixed ext2 regression with LKL
+
+This optional regression runs the same three programs (open/close, truncate,
+and mkdir/remove) on Asterinas and the Linux Kernel Library (LKL). It compares
+errno after each call. The Asterinas side uses the existing canary guest ISO,
+OVMF firmware and ext2 seed. The Linux side needs a separately built `liblkl.so`.
+
+Run the setup script from the AsterFuzz root on a Linux host with `curl`, `tar`,
+Bash, `flock`, Python 3 and a kernel build toolchain (GCC, GNU Make, binutils,
+flex, bison and bc). It fetches the pinned LKL revision into `../lkl-linux`, builds
+the shared library and checks that Python can load it. The command saves its
+absolute path for the regression below. [Upstream build guide](https://github.com/lkl/linux/blob/d0f76a77e8c2ca68bd7d96190b8da09040eab072/Documentation/lkl/lkl.txt#L28-L46)
+
+```sh
+LKL_LIB="$(bash tools/build_lkl.sh)"
+```
+
+Rerunning the script uses the existing checkout and an incremental build. To use
+a different source directory, pass its path to the script. If you already have a
+compatible `liblkl.so`, set `LKL_LIB` to its absolute path. Set
+`SMOKE_ISO`, `SMOKE_OVMF` and `SMOKE_SEED` to your canary ISO, firmware and
+ext2 seed file paths. Run from the AsterFuzz root with KVM, or use `--accel tcg`
+for software emulation.
+
+```sh
+python3 -m tools.lkl_regression --lkl-lib "$LKL_LIB" \
+  --iso "$SMOKE_ISO" --ovmf "$SMOKE_OVMF" --seed "$SMOKE_SEED" --accel kvm
+```
+
+The report prints both errno values per step. Exit `0` means every step matched,
+`1` means a difference, and `2` means the evidence was incomplete.

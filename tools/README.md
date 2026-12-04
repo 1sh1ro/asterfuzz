@@ -53,6 +53,8 @@ these directly (`canary.py`, `cmin.py`, `reach.py`, `select_cases.py`,
 | `minimize.py` | Shrink one finding's program in two phases, split the way syz-repro splits them: syntactic (drop unreferenced variables, no boot) then semantic (halving-granularity chunk deletion, then single-op passes in both directions, one boot per candidate). 40 → 3 ops and 49 → 3 variables on a real fchmodat case in 49 boots, then re-read from disk and booted once more |
 | `repro.sh` | Boot a single program and keep the console |
 | `smoke.sh` / `mksmoke.py` | Smoke tests: does a guest boot, does the oracle still agree with itself |
+| `build_lkl.sh` | Fetch and build the pinned Linux reference library for the fixed ext2 regression. Run `LKL_LIB="$(bash tools/build_lkl.sh)"` at the repository root. |
+| `lkl_regression.py` | Compare Asterinas and LKL errno for three fixed ext2 cases (open/close, truncate, mkdir/remove). [Build LKL and run the regression](../README.md#fixed-ext2-regression-with-lkl). |
 | `linux_crosscheck.py` | Compare the model, guest and Linux or LKL errno for a supported finding. Agreement between the reference and the model corroborates the reported difference in guest behavior. Agreement between the reference and guest indicates a model artifact. A third answer is inconclusive. A failed fixture or replay-prefix evidence check yields no verdict. [Implementation](linux_crosscheck.py) |
 | `reference_kernel.py` | The shared machinery of the differential: the Linux syscall numbers, which argument of which call is a path, and the two backends a replay runs against -- the host's own kernel, and LKL. The two differential tools used to carry their own copies of the syscall tables and the replay machinery; two copies drift, and the drift shows up as a divergence that is not one |
 | `probe_model_vs_linux.py` | Ask Linux the questions the oracle's model answers, and put the model's answer next to it. A row that disagrees is a rule the model has wrong. `--kernel lkl` asks the second kernel instead, which says whether a disagreement is a rule the model got wrong or a kernel the model was never calibrated against |
@@ -72,15 +74,16 @@ It is worth having here for two reasons: it is a kernel the project does not
 otherwise test against, so it is a third opinion; and it is a *fixed* kernel,
 so its answers do not move when the host is updated.
 
-```sh
-git clone https://github.com/lkl/linux.git
-make -C linux/tools/lkl            # about two minutes; builds liblkl.so
+Follow the [LKL setup instructions](../README.md#fixed-ext2-regression-with-lkl)
+to build the pinned library and set `LKL_LIB`. The other reference tools accept
+the same shared library.
 
+```sh
 python3 tools/probe_model_vs_linux.py --kernel lkl \
-    --lkl-lib linux/tools/lkl/lib/liblkl.so --lkl-image fixtures/fix0.img
+    --lkl-lib "$LKL_LIB" --lkl-image fixtures/fix0.img
 
 python3 tools/linux_crosscheck.py --kernel lkl \
-    --lkl-lib linux/tools/lkl/lib/liblkl.so --lkl-image fixtures/fix0.img \
+    --lkl-lib "$LKL_LIB" --lkl-image fixtures/fix0.img \
     findings.json progdir
 ```
 

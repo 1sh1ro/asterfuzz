@@ -357,7 +357,13 @@ def main():
 
     findings = json.loads(pathlib.Path(positional[0]).read_text())
     progdir = pathlib.Path(positional[1])
-    seed = opts["seed"]
+    # The path and the image bytes are two different things: the tree is
+    # built from the bytes, and the fixture guard hashes them. Keeping one
+    # variable for both meant the guard hashed a path -- which raises on
+    # the first byte, so every finding that named a fixture crashed the
+    # cross-check instead of being reported.
+    seed_path = opts["seed"]
+    seed = pathlib.Path(seed_path).read_bytes() if seed_path else None
     root = opts["root"]
 
     if opts["kernel"] == "lkl":
@@ -375,8 +381,7 @@ def main():
         # about.
         tree = None
         if seed:
-            with open(seed, "rb") as fh:
-                tree = tree_from_image(fh.read())
+            tree = tree_from_image(seed)
 
         def rebuild(target):
             remove_tree(target)
