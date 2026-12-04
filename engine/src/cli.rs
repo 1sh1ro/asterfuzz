@@ -1,12 +1,12 @@
 use std::path::{Path, PathBuf};
 
-pub(crate) const HELP: &str = "Usage: asterafl [-workdir DIR] [-n ROUNDS] [-t SECONDS] [options]
+pub(crate) const HELP: &str = "Usage: asterafl -t SECONDS [-workdir DIR] [options]
        asterafl -checkcov FILE [-toolchain DIR] [-coverage=SUBSTRING]
 
 Run options:
+  -t SECONDS              Wall-clock budget for the whole run, including setup.
+                          Required: a run has no other stop condition.
   -workdir DIR            Run directory (default: current directory); results in DIR/out
-  -n ROUNDS               Mutation round limit (default: 60 without -t)
-  -t SECONDS              Wall-clock limit, including setup; 0 disables it
   -seed N                 Random seed (default: 0)
   -iso FILE               Guest ISO (default: WORKDIR/asterfuzz.iso)
   -seedimg FILE           Initial filesystem (default: WORKDIR/seed_ext2.img)
@@ -39,7 +39,6 @@ pub(crate) struct Options {
     pub coverage: Option<String>,
     pub accel: String,
     pub seed: u64,
-    pub rounds: Option<u64>,
     pub seconds: u64,
     pub snapshot: bool,
     pub workers: usize,
@@ -79,7 +78,6 @@ impl Options {
                 "-toolchain" => options.toolchain = Some(cwd.join(value()?)),
                 "-checkcov" => options.checkcov = Some(cwd.join(value()?)),
                 "-fixture" => options.fixture = Some(value()?.parse().map_err(bad_number)?),
-                "-n" => options.rounds = Some(value()?.parse().map_err(bad_number)?),
                 "-t" => options.seconds = value()?.parse().map_err(bad_number)?,
                 "-seed" => options.seed = value()?.parse().map_err(bad_number)?,
                 "-workers" => {
@@ -112,12 +110,15 @@ impl Options {
                 return Err("worker index outside the configured worker count".into());
             }
         }
+        // A run stops only when its wall-clock budget runs out, so there has
+        // to be one. The offline `-checkcov` diagnostic does no guest work
+        // and needs no budget.
+        if options.seconds == 0 && options.checkcov.is_none() {
+            return Err("a run needs -t SECONDS: there is no round limit to stop it otherwise".into());
+        }
         Ok(options)
     }
 
-    pub fn rounds(&self) -> u64 {
-        self.rounds.unwrap_or(if self.seconds == 0 { 60 } else { u64::MAX })
-    }
 
     pub fn worker_dir(&self, root: PathBuf) -> PathBuf {
         match self.worker_id {
@@ -137,16 +138,18 @@ mod tests {
     }
 
     #[test]
-    fn round_and_wall_clock_limits_can_be_used_separately_or_together() {
-        assert_eq!(parse(&[]).unwrap().rounds(), 60);
-        assert_eq!(parse(&["-t", "4"]).unwrap().rounds(), u64::MAX);
-        assert_eq!(parse(&["-t", "4", "-n", "0"]).unwrap().rounds(), 0);
+    fn a_run_needs_a_positive_wall_clock_budget() {
+        for args in [&[][..], &["-t", "0"][..], &["-workdir", "run"][..]] {
+            let err = parse(args).unwrap_err();
+            assert!(err.contains("-t"), "{args:?}: {err}");
+        }
+        assert_eq!(parse(&["-t", "4"]).unwrap().seconds, 4);
     }
 
     #[test]
     fn workers_share_inputs_but_write_to_separate_directories() {
         let o = parse(&[
-            "__worker", "1", "-workers", "2", "-workdir", "my run", "-iso", "guest.iso",
+            "__worker", "1", "-workers", "2", "-t", "5", "-workdir", "my run", "-iso", "guest.iso",
         ]).unwrap();
         assert_eq!(o.workdir, Path::new("/launch/my run"));
         assert_eq!(o.iso.as_deref(), Some(Path::new("/launch/guest.iso")));
@@ -155,16 +158,23 @@ mod tests {
 
     #[test]
     fn coverage_distinguishes_disabled_unfiltered_and_filtered() {
-        assert_eq!(parse(&[]).unwrap().coverage, None);
-        assert_eq!(parse(&["-coverage"]).unwrap().coverage.as_deref(), Some(""));
-        assert_eq!(parse(&["-coverage=ext2"]).unwrap().coverage.as_deref(), Some("ext2"));
+        // The budget is irrelevant here; every parse carries one because a
+        // run requires it, so the coverage switch decides the outcome.
+        let cov = |args: &[&str]| {
+            let mut all = vec!["-t", "5"];
+            all.extend_from_slice(args);
+            parse(&all).unwrap().coverage
+        };
+        assert_eq!(cov(&[]), None);
+        assert_eq!(cov(&["-coverage"]).as_deref(), Some(""));
+        assert_eq!(cov(&["-coverage=ext2"]).as_deref(), Some("ext2"));
     }
 
     #[test]
     fn malformed_options_fail_before_startup() {
         for args in [
             &["-workdir"][..], &["-iso", "-snapshot"], &["-coverage="], &["-workers", "0"],
-            &["-n", "oops"], &["-accel", "fake"], &["-out", "out"], &["__worker", "2", "-workers", "2"],
+            &["-n", "5"], &["-accel", "fake"], &["-out", "out"], &["__worker", "2", "-workers", "2"],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }

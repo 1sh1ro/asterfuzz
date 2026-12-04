@@ -86,24 +86,21 @@ fn main() {
     // The budget is a promise about the whole run, so the clock has to
     // cover the whole run.
     let t0 = Instant::now();
+    // The budget is wall-clock time and nothing else. There is no round
+    // limit: a round's length depends on whether the guest hangs (up to
+    // `BOOT_TIMEOUT_S`) and on the machine, so a round count was never a
+    // budget anyone could plan around. `cli::Options::parse` has already
+    // refused a run without a positive `-t`.
     let time_budget = options.seconds;
-    let iters = options.rounds();
     // The deadline is measured from the same instant as `wall_s`, so the
     // budget and the reported duration are the same quantity. Otherwise
     // the run stops at `budget` seconds from the deadline's own origin and
     // then reports a different (shorter) `wall_s`, and the two numbers
     // cannot be compared.
-    let deadline = if time_budget > 0 {
-        Some(t0.checked_add(std::time::Duration::from_secs(time_budget))
-            .unwrap_or_else(|| startup_error("-t exceeds the supported clock range")))
-    } else {
-        None
-    };
-    let total_disp = if time_budget > 0 {
-        format!("t{}s", time_budget)
-    } else {
-        iters.to_string()
-    };
+    let deadline = t0
+        .checked_add(std::time::Duration::from_secs(time_budget))
+        .unwrap_or_else(|| startup_error("-t exceeds the supported clock range"));
+    let total_disp = format!("t{time_budget}s");
     let seed = options.seed;
     let repo_root = &options.repo;
     let manifest_dir = repo_root.join("engine");
@@ -401,9 +398,9 @@ fn main() {
 
     let seeds = load_seeds(&seed_dir.to_string_lossy());
     eprintln!(
-        "[afl] seeds={} iters={} boot_timeout={}s",
+        "[afl] seeds={} budget={} boot_timeout={}s",
         seeds.len(),
-        iters,
+        total_disp,
         exec.cfg.boot_timeout_s
     );
     if seeds.is_empty() {
@@ -524,15 +521,13 @@ fn main() {
                 for fx in &targets {
                     // The baseline phase is part of the run, so the budget
                     // covers it too.
-                    if let Some(d) = deadline {
-                        if Instant::now() >= d {
-                            eprintln!(
-                                "[afl] time budget {}s reached during the \
-                                 baseline phase, stopping",
-                                time_budget
-                            );
-                            break;
-                        }
+                    if Instant::now() >= deadline {
+                        eprintln!(
+                            "[afl] time budget {}s reached during the \
+                             baseline phase, stopping",
+                            time_budget
+                        );
+                        break;
                     }
                     let empty = SysInput::new(prog::Prog::default());
                     let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &empty, *fx, None) {
@@ -792,15 +787,13 @@ fn run_round(
         // and `-t 600` overshot by the seed pass's 215s. The overshoot is
         // unbounded -- it grows with the number of seeds -- and a budget
         // that can be overrun by 43x is not a budget.
-        if let Some(d) = deadline {
-            if Instant::now() >= d {
-                eprintln!(
-                    "[afl] time budget {}s reached during the seed pass, after \
-                     {} seed(s), stopping",
-                    time_budget, si
-                );
-                break;
-            }
+        if Instant::now() >= deadline {
+            eprintln!(
+                "[afl] time budget {}s reached during the seed pass, after \
+                 {} seed(s), stopping",
+                time_budget, si
+            );
+            break;
         }
         // The seed pass runs against the pristine image unless the run
         // pins a fixture, so the fixture index is 0 or the pinned one.
@@ -982,7 +975,7 @@ fn run_round(
         }
     }
     if pool.is_empty() {
-        if deadline.map(|d| Instant::now() >= d).unwrap_or(false) {
+        if Instant::now() >= deadline {
             // The budget ran out before the first seed was booted. That is
             // not a broken corpus; it is a run that had no time to start.
             eprintln!(
@@ -1025,15 +1018,16 @@ fn run_round(
     // thread while the next round's guest works.
     let mut pending: Option<PendingRound> = None;
 
-    for i in 0..iters {
-        if let Some(d) = deadline {
-            if Instant::now() >= d {
-                eprintln!(
-                    "[afl] time budget {}s reached after {} boots, stopping",
-                    time_budget, i
-                );
-                break;
-            }
+    // An endless range keeps `for`'s own increment, so the `continue`s
+    // below still advance `i`; the deadline is the only way out.
+    for i in 0u64.. {
+        if Instant::now() >= deadline {
+            eprintln!(
+                "[afl] time budget {}s reached after {} boots, stopping",
+                time_budget,
+                exec.boots
+            );
+            break;
         }
 
         // Settle the previous round.
@@ -1320,7 +1314,7 @@ fn run_round(
             }
         }
 
-        if (i + 1) % 5 == 0 || i + 1 == iters {
+        if (i + 1) % 5 == 0 {
             let secs = t0.elapsed().as_secs_f64();
             if coverage {
                 // `dumps` is here because "funcs" is a number that looks

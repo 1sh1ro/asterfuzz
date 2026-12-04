@@ -25,7 +25,7 @@ From the engine directory, display the available settings with:
 | `-workdir DIR` | Run directory (default: current directory). Reports and queues go under `out/`. |
 | `-iso PATH`, `-seedimg PATH` | Guest ISO and seed disk. Defaults are `asterfuzz.iso` and `seed_ext2.img` in the run directory. |
 | `-repo DIR`, `-seeds DIR` | Source checkout (defaults to the build checkout) and program corpus (defaults to its `canary/cases`). The checkout supplies both tables and the Python bridge under `engine/`. |
-| `-n N`, `-t SECONDS`, `-seed N` | Limit mutation rounds, set a wall-clock budget, or choose the random seed. The default is 60 rounds. A positive `-t` removes that default cap, and when both limits are explicit, the first one reached ends the run. |
+| `-t SECONDS`, `-seed N` | Wall-clock budget for the whole run, including setup, and the random seed. `-t` is required: a run has no round limit, so the budget is its only stop condition. |
 | `-workers N`, `-snapshot`, `-accel MODE` | Worker count, snapshot reuse, and acceleration (`kvm` or `tcg`). Defaults are one worker, cold boots, and KVM. |
 | `-lkl LIB` | Use the specified LKL library for errno comparison. |
 | `-coverage`, `-coverage=SUBSTRING` | Enable raw profiles under `mc/`. The optional substring filters function names. |

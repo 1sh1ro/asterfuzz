@@ -20,10 +20,10 @@ on:
     - cron: '30 20 * * 6'
   workflow_dispatch:
     inputs:
-      rounds:
-        description: 'Engine rounds (the weekly default is 400)'
+      minutes:
+        description: 'Engine wall-clock budget in minutes (the weekly default is 600)'
         required: false
-        default: '400'
+        default: '600'
         type: string
 
 permissions:
@@ -76,7 +76,7 @@ jobs:
           mkdir -p "$WORKDIR/corpus/weekly" "$WORKDIR/out"
           "$ENGINE" \
             -seeds "$GITHUB_WORKSPACE/canary/cases" \
-            -n "${{ inputs.rounds || '400' }}" \
+            -t "$(( 60 * ${{ inputs.minutes || '600' }} ))" \
             -workdir "$WORKDIR" -repo "$GITHUB_WORKSPACE" \
             -iso /home/ubuntu/asterfuzz/asterfuzz.iso -seedimg /home/ubuntu/asterfuzz/seed_ext2.img \
             2>&1 | tee "$WORKDIR/engine.log"
