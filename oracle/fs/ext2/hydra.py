@@ -39,11 +39,11 @@ from ... import ext2fmt
 
 SB_BASE = 1024
 SB_FIRST_META_BG = 0x150
-SB_RO_COMPAT = 0x64
+SB_RO_COMPAT = ext2fmt.SB_FEATURE_RO_COMPAT
 SB_RESERVED_GDT_COUNT = 0xCC
 RO_COMPAT_GDT_CSUM = 0x10
 RO_COMPAT_METADATA_CSUM = 0x400
-INCOMPAT_SPARSE_SUPER = 0x0004
+RO_COMPAT_SPARSE_SUPER = 0x0001
 INCOMPAT_META_BG = 0x0010
 
 # The i_block[] slot the single indirect pointer lives in.
@@ -107,7 +107,7 @@ def _inode_blocks(L, ino, out, seen):
                 _indirect_blocks(L, ptrs[slot], depth, out, seen)
 
 
-def _super_and_bgd_blocks(L, g, incompat, out):
+def _super_and_bgd_blocks(L, g, incompat, ro_compat, out):
     """Where group `g` keeps its superblock and descriptor backups.
 
     `ext2fs_super_and_bgd_loc2`: with sparse_super the backups sit in
@@ -118,7 +118,7 @@ def _super_and_bgd_blocks(L, g, incompat, out):
     reserved GDT blocks; with META_BG only `s_first_meta_bg` of them.
     """
     first = L.first_data_block + g * L.blocks_per_group
-    sparse = bool(incompat & INCOMPAT_SPARSE_SUPER)
+    sparse = bool(ro_compat & RO_COMPAT_SPARSE_SUPER)
     if sparse and g != 1 and not any(g == p or g % p == 0 for p in (3, 5, 7)):
         return
     sb = L.first_data_block if g == 0 else first
@@ -164,10 +164,11 @@ def metadata_blocks(img: bytes) -> list:
         return []
     blocks = set()
     incompat = ext2fmt.u32(img, L.sb + ext2fmt.SB_FEATURE_INCOMPAT)
+    ro_compat = ext2fmt.u32(img, L.sb + ext2fmt.SB_FEATURE_RO_COMPAT)
     # The parser stops at 64 groups or at the image's end; walk the groups
     # it resolved -- their bitmaps and inode tables are where the bytes are.
     for g, grp in enumerate(L.groups):
-        _super_and_bgd_blocks(L, g, incompat, blocks)
+        _super_and_bgd_blocks(L, g, incompat, ro_compat, blocks)
         for key in ("bb", "ib"):
             if _in_range(L, grp[key]):
                 blocks.add(grp[key])

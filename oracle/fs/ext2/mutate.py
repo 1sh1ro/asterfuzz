@@ -114,26 +114,58 @@ def make_image_mutator(seed_image):
         return bytes(out)
 
     def mountable(img):
-        """True if the guest still has a root directory it could reach.
+        """True if the guest could mount this image and reach its root.
 
-        A parsing superblock is not enough. Every value p_mode writes --
-        0o000, 0o644, 0o777, 0o1777, 0o2755, 0o4755, 0o7777 -- carries no
-        S_IFMT bits, so a single hit strips the file type off an inode. Gating
-        on parse() alone let such an image become a parent anyway: in a
-        by the end, the filesystem could no longer be mounted, and the rest of
-        the chain was spent mutating an image no guest will ever read.
+        Three gates, each one a fact the guest establishes for itself:
+
+        * the Asterinas superblock gate (`ext2/super_block.rs`): 4 KiB
+          blocks, `errors=continue`, `creator_os=linux`, incompat only
+          `FILETYPE`, ro_compat only `SPARSE_SUPER|LARGE_FILE|BTREE_DIR`.
+          A havoc hit on a feature word fails the mount before the guest
+          reads a single inode, so such an image can never be a parent.
+        * the root inode is a directory. Every value p_mode writes --
+          0o000, 0o644, 0o777, 0o1777, 0o2755, 0o4755, 0o7777 -- carries
+          no S_IFMT bits, so a single hit strips the file type off an
+          inode; a gated-on-parse-only chain lost the type of every
+          allocated inode and spent its tail mutating an unmountable image.
+        * the root's first block pointer is real and in range. `block_ptrs`
+          always returns 15 slots, so the test is on slot 0, not emptiness.
+
+        The feature words are read from the mutated image, not from the
+        seed: Hydra's extent table includes the superblock, so a large
+        havoc copy can land on them.
         """
         L = parse(img)
         if L is None:
+            return False
+        if not _asterinas_superblock_ok(img, L):
             return False
         rec = L.inode(2)
         if rec is None or rec[1] & 0xF000 != 0x4000:
             return False
         blk = L.block_ptrs(2)
-        # block_ptrs always returns 15 slots, so `bool(blk)` is always true --
-        # the test is whether the root's *first* pointer is a real, in-range
-        # block. Zero means the root has no data block at all.
         return bool(blk) and blk[0] > 0 and blk[0] * L.bs + L.bs <= len(img)
 
     mutate.usable = mountable
     return mutate
+
+
+# The feature words Asterinas accepts, from `ext2/super_block.rs`:
+# incompat only FILETYPE (0x2); ro_compat only SPARSE_SUPER (0x1),
+# LARGE_FILE (0x2) and BTREE_DIR (0x4).
+_ASTERINAS_INCOMPAT = 0x2
+_ASTERINAS_RO_COMPAT = 0x1 | 0x2 | 0x4      # SPARSE_SUPER|LARGE_FILE|BTREE_DIR
+
+
+def _asterinas_superblock_ok(img: bytes, L) -> bool:
+    """Whether Asterinas' `TryFrom<RawSuperBlock>` would accept this superblock."""
+    if len(img) < L.sb + 0x68:
+        return False
+    return (ext2fmt.u32(img, L.sb + ext2fmt.SB_LOG_BLOCK_SIZE) == 2
+            and ext2fmt.u16(img, L.sb + 0x3C) == 1        # s_errors: continue
+            and ext2fmt.u32(img, L.sb + 0x48) == 0        # s_creator_os: linux
+            and ext2fmt.u32(img, L.sb + ext2fmt.SB_FEATURE_INCOMPAT)
+            & ~_ASTERINAS_INCOMPAT == 0
+            and ext2fmt.u32(img, L.sb + ext2fmt.SB_FEATURE_RO_COMPAT)
+            & ~_ASTERINAS_RO_COMPAT == 0)
+

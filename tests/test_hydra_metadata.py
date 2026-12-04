@@ -163,12 +163,57 @@ def test_mutator_changes_only_bytes_inside_the_extent_table():
         assert changed <= inside, sorted(changed - inside)[:5]
 
 
-def test_mutator_output_is_usable_most_of_the_time():
-    img, _, _ = _image_with_indirect()
+def _mke2fs_image(tmp_path):
+    """A real ext2 image: the synthetic builder above predates the guest's
+    superblock gate (rev 0, errors=NULL, no CREATOR_OS), so it is legal ext2
+    but not what Asterinas mounts. Usability is asserted on a real one."""
+    import subprocess
+    stage = tmp_path / "tree"
+    (stage / "d1").mkdir(parents=True)
+    (stage / "f1").write_bytes(b"hello")
+    (stage / "d1" / "deep").write_bytes(b"x" * 5000)
+    img = tmp_path / "seed.img"
+    img.write_bytes(b"\0" * (16 << 20))
+    subprocess.run(["mke2fs", "-q", "-F", "-b", "4096", "-I", "128",
+                    "-O", "^resize_inode,^dir_index", "-d", str(stage), str(img)],
+                   check=True, capture_output=True)
+    return img.read_bytes()
+
+
+def test_mutator_output_is_usable_most_of_the_time(tmp_path):
+    img = _mke2fs_image(tmp_path)
     mut = make_image_mutator(img)
+    assert mut.usable(img)
     rng = random.Random(11)
     usable = sum(mut.usable(mut(img, img, rng)) for _ in range(100))
     assert usable >= 90, usable
+
+
+def test_mount_gate_rejects_images_the_guest_cannot_mount(tmp_path):
+    """The gate tracks Asterinas' superblock validation, not just the root inode."""
+    import struct
+
+    img = bytearray(_mke2fs_image(tmp_path))
+    mut = make_image_mutator(bytes(img))
+
+    def with_field(off, fmt, value):
+        b = bytearray(img)
+        struct.pack_into(fmt, b, 1024 + off, value)
+        return bytes(b)
+
+    assert mut.usable(bytes(img))
+    # incompat EXTENTS (0x40) and 64BIT (0x80): a real ext4, refused by the guest
+    assert not mut.usable(with_field(0x60, "<I", 0x2 | 0x40))
+    assert not mut.usable(with_field(0x60, "<I", 0x2 | 0x80))
+    # ro_compat GDT_CSUM (0x10) and METADATA_CSUM (0x400)
+    assert not mut.usable(with_field(0x64, "<I", 0x3 | 0x10))
+    assert not mut.usable(with_field(0x64, "<I", 0x3 | 0x400))
+    # errors=panic, creator_os=non-linux, and a 1 KiB block size
+    assert not mut.usable(with_field(0x3C, "<H", 2))
+    assert not mut.usable(with_field(0x48, "<I", 1))
+    assert not mut.usable(with_field(0x18, "<I", 0))
+    # the allowed set still passes
+    assert mut.usable(with_field(0x64, "<I", 0x1 | 0x2 | 0x4))
 
 
 def test_mutator_falls_back_for_an_unparseable_parent():
