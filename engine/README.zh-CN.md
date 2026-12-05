@@ -161,9 +161,11 @@ exFAT 和 ramfs 的运行只有崩溃、挂死和内核自述的前后状态能�
 | `ramfs` | 无（内存盘） | — |
 
 exFAT 的镜像维度和程序维度一样有反馈闭环。每条语料条目记住它触达新代码时挂的那张盘（`SysInput.fixture`）：
-一轮的镜像默认就是父辈的盘；25% 的轮次在父辈的盘之上再派生一层（`exfat::mutate`），派生盘写进 `<runtime>/images/it<N>.img`，
+一轮的镜像默认就是父辈的盘；25% 的轮次在父辈的盘之上再派生（`exfat::mutate`），派生盘写进 `<runtime>/images/it<N>.img`，
 能挂载才进池；派生轮若触达新代码被保留，这条语料就绑定那张新盘，后续从它变异的程序都复现同一组字节。
-日志里 `it<N>: fix<K>` 是本轮实际挂的池索引，`it<N> parent=pool[P] ... img=K kept=true` 里 `img≥5` 表示派生盘被保留。
+日志里 `it<N>: fix<K>` 是本轮实际挂的池索引，`it<N> parent=pool[P] on it2.img ... img=K kept=true` 里 `on` 是父辈绑定的盘、`img≥5` 表示派生盘被保留。
+
+一次派生会叠加 1–4 层算子（`1 + UR(3)`，和 AFL havoc 的叠加方式一致）：每层独立抽一个算子（结构化 poke / 元数据区 havoc / 簇对齐 splice），层间重新解析卷，因此第 N 层的 poke 瞄的是前几层改完之后的真实结构；某一层把卷改到无法解析时停止叠加。单层产出 3 字节变化，叠加后的盘可以是几十字节——这是单个算子做不到的形状（比如同时改 FAT 项和指向它的目录项）。
 Python 侧的 exFAT 驱动已删除，`engine/src/exfat.rs` 是仓库里唯一的 exFAT 解析器；它的测试带着一个真实 `newfs_exfat` 卷的引导区校验和向量（`0x4127441f`），所以它不可能只和自己达成一致。
 
 ## Worker 与语料

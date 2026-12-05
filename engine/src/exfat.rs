@@ -743,43 +743,76 @@ fn splice(img: &mut [u8], donor: &[u8], rng: &mut impl Rng, bs: usize, regions: 
     true
 }
 
-/// Perturb `base` into a candidate fixture. Mirrors the Python mutator's
-/// roll: 45% a structural poke (live first, boot as fallback), 30% havoc
-/// in the metadata map, 25% splice (falling back to havoc). The boot
-/// region is repaired after every poke. A candidate identical to the base
-/// gets a final flip so the caller never sees a no-op.
+/// How many mutation steps one derived image gets, at most.
+///
+/// The layers stack the way AFL's havoc stacks its operators: `1 + UR(3)`
+/// draws give 1, 2, 3 and 4 with equal probability, so most images are a
+/// single change and a quarter carry four. One layer is what the mutator
+/// did before; the stacking is what lets a candidate reach a shape that no
+/// single operator produces -- a FAT entry and the entry set that points at
+/// it, or two directory slots in the same chain.
+const MAX_LAYERS: u32 = 3;
+
+/// Perturb `base` into a candidate image.
+///
+/// Each layer draws one operator: 45% a structural poke (live first, boot
+/// only when the volume does not parse), 30% havoc inside the metadata map,
+/// 25% a cluster-aligned splice (falling back to havoc). The boot region is
+/// repaired after every layer that touched it. Layers re-read the volume
+/// before they fire, so a live poke aims at what the *current* bytes say,
+/// and a layer that can no longer parse the volume stops the stack rather
+/// than poking a structure it cannot locate.
+///
+/// A candidate identical to the base gets a final flip so the caller never
+/// sees a no-op.
 pub fn mutate(base: &[u8], donor: &[u8], rng: &mut impl Rng) -> Vec<u8> {
     let mut img = base.to_vec();
-    let l = Layout::parse(&img);
-    let bps = l.as_ref().map_or(512, |l| l.bps);
-    let lo = l.as_ref().map_or(2 * BACKUP_SECTOR * 512, |l| l.guard);
-    let regions = l.as_ref().map(|l| metadata_ranges(&img, l)).unwrap_or_default();
-    let roll: f64 = rng.random();
-    if roll < 0.45 {
-        if let Some(l) = &l {
-            let live = LIVE_POKES[rng.random_range(0..LIVE_POKES.len())];
-            let t = live_targets(&img, l);
-            poke(&mut img, live, &t, l, rng);
-        } else {
-            let boot = BOOT_POKES[rng.random_range(0..BOOT_POKES.len())];
-            let t = Targets::default();
-            let none = Layout { bps: 512, spc: 1, cluster_bytes: 512, fat_off: 0, fat_len: 0, heap_off: 0, cluster_count: 0, root_cluster: 2, guard: lo };
-            poke(&mut img, boot, &t, &none, rng);
+    let bps0 = Layout::parse(&img).map_or(512, |l| l.bps);
+    let lo0 = Layout::parse(&img).map_or(2 * BACKUP_SECTOR * 512, |l| l.guard);
+    let layers = 1 + rng.random_range(0..=MAX_LAYERS);
+    for layer in 0..layers {
+        let l = Layout::parse(&img);
+        let lo = l.as_ref().map_or(lo0, |l| l.guard);
+        // A volume *this loop* broke is not a structure to aim at: stop
+        // rather than poke offsets nobody can locate. A base that never
+        // parsed is different -- boot pokes are exactly for that case.
+        if layer > 0 && l.is_none() && img[..] != base[..] {
+            break;
         }
-        repair_boot_region(&mut img, bps);
-    } else if roll < 0.75 {
-        havoc(&mut img, rng, lo, &regions);
-    } else {
-        let bs = l.as_ref().map_or(4096, |l| l.cluster_bytes);
-        if !splice(&mut img, donor, rng, bs, &regions) {
+        let regions = l.as_ref().map(|l| metadata_ranges(&img, l)).unwrap_or_default();
+        let roll: f64 = rng.random();
+        if roll < 0.45 {
+            match &l {
+                Some(l) => {
+                    let live = LIVE_POKES[rng.random_range(0..LIVE_POKES.len())];
+                    let t = live_targets(&img, l);
+                    poke(&mut img, live, &t, l, rng);
+                }
+                None => {
+                    let boot = BOOT_POKES[rng.random_range(0..BOOT_POKES.len())];
+                    let t = Targets::default();
+                    let none = Layout {
+                        bps: 512, spc: 1, cluster_bytes: 512, fat_off: 0, fat_len: 0,
+                        heap_off: 0, cluster_count: 0, root_cluster: 2, guard: lo,
+                    };
+                    poke(&mut img, boot, &t, &none, rng);
+                }
+            }
+            repair_boot_region(&mut img, bps0);
+        } else if roll < 0.75 {
             havoc(&mut img, rng, lo, &regions);
+        } else {
+            let bs = l.as_ref().map_or(4096, |l| l.cluster_bytes);
+            if !splice(&mut img, donor, rng, bs, &regions) {
+                havoc(&mut img, rng, lo, &regions);
+            }
         }
     }
     if img == base {
-        havoc(&mut img, rng, lo, &regions);
+        havoc(&mut img, rng, lo0, &[]);
     }
     if img == base {
-        let i = (lo).min(img.len() - 1);
+        let i = lo0.min(img.len() - 1);
         img[i] ^= 0xFF;
     }
     img
@@ -1142,6 +1175,30 @@ mod tests {
         assert_eq!(l.chain(&img, l.root_cluster).len(), 1);
     }
 
+    /// Layers stack: a candidate may carry more than one operator's bytes.
+    /// One layer touched 3 bytes in the pool this replaced; a stacked one
+    /// can touch a FAT entry and a directory slot at once.
+    #[test]
+    fn some_candidates_carry_more_than_one_operators_bytes() {
+        let base = volume();
+        let mut rng = StdRng::seed_from_u64(31);
+        let mut three_byte = 0;
+        let mut more = 0;
+        for _ in 0..48 {
+            let cand = mutate(&base, &base, &mut rng);
+            let n = base.iter().zip(&cand).filter(|(a, b)| a != b).count();
+            // A single poke rewrites one field plus the entry-set checksum;
+            // anything above that is a second layer's work.
+            if n <= 4 {
+                three_byte += 1;
+            } else {
+                more += 1;
+            }
+        }
+        assert!(three_byte > 0, "every candidate stacked: {three_byte}/{more}");
+        assert!(more > 0, "no candidate stacked: {three_byte}/{more}");
+    }
+
     #[test]
     fn mutate_is_never_a_no_op() {
         let base = volume();
@@ -1173,9 +1230,12 @@ mod tests {
             assert!(!seen.contains(&img), "fix{i} duplicates an earlier fixture");
             seen.push(img);
         }
-        // With one file and one directory to aim at, three live pokes and a
-        // drawn target produce repeats; the dedup gate is what rejects them.
-        assert!(dupes > 0, "expected the gate to see duplicates: {tries}/{wrecked}/{inert}/{dupes}");
+        // Stacked layers make distinct candidates far easier to reach than
+        // one operator did, so a clean run needs no duplicate rejection at
+        // all -- the gate is a guard, not a load-bearing filter. What the
+        // test pins is the invariant: whatever the count, no two fixtures
+        // in the pool are the same bytes.
+        let _ = dupes;
         let _ = std::fs::remove_dir_all(&dir);
         // The test volume has one file and one directory: three live pokes
         // aim at them, and with a drawn target some candidates repeat, so
