@@ -20,9 +20,10 @@
 # Needs: rustup with the toolchain in Asterinas' rust-toolchain.toml,
 # cargo, gcc, make, flex, bison, bc, git. `cargo-osdk` is installed by
 # this script if missing. No Nix, no GRUB, no ISO.
-set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${1:-$ROOT/engine/target/asterinas.elf}"
+mkdir -p "$(dirname "$OUT")" && OUT="$(cd "$(dirname "$OUT")" && pwd)/$(basename "$OUT")"
+
 SRC="${2:-${ASTERINAS_DIR:-/root/asterinas}}"
 COVERAGE="${COVERAGE:-1}"
 PROXY="${ASTERFUZZ_PROXY:-}"
@@ -72,4 +73,13 @@ ELF="$SRC/target/osdk/asterinas-osdk-bin.elf"
 
 mkdir -p "$(dirname "$OUT")"
 cp "$ELF" "$OUT"
+
+# The profraw the instrumented kernel emits carries the LLVM version of the
+# toolchain that built it, and llvm-profdata refuses any other. Record it
+# next to the kernel so the engine can find the matching tools without
+# being told: `<kernel>.toolchain` holds the rustup toolchain directory.
+TOOLCHAIN="$(rustc --print sysroot 2>/dev/null || true)"
+if [ -n "$TOOLCHAIN" ]; then
+    printf '%s\n' "$TOOLCHAIN" > "$OUT.toolchain"
+fi
 echo "$OUT"

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-pub(crate) const HELP: &str = "Usage: asterafl [-t SECONDS] [-workdir DIR] [options]
+pub(crate) const HELP: &str = "Usage: asterafl -kernel FILE -initrd FILE [-t SECONDS] [-workdir DIR] [options]
        asterafl -checkcov FILE [-toolchain DIR] [-coverage=SUBSTRING]
 
 Run options:
@@ -8,10 +8,10 @@ Run options:
                           Optional: without it the run goes until Ctrl+C.
   -workdir DIR            Run directory (default: current directory); results in DIR/out
   -seed N                 Random seed (default: 0)
-  -iso FILE               Guest ISO (default: WORKDIR/asterfuzz.iso)
-  -kernel FILE            Boot this kernel ELF directly instead of an ISO.
-                          Needs -initrd; the two replace -iso.
-  -initrd FILE            Initramfs for -kernel.
+  -kernel FILE            Asterinas kernel ELF (tools/build-kernel.sh builds one).
+                          Required for a run.
+  -initrd FILE            Initramfs whose init leaves the mount to the program
+                          (tools/build-initramfs.sh). Required for a run.
   -seeds DIR              Program seeds (default: REPO/canary/cases)
   -repo DIR               AsterFuzz checkout for bundled assets and tools
   -accel kvm|tcg          QEMU acceleration (default: kvm)
@@ -29,7 +29,6 @@ Run options:
 pub(crate) struct Options {
     pub workdir: PathBuf,
     pub repo: PathBuf,
-    pub iso: Option<PathBuf>,
     pub kernel: Option<PathBuf>,
     pub initrd: Option<PathBuf>,
     pub seed_image: Option<PathBuf>,
@@ -74,7 +73,6 @@ impl Options {
             match key {
                 "-workdir" => options.workdir = cwd.join(value()?),
                 "-repo" => options.repo = cwd.join(value()?),
-                "-iso" => options.iso = Some(cwd.join(value()?)),
                 "-kernel" => options.kernel = Some(cwd.join(value()?)),
                 "-initrd" => options.initrd = Some(cwd.join(value()?)),
                 "-seedimg" => options.seed_image = Some(cwd.join(value()?)),
@@ -116,13 +114,14 @@ impl Options {
                 return Err("worker index outside the configured worker count".into());
             }
         }
-        // Direct boot is a pair: a kernel with no initramfs has nothing to
-        // run, and an initramfs with no kernel is never reached.
-        if options.kernel.is_some() != options.initrd.is_some() {
-            return Err("-kernel and -initrd go together".into());
-        }
-        if options.kernel.is_some() && options.iso.is_some() {
-            return Err("-kernel boots instead of an ISO; pass one or the other".into());
+        // A run boots a kernel; the pair has to be complete. The offline
+        // `-checkcov` diagnostic boots nothing.
+        if options.checkcov.is_none() {
+            match (options.kernel.is_some(), options.initrd.is_some()) {
+                (true, true) => {}
+                (false, _) => return Err("a run needs -kernel FILE (and -initrd FILE)".into()),
+                (_, false) => return Err("-kernel needs -initrd FILE".into()),
+            }
         }
         Ok(options)
     }
@@ -145,32 +144,48 @@ mod tests {
         Options::parse(&args, Path::new("/launch"))
     }
 
+    /// The boot pair every valid run now carries.
+    const BOOT: [&str; 4] = ["-kernel", "k.elf", "-initrd", "i.gz"];
+
+    #[test]
+    fn a_run_needs_the_boot_pair_and_the_offline_diagnostic_does_not() {
+        for args in [&[][..], &["-t", "5"][..], &["-kernel", "k.elf"][..], &["-initrd", "i.gz"][..]] {
+            let err = parse(args).unwrap_err();
+            assert!(err.contains("-kernel") || err.contains("-initrd"), "{args:?}: {err}");
+        }
+        assert!(parse(&["-checkcov", "blob"]).is_ok(), "no boot for an offline check");
+        assert!(parse(&["-iso", "x"]).is_err(), "the ISO path is gone");
+    }
+
     #[test]
     fn the_wall_clock_budget_is_optional_and_zero_means_unbounded() {
-        for args in [&[][..], &["-t", "0"][..], &["-workdir", "run"][..]] {
-            let o = parse(args).unwrap();
-            assert_eq!(o.seconds, 0, "{args:?}: 0 is the unbounded run");
+        for extra in [&[][..], &["-t", "0"][..], &["-workdir", "run"][..]] {
+            let mut all = BOOT.to_vec();
+            all.extend_from_slice(extra);
+            let o = parse(&all).unwrap();
+            assert_eq!(o.seconds, 0, "{extra:?}: 0 is the unbounded run");
             assert!(o.worker_id.is_none() && o.checkcov.is_none());
         }
-        assert_eq!(parse(&["-t", "4"]).unwrap().seconds, 4);
+        assert_eq!(parse(&["-kernel", "k.elf", "-initrd", "i.gz", "-t", "4"]).unwrap().seconds, 4);
     }
 
     #[test]
     fn workers_share_inputs_but_write_to_separate_directories() {
         let o = parse(&[
-            "__worker", "1", "-workers", "2", "-t", "5", "-workdir", "my run", "-iso", "guest.iso",
+            "__worker", "1", "-workers", "2", "-t", "5", "-workdir", "my run",
+            "-kernel", "k.elf", "-initrd", "i.gz",
         ]).unwrap();
         assert_eq!(o.workdir, Path::new("/launch/my run"));
-        assert_eq!(o.iso.as_deref(), Some(Path::new("/launch/guest.iso")));
+        assert_eq!(o.kernel.as_deref(), Some(Path::new("/launch/k.elf")));
         assert_eq!(o.worker_dir(o.workdir.join("out")), Path::new("/launch/my run/out/w1"));
     }
 
     #[test]
     fn coverage_distinguishes_disabled_unfiltered_and_filtered() {
-        // The budget is irrelevant here; every parse carries one because a
+        // The boot pair is irrelevant here; every parse carries it because a
         // run requires it, so the coverage switch decides the outcome.
         let cov = |args: &[&str]| {
-            let mut all = vec!["-t", "5"];
+            let mut all = BOOT.to_vec();
             all.extend_from_slice(args);
             parse(&all).unwrap().coverage
         };

@@ -42,7 +42,7 @@ use libafl::inputs::Input;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-use executor::{Boot, QemuCfg, QemuExec};
+use executor::{QemuCfg, QemuExec};
 use input::SysInput;
 use mutator::SysMutator;
 use operators::OpKb;
@@ -117,7 +117,8 @@ fn main() {
     let lkl_replay_script = repo_root.join("tools/lkl_replay.py");
     let lkl_lib = &options.lkl;
     let snapshot_mode = options.snapshot;
-    let (profdata_bin, profdata_ld) = executor::profdata_tools(options.toolchain.as_deref());
+    let (profdata_bin, profdata_ld) =
+        executor::profdata_tools(options.toolchain.as_deref(), options.kernel.as_deref());
     let cov_filter = options.coverage.as_deref().filter(|s| !s.is_empty());
 
     // `-checkcov <blob>`: check that the coverage channel's counter cutoff
@@ -209,24 +210,19 @@ fn main() {
     };
 
     let minicov = options.coverage.as_ref().map(|_| options.worker_dir(options.workdir.join("mc")));
-    // Direct boot when a kernel was named, else the ISO. The pair has been
-    // checked to be complete by the option parser.
-    let boot = match (options.kernel.clone(), options.initrd.clone()) {
-        (Some(kernel), Some(initrd)) => Boot::Direct { kernel, initrd },
-        _ => Boot::Iso(options.iso.clone().unwrap_or_else(|| options.workdir.join("asterfuzz.iso"))),
-    };
-    let cfg = QemuCfg::for_run(&options.workdir, &runtime_dir, boot,
+    // The option parser required the pair for a run, and `-checkcov` has
+    // already returned above, so both are present here.
+    let kernel = options.kernel.expect("options: -kernel");
+    let initrd = options.initrd.expect("options: -initrd");
+    let cfg = QemuCfg::for_run(&options.workdir, &runtime_dir, kernel, initrd,
         options.seed_image.as_deref(), &options.accel, minicov);
     let mut exec = QemuExec::new(cfg, &profdata_bin);
     eprintln!("[afl] seed image: {}", exec.cfg.seed_image.display());
-    match &exec.cfg.boot {
-        Boot::Iso(iso) => eprintln!("[afl] guest ISO: {}", iso.display()),
-        Boot::Direct { kernel, initrd } => eprintln!(
-            "[afl] direct boot: kernel {} initrd {}",
-            kernel.display(),
-            initrd.display()
-        ),
-    }
+    eprintln!(
+        "[afl] kernel: {}  initrd: {}",
+        exec.cfg.kernel.display(),
+        exec.cfg.initrd.display()
+    );
     let mut oracle = Oracle::new(&manifest_dir.join("oracle_bridge.py").to_string_lossy(), &out_dir);
     oracle.set_post_image(Some(exec.cfg.target_image.clone()));
     if let Some(lib) = lkl_lib {

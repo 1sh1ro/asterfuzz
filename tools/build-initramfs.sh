@@ -18,6 +18,7 @@
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${1:-$ROOT/engine/target/initramfs.cpio.gz}"
+mkdir -p "$(dirname "$OUT")" && OUT="$(cd "$(dirname "$OUT")" && pwd)/$(basename "$OUT")"
 WORK="$(mktemp -d /tmp/af-initramfs.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
 
