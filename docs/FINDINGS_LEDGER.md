@@ -1150,6 +1150,17 @@ and is out of date; the corrected state is:
   silently truncates the listing at the first failure. The same volume with
   uppercase names and repaired hashes lists and reads normally. This is not
   one of the three historical exFAT items, and no oracle reports it.
+  Reproduced again on `f8b83bd` through the Rust engine's direct-boot
+  pipeline (`-fs exfat`, 2026-12-05): a `mkfs.exfat` seed populated by loop
+  mount with the shared tree's lowercase names reads back in full on the
+  host (`oracle.fs.exfat.image_paths` → 8 paths, Linux mounts and reads
+  `f1`), while the guest lists an empty root and `openat("/mnt/f1")`
+  answers `ENOENT`. The same tree uppercased (`D1`, `F1`) lists and opens
+  on the first boot. The engine now builds its exFAT seed, its path pool
+  and every seed program's path variables uppercase for this reason
+  (`tools/build-exfat-seed.sh`, `image::pool_from_seed_tree(true)`,
+  main.rs seed pass). It is still unjudged: the engine has no exFAT model,
+  and a round whose paths all miss sees no L3 state change to report.
 * `O_DIRECT` is now judged without a model: `l3.read-consistency` compares
   the executor's digests of the same (path, offset, length) read buffered
   and through O_DIRECT, and reports the exFAT physical-address divergence

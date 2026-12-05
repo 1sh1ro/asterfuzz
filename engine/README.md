@@ -54,12 +54,28 @@ so the match is automatic. Build with `COVERAGE=0` and `-coverage` fails.
 The **initramfs** (`-initrd`) is packed by `tools/build-initramfs.sh`: busybox,
 a statically linked `sysexec`, and an init that leaves the mount to the
 program — **the program's first call is
-`mount("/dev/vda","/mnt","ext2",...)`; init mounts nothing before it**. Init
-takes a filesystem snapshot before and after the program (mounting the same
-disk), which the L3 judgement compares.
+`mount("/dev/vda","/mnt","<filesystem>",...)`; init mounts nothing before it**.
+Init takes a filesystem snapshot before and after the program (mounting the
+same disk), which the L3 judgement compares. The second argument picks the
+filesystem: `bash tools/build-initramfs.sh engine/target/initramfs-exfat.cpio.gz exfat`;
+the artifacts are kept per filesystem.
 
-The **seed image** (`-seedimg`, default `seed_ext2.img` in the run directory)
-is built by `tools/mkseed2.sh` and needs no root.
+The **seed image** (`-seedimg`, default `seed_<fs>.img` in the run directory)
+is built once per filesystem:
+
+| `-fs` | Seed image | How | Path names |
+|---|---|---|---|
+| `ext2` (default) | `seed_ext2.img` | `bash tools/mkseed2.sh ~/af-run/seed_ext2.img`, no root | lowercase |
+| `exfat` | `seed_exfat.img` | `bash tools/build-exfat-seed.sh engine/target/seed_exfat.img`; needs root and a free loop device (the script probes for one; `ASTERFUZZ_EXFAT_SEED=` points at a prebuilt image instead) | **UPPERCASE** |
+| `ramfs` | none | A memory filesystem. The engine lays a blank placeholder disk so vda exists; the program mounts it and starts from an empty root | lowercase |
+
+The uppercase exFAT names are not a style choice: Asterinas' exFAT driver
+hashes the stream name from the case it sees while the on-disk hash covers the
+uppercased name, so a lowercase entry fails the hash and the directory listing
+truncates to an empty root at the first failure
+([FINDINGS_LEDGER §3](../docs/FINDINGS_LEDGER.md#3-claimed-but-not-reproduced-here)).
+The seed, the path pool and every corpus program's path variables are all
+uppercased; miss one and every call answers ENOENT.
 
 ### How a program executes
 
@@ -90,6 +106,17 @@ cases for any finding are under `out/queue/`.
 asterafl -workdir ~/af-run -kernel engine/target/asterinas.elf \
     -initrd engine/target/initramfs.cpio.gz -t 7200 -coverage -workers 4
 
+# exFAT: the initramfs and the seed image are both built for exfat
+bash tools/build-initramfs.sh engine/target/initramfs-exfat.cpio.gz exfat
+bash tools/build-exfat-seed.sh engine/target/seed_exfat.img
+asterafl -workdir ~/af-run -fs exfat -kernel engine/target/asterinas.elf \
+    -initrd engine/target/initramfs-exfat.cpio.gz -seedimg engine/target/seed_exfat.img -t 600
+
+# ramfs: only the initramfs; there is no seed image
+bash tools/build-initramfs.sh engine/target/initramfs-ramfs.cpio.gz ramfs
+asterafl -workdir ~/af-run -fs ramfs -kernel engine/target/asterinas.elf \
+    -initrd engine/target/initramfs-ramfs.cpio.gz -t 600
+
 # Reproducible with a fixed seed
 ... -t 600 -seed 12345
 ```
@@ -101,16 +128,17 @@ Instrumentation is a build-time choice: `build-kernel.sh` has it on by default,
 
 ## Options
 
-14 run options. `-kernel` and `-initrd` are required, the rest are optional.
+15 run options. `-kernel` and `-initrd` are required, the rest are optional.
 `asterafl --help` is the authoritative list.
 
 | Option | Meaning |
 |---|---|
 | `-kernel FILE` | Asterinas kernel ELF, built by `tools/build-kernel.sh`. Required to run. |
-| `-initrd FILE` | initramfs, packed by `tools/build-initramfs.sh`. Required to run. |
+| `-initrd FILE` | initramfs, packed by `tools/build-initramfs.sh`; its filesystem must match `-fs`. Required to run. |
+| `-fs NAME` | Filesystem under test: `ext2` (default), `exfat` or `ramfs`. Sets the mount type, the default seed name, the path pool and the judging surface. |
 | `-t SECONDS` | Wall-clock budget for the whole run, including setup. Without it the run is unbounded. |
 | `-workdir DIR` | Run directory, default the current directory. Reports and queues go under `out/`. |
-| `-seedimg PATH` | Seed image. Default is `seed_ext2.img` in the run directory. |
+| `-seedimg PATH` | Seed image. Default is `seed_<fs>.img` in the run directory. `ramfs` needs none; the engine lays a blank placeholder. |
 | `-seeds DIR` | Program corpus, default the repository's `canary/cases`. |
 | `-repo DIR` | Checkout supplying both tables and the Python bridge under `engine/`. Defaults to the build checkout. |
 | `-seed N` | Random seed, default 0. |
@@ -135,10 +163,24 @@ boots an ISO; see [its README](../runner/README.md).
 ## Oracle
 
 Seed and mutation cases that reach judgement go through
-[`oracle_bridge.py`](oracle_bridge.py) independently of new coverage. The
-bridge returns versioned JSON. The engine treats an unknown schema as a
-bridge failure. `distinct_findings` counts unique signatures, including
-resource observations and unresolved semantic differences. [Oracle evidence](../docs/ORACLE.md)
+[`oracle_bridge.py`](oracle_bridge.py) independently of new coverage, with
+`-fs` passed along. The bridge returns versioned JSON. The engine treats an
+unknown schema as a bridge failure. `distinct_findings` counts unique
+signatures, including resource observations and unresolved semantic
+differences. [Oracle evidence](../docs/ORACLE.md)
+
+The judging surface follows `-fs`, because the symbolic model is ext2's:
+
+| `-fs` | L1 crash/hang | L2 errno matrix | L3 byte facts (content/preserved/metadata/privilege/read-consistency) | L3 model-derived (integrity/inode-accounting) |
+|---|---|---|---|---|
+| `ext2` | judged | judged | judged | judged |
+| `exfat` | judged | off (no exFAT model) | judged | off |
+| `ramfs` | judged | off | judged (no image: content/preserved only) | off |
+
+An exFAT or ramfs run can only produce a finding from a crash, a hang, or a
+before/after state the kernel itself reports; a round whose paths all answer
+ENOENT leaves nothing to report. For an exFAT round to have content, the seed,
+the path pool and the corpus must all be uppercase (see above).
 
 ### Known divergences
 

@@ -58,10 +58,10 @@ def envelope(findings, oracles=None):
 
 
 def main(argv):
-    if len(argv) not in (3, 4, 5, 6, 7, 8, 9):
+    if len(argv) not in (3, 4, 5, 6, 7, 8, 9, 10):
         sys.stderr.write(
             "usage: oracle_bridge.py <prog> <console> [timed_out] [dur]"
-            " [image] [dirty] [post_image] [lkl_trace]\n")
+            " [image] [dirty] [post_image] [lkl_trace] [fs]\n")
         return 2
 
     timed_out = len(argv) >= 4 and argv[3] == "1"
@@ -87,6 +87,13 @@ def main(argv):
             lkl_trace = json.loads(open(argv[8], "r").read())
         except (OSError, ValueError) as e:
             sys.stderr.write("unreadable lkl trace %s: %s\n" % (argv[8], e))
+    # argv[9]: the filesystem under test (engine -fs). Older callers that
+    # stop at argv[8] get the ext2 default, which is what every pre-multi-fs
+    # run tested.
+    fs = argv[9] if len(argv) >= 10 else "ext2"
+    if fs not in ("ext2", "exfat", "ramfs"):
+        sys.stderr.write("unknown fs %r\n" % fs)
+        return 2
     blob = open(argv[1], "rb").read()
     console = open(argv[2], "r", errors="replace").read()
 
@@ -113,11 +120,25 @@ def main(argv):
     # model-derived comparisons are off for this round". Crashing here failed
     # the whole bridge call, and the engine records that as a bridge failure
     # rather than as a round judged without the model.
+    #
+    # Per -fs: only ext2 feeds the symbolic model (its image parser is ext2's;
+    # `oracle/fs/__init__.py` documents the protocol). exFAT keeps the
+    # crash detector and the byte-fact oracles with strict_image off -- the
+    # same surface a damaged ext2 image already got. ramfs mounts empty by
+    # definition, so there is no image and no pre/post state to compare.
     seed = None
-    if image is not None:
-        seed = M.tree_from_image(image)
-    elif config.SEED_IMAGE.is_file():
-        seed = M.tree_from_image(config.SEED_IMAGE.read_bytes())
+    strict = (image is not None) and not dirty
+    if fs == "ext2":
+        if image is not None:
+            seed = M.tree_from_image(image)
+        elif config.SEED_IMAGE.is_file():
+            seed = M.tree_from_image(config.SEED_IMAGE.read_bytes())
+    elif fs == "exfat":
+        strict = False
+    else:  # ramfs
+        strict = False
+        image = None
+        post_image = None
     replay = (M.SysReplay(prog, seed).replay() if seed is not None else None)
 
     out = OR.check(
@@ -138,7 +159,7 @@ def main(argv):
         # is off. The seed fallback below parses a *different* filesystem,
         # and judging the round against it would be judging it against a
         # tree the guest never mounted.
-        strict_image=(image is not None) and not dirty,
+        strict_image=strict,
         dur=dur,
         timeout_s=config.BOOT_TIMEOUT_S,
         timed_out=timed_out,

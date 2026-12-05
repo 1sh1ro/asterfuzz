@@ -111,6 +111,7 @@ impl QemuCfg {
         kernel: PathBuf,
         initrd: PathBuf,
         seed_image: Option<&Path>,
+        fs: &str,
         accel: &str,
         minicov: Option<PathBuf>,
     ) -> Self {
@@ -118,7 +119,13 @@ impl QemuCfg {
             runtime_dir: runtime_dir.to_owned(),
             kernel,
             initrd,
-            seed_image: seed_image.map_or_else(|| workdir.join("seed_ext2.img"), Path::to_owned),
+            // The default seed name follows the filesystem: a run mounts
+            // the image it is told to, and `seed_ext2.img` in a `-fs exfat`
+            // run would be an ext2 image the exFAT mount rejects.
+            seed_image: seed_image.map_or_else(
+                || workdir.join(format!("seed_{fs}.img")),
+                Path::to_owned,
+            ),
             target_image: runtime_dir.join("disk.img"),
             workload_image: runtime_dir.join("ops.img"),
             console: runtime_dir.join("console.log"),
@@ -976,7 +983,7 @@ mod tests {
     fn the_executor_starts_with_no_deaths_and_no_recoveries() {
         let dir = std::env::temp_dir();
         let (kernel, initrd) = fake_boot_files(&dir);
-        let cfg = QemuCfg::for_run(&dir, &dir, kernel, initrd, None, "kvm", None);
+        let cfg = QemuCfg::for_run(&dir, &dir, kernel, initrd, None, "ext2", "kvm", None);
         let exec = QemuExec::new(cfg, Path::new("unused"));
         assert_eq!(exec.guest_deaths, 0);
         assert_eq!(exec.guest_recoveries, 0);
@@ -988,7 +995,7 @@ mod tests {
         let runtime = workdir.join("w1");
         let coverage = workdir.join("mc/w1");
         let (kernel, initrd) = fake_boot_files(&std::env::temp_dir());
-        let cfg = QemuCfg::for_run(workdir, &runtime, kernel.clone(), initrd.clone(), None, "tcg", Some(coverage.clone()));
+        let cfg = QemuCfg::for_run(workdir, &runtime, kernel.clone(), initrd.clone(), None, "ext2", "tcg", Some(coverage.clone()));
         assert_eq!(cfg.kernel, kernel);
         assert_eq!(cfg.initrd, initrd);
         assert_eq!(cfg.seed_image, workdir.join("seed_ext2.img"));
@@ -1022,7 +1029,7 @@ mod tests {
         std::fs::create_dir_all(&workdir).unwrap();
         let seed = Path::new("/image dir/custom.img");
         let (kernel, initrd) = fake_boot_files(&workdir);
-        let cfg = QemuCfg::for_run(&workdir, &workdir, kernel, initrd, Some(seed), "kvm", None);
+        let cfg = QemuCfg::for_run(&workdir, &workdir, kernel, initrd, Some(seed), "ext2", "kvm", None);
         assert_eq!(cfg.seed_image, seed);
         let exec = QemuExec::new(cfg, Path::new("unused"));
         let args = exec.qemu_args();

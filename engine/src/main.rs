@@ -189,8 +189,20 @@ fn main() {
     }
 
     let table = match SysTable::load(&manifest_dir.join("syscalls.txt").to_string_lossy()) {
-        Ok(t) => {
-            eprintln!("[afl] syscall table: {} templates", t.tmpls.len());
+        Ok(mut t) => {
+            // The entry mount's string arguments name the device, the mount
+            // point and the filesystem type; only the type differs per -fs.
+            // The line in syscalls.txt carries the ext2 default; a non-ext2
+            // run rewrites it here rather than from a second table file,
+            // because every other line of the vocabulary is filesystem-
+            // neutral (paths come from the pool, flags from the gate).
+            if let Some(mount) = t.tmpls.iter_mut().find(|tpl| tpl.is_entry) {
+                let fstype = options.fs.as_str();
+                if let Some(slot) = mount.strs.get_mut(2) {
+                    *slot = vec![fstype.to_string()];
+                }
+            }
+            eprintln!("[afl] syscall table: {} templates (fs {})", t.tmpls.len(), options.fs);
             t
         }
         Err(e) => {
@@ -215,7 +227,7 @@ fn main() {
     let kernel = options.kernel.expect("options: -kernel");
     let initrd = options.initrd.expect("options: -initrd");
     let cfg = QemuCfg::for_run(&options.workdir, &runtime_dir, kernel, initrd,
-        options.seed_image.as_deref(), &options.accel, minicov);
+        options.seed_image.as_deref(), &options.fs, &options.accel, minicov);
     let mut exec = QemuExec::new(cfg, &profdata_bin);
     eprintln!("[afl] seed image: {}", exec.cfg.seed_image.display());
     eprintln!(
@@ -223,7 +235,20 @@ fn main() {
         exec.cfg.kernel.display(),
         exec.cfg.initrd.display()
     );
-    let mut oracle = Oracle::new(&manifest_dir.join("oracle_bridge.py").to_string_lossy(), &out_dir);
+    // ramfs has no image dimension: the kernel ignores the source device
+    // for a memory filesystem. The executor still stages one disk as vda
+    // (the boot contract names it), so a ramfs run mints a blank placeholder
+    // once, here, and every round stages the same zeros.
+    if options.fs == "ramfs" && options.seed_image.is_none() {
+        let blank = exec.cfg.seed_image.clone();
+        if !blank.exists() {
+            std::fs::write(&blank, vec![0u8; 1 << 20]).unwrap_or_else(|e| {
+                startup_error(format!("write {}: {e}", blank.display()))
+            });
+        }
+    }
+    let mut oracle = Oracle::new(&manifest_dir.join("oracle_bridge.py").to_string_lossy(), &out_dir)
+        .with_fs(&options.fs);
     oracle.set_post_image(Some(exec.cfg.target_image.clone()));
     if let Some(lib) = lkl_lib {
         eprintln!("[afl] L2 reference: parallel LKL ({})", lib.display());
@@ -268,7 +293,11 @@ fn main() {
     // months of measured corrections that a Rust port would get wrong first.
     const P_DIRTY: f64 = 0.25;
     const N_FIXTURES: usize = 4;
-    let no_fixbuild = options.fixtures.is_some();
+    // Only ext2 has an image dimension: the fixture mutator is ext2-aware
+    // (its pokes speak the ext2 on-disk layout), ramfs mounts empty by
+    // definition, and exFAT has no ext2 mutator to perturb it with. Both
+    // run pristine-only, against the seed image as built.
+    let no_fixbuild = options.fixtures.is_some() || options.fs != "ext2";
     let fixdir = options.fixtures.clone().unwrap_or_else(|| runtime_dir.join("fixtures"));
     // The builder is `oracle.fixtures`, resolved from the repository this
     // crate was built in, not from a hardcoded deployment path. It used to say
@@ -387,16 +416,29 @@ fn main() {
     // same names far more often than it has different ones, while parsing five
     // images per round to keep the pool in sync with bytes that are about to be
     // thrown away would buy nothing.
-    let pool = std::fs::read(&exec.cfg.seed_image)
-        .ok()
-        .and_then(|b| image::pool_from_image(&b));
+    let pool = if options.fs == "ext2" {
+        std::fs::read(&exec.cfg.seed_image)
+            .ok()
+            .and_then(|b| image::pool_from_image(&b))
+    } else {
+        // exFAT and ramfs: the engine's ext2 reader cannot walk the image
+        // (and ramfs mounts nothing), so the pool is the shared seed tree.
+        Some(image::pool_from_seed_tree(options.fs == "exfat"))
+    };
     match &pool {
-        Some(p) => eprintln!(
+        Some(p) if options.fs == "ext2" => eprintln!(
             "[afl] image path pool: {} objects ({} dir, {} non-dir) from {}",
             p.len(),
             p.dirs.len(),
             p.non_dirs.len(),
             exec.cfg.seed_image.display()
+        ),
+        Some(p) => eprintln!(
+            "[afl] path pool: {} objects ({} dir, {} non-dir) from the shared seed tree (fs {})",
+            p.len(),
+            p.dirs.len(),
+            p.non_dirs.len(),
+            options.fs
         ),
         None => eprintln!(
             "[afl] WARNING: could not parse {} -- path arguments will be invented",
@@ -423,6 +465,20 @@ fn main() {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut prefixed = 0usize;
         for s in seeds.iter_mut() {
+            // The committed corpus was written against ext2 and names its
+            // paths lowercase. On exFAT every path variable is uppercased
+            // in place (the same rule the seed image and the pool follow):
+            // a lowercase name fails Asterinas' exFAT name hash and the
+            // call reaches nothing. Only STRING variables are touched;
+            // `/dev/vda` and `/mnt` have no case to change, so the
+            // uppercase is a no-op there.
+            if options.fs == "exfat" {
+                for v in s.prog.variables.iter_mut() {
+                    if v.vtype == 0x02 && !v.value.is_empty() {
+                        v.value = v.value.iter().map(|&b| b.to_ascii_uppercase()).collect();
+                    }
+                }
+            }
             if mutator.ensure_entry(&mut rng, &mut s.prog) {
                 prefixed += 1;
             }

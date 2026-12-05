@@ -63,6 +63,11 @@ fn image_id(path: &std::path::Path) -> String {
 pub struct Oracle {
     script: PathBuf,
     workdir: PathBuf,
+    /// The filesystem under test (`-fs`). Forwarded to the bridge, which
+    /// picks the image parser and the strict-image gate by it: ext2 gets the
+    /// symbolic model, exFAT the L1-plus-byte-facts surface, ramfs runs
+    /// without any image to be strict about.
+    fs: String,
     /// The guest's post-round disk image (the file QEMU wrote back to),
     /// passed to the bridge as the L4 leak check's post side. The fixture
     /// argument is the pre side. `None` until main.rs resolves the executor
@@ -391,6 +396,7 @@ impl Oracle {
         Oracle {
             script: PathBuf::from(script),
             workdir: wd,
+            fs: "ext2".to_string(),
             post_image: None,
             lkl_trace: None,
             last_status: Vec::new(),
@@ -398,6 +404,12 @@ impl Oracle {
         }
     }
 
+    /// Name the filesystem under test. Called once from main.rs, next to the
+    /// other per-run oracle configuration.
+    pub fn with_fs(mut self, fs: &str) -> Self {
+        self.fs = fs.to_string();
+        self
+    }
 
     /// The image the guest syncs back to. Called once, after the executor
     /// config is resolved: the path doubles as the L4 post side for every
@@ -506,6 +518,10 @@ impl Oracle {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default())
+            // argv[9]: the filesystem under test. The bridge needs it before
+            // it parses anything -- the image parser, the model replay and
+            // the strict-image gate are all fs-shaped.
+            .arg(&self.fs)
             .stdin(Stdio::null());
         let out = crate::stop::wait_output(&mut bridge, crate::stop::HELPER_TIMEOUT);
         match out {

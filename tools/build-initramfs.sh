@@ -11,13 +11,14 @@
 # every file before ([LS0_*] [CT0_*]) and after ([LS_*] [CT_*]), and
 # `[FDONE]` once the after-state is read from a fresh mount.
 #
-# Usage: bash tools/build-initramfs.sh [OUT]
-#   OUT  where to write the cpio.gz (default: engine/target/initramfs.cpio.gz)
-#
-# Needs: gcc, busybox, cpio, gzip. No root, no Nix.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT="${1:-$ROOT/engine/target/initramfs.cpio.gz}"
+FS="${2:-ext2}"
+case "$FS" in
+  ext2|exfat) OUT="${1:-$ROOT/engine/target/initramfs-$FS.cpio.gz}" ;;
+  ramfs)      OUT="${1:-$ROOT/engine/target/initramfs-ramfs.cpio.gz}" ;;
+  *) echo "usage: build-initramfs.sh [OUT] [ext2|exfat|ramfs]" >&2; exit 2 ;;
+esac
 mkdir -p "$(dirname "$OUT")" && OUT="$(cd "$(dirname "$OUT")" && pwd)/$(basename "$OUT")"
 WORK="$(mktemp -d /tmp/af-initramfs.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
@@ -32,21 +33,42 @@ for app in sh mount umount ls find md5sum seq sleep sync cd poweroff; do
     ln -s busybox "$WORK/root/bin/$app"
 done
 
-cat > "$WORK/root/init" <<'EOF'
+cat > "$WORK/root/init" <<EOF
 #!/bin/busybox sh
 # Guest init. The TEST PROGRAM mounts the image: its first call is
-# mount("/dev/vda","/mnt","ext2",...). Nothing here mounts before it.
+# mount("/dev/vda","/mnt","$FS",...). Nothing here mounts before it.
 export PATH=/bin
 /bin/busybox mkdir -p /proc /sys /dev /mnt
 /bin/busybox mount -t proc none /proc
 /bin/busybox mount -t sysfs none /sys
 /bin/busybox mount -t devtmpfs devtmpfs /dev
 echo "[X0] up"
-for i in $(/bin/busybox seq 1 50); do [ -e /dev/vdb ] && break; /bin/busybox sleep 0.1; done
+for i in \$(/bin/busybox seq 1 50); do [ -e /dev/vdb ] && break; /bin/busybox sleep 0.1; done
 [ -e /dev/vdb ] || echo "[X0] WARN: /dev/vdb still absent"
+EOF
+
+if [ "$FS" = ramfs ]; then
+cat >> "$WORK/root/init" <<'EOF'
+
+# ramfs is a memory filesystem: there is no seed image to read a before-state
+# from, and a post-program remount would create a NEW empty ramfs, whose
+# listing would only lie. The oracle knows this (strict_image off, no image)
+# and judges ramfs rounds by the call sequence alone.
+echo "[X0] awaiting program mount"
+cd /mnt
+/bin/sysexec 0
+echo "[SXEXIT] $?"
+cd /
+/bin/busybox sync
+echo "[FDONE]"
+/bin/busybox poweroff -f
+/bin/busybox sleep 300
+EOF
+else
+cat >> "$WORK/root/init" <<EOF
 
 # The before-state, read and released so the program finds /mnt free.
-if /bin/busybox mount -t ext2 /dev/vda /mnt 2>/dev/null; then
+if /bin/busybox mount -t $FS /dev/vda /mnt 2>/dev/null; then
   echo "[LS0_START]"; /bin/busybox ls -laR /mnt; echo "[LS0_END]"
   echo "[CT0_START]"; /bin/busybox find /mnt -type f -exec /bin/busybox md5sum {} ';'; echo "[CT0_END]"
   /bin/busybox umount /mnt
@@ -63,7 +85,7 @@ cd /
 # The after-state, from a fresh mount of the disk the program mounted.
 /bin/busybox sync
 /bin/busybox umount /mnt 2>/dev/null
-if /bin/busybox mount -t ext2 /dev/vda /mnt 2>/dev/null; then
+if /bin/busybox mount -t $FS /dev/vda /mnt 2>/dev/null; then
   echo "[LS_START]"; /bin/busybox ls -laR /mnt; echo "[LS_END]"
   echo "[CT_START]"; /bin/busybox find /mnt -type f -exec /bin/busybox md5sum {} ';'; echo "[CT_END]"
   /bin/busybox umount /mnt
@@ -72,6 +94,7 @@ fi
 /bin/busybox poweroff -f
 /bin/busybox sleep 300
 EOF
+fi
 chmod +x "$WORK/root/init"
 
 mkdir -p "$(dirname "$OUT")"

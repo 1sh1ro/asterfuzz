@@ -48,11 +48,19 @@ engine/target/release/asterafl -workdir ~/af-run \
 
 **initramfs**（`-initrd`）由 `tools/build-initramfs.sh` 打包：busybox、静态编译的
 `sysexec`、和一个把挂载留给程序的 init——**程序的第一个调用是
-`mount("/dev/vda","/mnt","ext2",...)`，init 之前不挂载任何东西**。init 在程序前后各拍一次
-文件系统快照（挂载同一个盘），供 L3 判定比较。
+`mount("/dev/vda","/mnt","<文件系统>",...)`，init 之前不挂载任何东西**。init 在程序前后各拍一次
+文件系统快照（挂载同一个盘），供 L3 判定比较。第二个参数选文件系统：
+`bash tools/build-initramfs.sh engine/target/initramfs-exfat.cpio.gz exfat`，产物按文件系统分开。
 
-**种子盘**（`-seedimg`，默认运行目录下的 `seed_ext2.img`）由 `tools/mkseed2.sh` 生成，
-不需要 root。
+**种子盘**（`-seedimg`，默认运行目录下的 `seed_<fs>.img`）按文件系统各建一次：
+
+| `-fs` | 种子盘 | 怎么建 | 路径名 |
+|---|---|---|---|
+| `ext2`（默认） | `seed_ext2.img` | `bash tools/mkseed2.sh ~/af-run/seed_ext2.img`，不需要 root | 小写 |
+| `exfat` | `seed_exfat.img` | `bash tools/build-exfat-seed.sh engine/target/seed_exfat.img`，需要 root 和一个空闲 loop 设备（脚本自动找；或 `ASTERFUZZ_EXFAT_SEED=` 指向现成镜像） | **大写** |
+| `ramfs` | 无 | 内存文件系统，引擎自动铺一块空白占位盘，程序 `mount -t ramfs` 后从空目录开始 | 小写 |
+
+exFAT 的路径名大写不是风格：Asterinas 的 exFAT 驱动按原始大小写算 name hash，而盘上的 hash 覆盖的是大写名，小写条目过不了 hash、目录列表在第一个失败处截断成空（[FINDINGS_LEDGER §3](../docs/FINDINGS_LEDGER.md#3-claimed-but-not-reproduced-here)）。种子、路径池、语料里每个程序的路径变量三处都大写化，缺一处都会让每个调用 ENOENT。
 
 ### 程序怎么执行
 
@@ -77,6 +85,17 @@ init 起 devtmpfs 后调用 `sysexec`，它读 `/dev/vdb` 里的 AFS1 程序，�
 asterafl -workdir ~/af-run -kernel engine/target/asterinas.elf \
     -initrd engine/target/initramfs.cpio.gz -t 7200 -coverage -workers 4
 
+# 测 exFAT：initramfs 和种子盘都要按 exfat 建
+bash tools/build-initramfs.sh engine/target/initramfs-exfat.cpio.gz exfat
+bash tools/build-exfat-seed.sh engine/target/seed_exfat.img
+asterafl -workdir ~/af-run -fs exfat -kernel engine/target/asterinas.elf \
+    -initrd engine/target/initramfs-exfat.cpio.gz -seedimg engine/target/seed_exfat.img -t 600
+
+# 测 ramfs：只要 initramfs，没有种子盘
+bash tools/build-initramfs.sh engine/target/initramfs-ramfs.cpio.gz ramfs
+asterafl -workdir ~/af-run -fs ramfs -kernel engine/target/asterinas.elf \
+    -initrd engine/target/initramfs-ramfs.cpio.gz -t 600
+
 # 固定随机种子，结果可复现
 ... -t 600 -seed 12345
 ```
@@ -86,15 +105,16 @@ asterafl -workdir ~/af-run -kernel engine/target/asterinas.elf \
 
 ## 参数
 
-14 个运行参数。`-kernel` 和 `-initrd` 必填，其余可选。`asterafl --help` 是最权威的列表。
+15 个运行参数。`-kernel` 和 `-initrd` 必填，其余可选。`asterafl --help` 是最权威的列表。
 
 | 参数 | 用途 |
 |---|---|
 | `-kernel FILE` | Asterinas 内核 ELF，由 `tools/build-kernel.sh` 构建。运行必填。 |
-| `-initrd FILE` | initramfs，由 `tools/build-initramfs.sh` 打包。运行必填。 |
+| `-initrd FILE` | initramfs，由 `tools/build-initramfs.sh` 打包，文件系统要与 `-fs` 一致。运行必填。 |
+| `-fs NAME` | 被测文件系统：`ext2`（默认）、`exfat` 或 `ramfs`。决定 mount 的类型、种子盘默认名、路径池和判定面。 |
 | `-t SECONDS` | 整个运行的时间预算，含启动和种子阶段。不写就一直跑。 |
 | `-workdir DIR` | 运行目录，默认当前目录。报告和队列写入其中的 `out/`。 |
-| `-seedimg PATH` | 种子盘，默认运行目录下的 `seed_ext2.img`。 |
+| `-seedimg PATH` | 种子盘，默认运行目录下的 `seed_<fs>.img`。`ramfs` 不需要，引擎自动铺空白占位盘。 |
 | `-seeds DIR` | 程序语料，默认取仓库的 `canary/cases`。 |
 | `-repo DIR` | 仓库目录，提供 `engine/` 下的两张表和 Python bridge，默认为构建时的仓库。 |
 | `-seed N` | 随机种子，默认 0。 |
@@ -116,9 +136,20 @@ asterafl -workdir ~/af-run -kernel engine/target/asterinas.elf \
 
 ## 判定
 
-种子和变异用例达到可判定阶段时，都会经过 [Python bridge](oracle_bridge.py)。
-Bridge 返回带版本的 JSON，未知版本记为 bridge 失败。`distinct_findings` 是唯一
+种子和变异用例达到可判定阶段时，都会经过 [Python bridge](oracle_bridge.py)，
+`-fs` 一并传给它。Bridge 返回带版本的 JSON，未知版本记为 bridge 失败。`distinct_findings` 是唯一
 签名数，包含资源观测与待复核的语义差异。[Oracle 的证据要求](../docs/ORACLE.md)
+
+判定面随 `-fs` 变化，原因是模型是 ext2 的：
+
+| `-fs` | L1 crash/hang | L2 errno 矩阵 | L3 字节事实（content/preserved/metadata/privilege/read-consistency） | L3 模型派生（integrity/inode-accounting） |
+|---|---|---|---|---|
+| `ext2` | 判 | 判 | 判 | 判 |
+| `exfat` | 判 | 关（无 exFAT 模型） | 判 | 关 |
+| `ramfs` | 判 | 关 | 判（无镜像，只有 content/preserved） | 关 |
+
+exFAT 和 ramfs 的运行只有崩溃、挂死和内核自述的前后状态能产生 finding；一个路径全部 ENOENT 的轮次
+不会留下任何可报的东西。要让 exFAT 的轮次有内容，种子盘、路径池和语料三处的路径必须大写（见上面）。
 
 ## Worker 与语料
 

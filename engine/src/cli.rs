@@ -12,10 +12,12 @@ Run options:
                           Required for a run.
   -initrd FILE            Initramfs whose init leaves the mount to the program
                           (tools/build-initramfs.sh). Required for a run.
+  -seedimg FILE           Seed image (default: WORKDIR/seed_<fs>.img; none needed for ramfs)
   -seeds DIR              Program seeds (default: REPO/canary/cases)
-  -seedimg FILE           Seed ext2 image (default: WORKDIR/seed_ext2.img)
-  -repo DIR               AsterFuzz checkout for bundled assets and tools
+  -fs NAME                Filesystem under test: ext2 (default), exfat or ramfs. Sets the
+                          mount type, seed name, path pool and judging surface
   -accel kvm|tcg          QEMU acceleration (default: kvm)
+  -repo DIR               AsterFuzz checkout for bundled assets and tools
   -snapshot               Restore fixture snapshots between executions
   -workers N              Number of workers (default: 1)
   -fixtures DIR           Reuse a prebuilt fixture pool (default: build one)
@@ -39,6 +41,8 @@ pub(crate) struct Options {
     pub fixture: Option<usize>,
     pub toolchain: Option<PathBuf>,
     pub checkcov: Option<PathBuf>,
+    // Filesystem under test. Default `ext2`; ramfs runs without an image.
+    pub fs: String,
     // An empty string enables coverage without filtering function names.
     pub coverage: Option<String>,
     pub accel: String,
@@ -57,6 +61,7 @@ impl Options {
                 .parent().unwrap().to_owned(),
             workers: 1,
             accel: "kvm".into(),
+            fs: "ext2".into(),
             ..Self::default()
         };
         let mut words = args.iter().map(String::as_str).peekable();
@@ -73,6 +78,13 @@ impl Options {
             let bad_number = |_| format!("{key} needs a non-negative integer");
             match key {
                 "-workdir" => options.workdir = cwd.join(value()?),
+                "-fs" => {
+                    let fs = value()?;
+                    if !matches!(fs, "ext2" | "exfat" | "ramfs") {
+                        return Err("-fs expects ext2, exfat or ramfs".into());
+                    }
+                    options.fs = fs.to_string();
+                }
                 "-repo" => options.repo = cwd.join(value()?),
                 "-kernel" => options.kernel = Some(cwd.join(value()?)),
                 "-initrd" => options.initrd = Some(cwd.join(value()?)),

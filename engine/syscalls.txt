@@ -42,7 +42,7 @@
 137	statfs	pb			
 138	fstatfs	ab			
 162	sync				
-165	mount	sssti		MOUNT_FLAGS:9ff	0	/dev/vda;/mnt;ext2	entry
+165	mount	ssstc	0	MOUNT_FLAGS:9ff	0	/dev/vda;/mnt;ext2	entry
 188	setxattr	ppiit		XATTR_FLAGS:3	E
 189	lsetxattr	ppiit		XATTR_FLAGS:3	E
 190	fsetxattr	apiii			
