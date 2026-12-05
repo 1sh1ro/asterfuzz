@@ -258,6 +258,11 @@ pub struct EntrySet {
     pub name: String,
     pub attributes: u16,
     pub first_cluster: u32,
+    /// The logical size reads are bounded by (stream +8). Distinct from
+    /// `data_len`, the allocation size: a poke that grows one without the
+    /// other is the shape the kernel must resolve, and the not-inert gate
+    /// has to see it.
+    pub valid_size: u64,
     pub data_len: u64,
     pub no_fat_chain: bool,
     pub secondary: u8,
@@ -290,6 +295,7 @@ fn entry_set(img: &[u8], l: &Layout, clusters: &[u32], slot: usize) -> Option<En
     }
     let no_fat_chain = st[1] & STREAM_NO_FAT_CHAIN != 0;
     let name_len = st[3] as usize;
+    let valid_size = u64le(st, ST_VALID_LEN_OFF);
     let first = u32le(st, 20);
     let data_len = u64le(st, 24);
     if !(1..=255).contains(&name_len) {
@@ -317,7 +323,7 @@ fn entry_set(img: &[u8], l: &Layout, clusters: &[u32], slot: usize) -> Option<En
     if name.is_empty() || name.contains('/') {
         return None;
     }
-    Some(EntrySet { name, attributes, first_cluster: first, data_len, no_fat_chain, secondary })
+    Some(EntrySet { name, attributes, first_cluster: first, valid_size, data_len, no_fat_chain, secondary })
 }
 
 /// One node of the volume: relative path (root is ""), kind, size.
@@ -329,6 +335,8 @@ pub struct Node {
     /// self-loop) changes what a lookup walks even when the name and size
     /// read the same, so the not-inert gate compares it.
     pub first_cluster: u32,
+    /// The logical size a read is bounded by, compared for the same reason.
+    pub valid_size: u64,
 }
 
 /// What the volume holds: relative path -> node, root included as "".
@@ -336,7 +344,7 @@ pub struct Node {
 /// metadata map havoc aims at, since file data clusters are served back as
 /// bytes and never parsed as structure.
 pub fn walk(img: &[u8], l: &Layout, clusters: Option<&mut Vec<u32>>) -> Option<Vec<(String, Node)>> {
-    let mut out: Vec<(String, Node)> = vec![("".into(), Node { is_dir: true, size: 0, first_cluster: l.root_cluster })];
+    let mut out: Vec<(String, Node)> = vec![("".into(), Node { is_dir: true, size: 0, first_cluster: l.root_cluster, valid_size: 0 })];
     let mut visited: HashSet<(u32, bool)> = HashSet::new();
     let mut dir_clusters: Vec<u32> = Vec::new();
 
@@ -383,7 +391,7 @@ pub fn walk(img: &[u8], l: &Layout, clusters: Option<&mut Vec<u32>>) -> Option<V
                     let is_dir = e.attributes & ATTR_DIRECTORY != 0;
                     out.push((
                         child.clone(),
-                        Node { is_dir, size: if is_dir { 0 } else { e.data_len }, first_cluster: e.first_cluster },
+                        Node { is_dir, size: if is_dir { 0 } else { e.data_len }, first_cluster: e.first_cluster, valid_size: e.valid_size },
                     ));
                     if is_dir && (2..l.cluster_count + 2).contains(&e.first_cluster) {
                         read_dir(
@@ -573,6 +581,7 @@ fn poke_stream(
     offset: usize,
     value: impl FnOnce(&[u8], usize) -> u64,
     prefer: bool,
+    rng: &mut impl Rng,
 ) {
     let candidates: &[(Vec<u32>, usize)] = if prefer && !t.directories.is_empty() {
         &t.directories
@@ -581,7 +590,15 @@ fn poke_stream(
     } else {
         &t.directories
     };
-    let Some((clusters, stream_slot)) = candidates.first() else { return };
+    if candidates.is_empty() {
+        return;
+    }
+    // The target is drawn, not `first()`. The Python original took the first
+    // candidate, which meant every `file-cluster-one` in a pool landed on
+    // the same entry set: three of four fixtures in the first Rust pool
+    // were byte-identical. A pool is worth its four dirty rounds only if
+    // its images differ from each other, not just from the seed.
+    let (clusters, stream_slot) = &candidates[rng.random_range(0..candidates.len())];
     let Some(off) = slot_offset(l, clusters, *stream_slot) else { return };
     let v = value(img, off);
     if offset == ST_FIRST_CLUSTER_OFF {
@@ -601,7 +618,7 @@ pub const BOOT_POKES: [&str; 5] =
     ["boot-signature", "fs-name", "must-be-zero", "num-fats", "volume-length"];
 
 /// Apply one named poke. Unknown names do nothing.
-pub fn poke(img: &mut [u8], name: &str, t: &Targets, l: &Layout) {
+pub fn poke(img: &mut [u8], name: &str, t: &Targets, l: &Layout, rng: &mut impl Rng) {
     match name {
         "boot-signature" => img[BOOT_SIG_OFF] ^= 0xFF,
         "fs-name" => img[FS_NAME_OFF..FS_NAME_OFF + 6].copy_from_slice(b"EXTFAT"),
@@ -627,17 +644,17 @@ pub fn poke(img: &mut [u8], name: &str, t: &Targets, l: &Layout) {
         // A directory entry whose first cluster is 0: clusters 0 and 1 are
         // reserved, and a kernel that walks `first` without a `2 <= first`
         // guard can underflow in its cluster-to-offset arithmetic.
-        "first-cluster-zero" => poke_stream(img, t, l, ST_FIRST_CLUSTER_OFF, |_, _| 0, true),
+        "first-cluster-zero" => poke_stream(img, t, l, ST_FIRST_CLUSTER_OFF, |_, _| 0, true, rng),
         // A regular file's first cluster is 1 (upstream #3803's shape):
         // inode construction accepts it, and the offset arithmetic
         // subtracts the two reserved clusters without a lower bound.
-        "file-cluster-one" => poke_stream(img, t, l, ST_FIRST_CLUSTER_OFF, |_, _| 1, false),
+        "file-cluster-one" => poke_stream(img, t, l, ST_FIRST_CLUSTER_OFF, |_, _| 1, false, rng),
         // A file's valid size grows beyond its allocated chain. `valid_size`
         // bounds reads; `size` (stream +24) is the allocation size.
         "data-length-mismatch" => {
             poke_stream(img, t, l, ST_VALID_LEN_OFF, |img, off| {
                 u64le(img, off + ST_VALID_LEN_OFF) + l.cluster_bytes as u64
-            }, false)
+            }, false, rng)
         }
         _ => {}
     }
@@ -742,12 +759,12 @@ pub fn mutate(base: &[u8], donor: &[u8], rng: &mut impl Rng) -> Vec<u8> {
         if let Some(l) = &l {
             let live = LIVE_POKES[rng.random_range(0..LIVE_POKES.len())];
             let t = live_targets(&img, l);
-            poke(&mut img, live, &t, l);
+            poke(&mut img, live, &t, l, rng);
         } else {
             let boot = BOOT_POKES[rng.random_range(0..BOOT_POKES.len())];
             let t = Targets::default();
             let none = Layout { bps: 512, spc: 1, cluster_bytes: 512, fat_off: 0, fat_len: 0, heap_off: 0, cluster_count: 0, root_cluster: 2, guard: lo };
-            poke(&mut img, boot, &t, &none);
+            poke(&mut img, boot, &t, &none, rng);
         }
         repair_boot_region(&mut img, bps);
     } else if roll < 0.75 {
@@ -787,13 +804,13 @@ pub fn changes_tree(base: &[u8], cand: &[u8]) -> bool {
 /// `fix1..n` perturbed candidates that pass `usable()` and change what a
 /// lookup sees. Deterministic under `base_seed`, so a fixture id names the
 /// same bytes across runs. Returns `(tries, rejected_unmountable,
-/// rejected_inert)` for the startup log.
+/// rejected_inert, rejected_duplicate)` for the startup log.
 pub fn build_fixtures(
     seed: &std::path::Path,
     outdir: &std::path::Path,
     n: usize,
     base_seed: u64,
-) -> Result<(usize, usize, usize), String> {
+) -> Result<(usize, usize, usize, usize), String> {
     let base = std::fs::read(seed).map_err(|e| format!("read {}: {e}", seed.display()))?;
     if Layout::parse(&base).is_none() {
         return Err(format!("{} is not an exFAT volume", seed.display()));
@@ -811,6 +828,12 @@ pub fn build_fixtures(
 
     let mut rng = rand::rngs::StdRng::seed_from_u64(base_seed ^ 0x4558_4641_5400_0001);
     let (mut have, mut tries, mut wrecked, mut inert) = (1usize, 0usize, 0usize, 0usize);
+    // Byte-level dedup against what the pool already holds. The not-inert
+    // gate asks whether a candidate differs from the seed; it does not ask
+    // whether it differs from the fixtures already accepted, and a pool of
+    // four copies of one poke is one fixture wearing four names.
+    let mut taken: Vec<Vec<u8>> = vec![base.clone()];
+    let mut dupes = 0usize;
     while have < n + 1 && tries < n * 40 {
         tries += 1;
         let cand = mutate(&base, &base, &mut rng);
@@ -822,10 +845,15 @@ pub fn build_fixtures(
             inert += 1;
             continue;
         }
+        if taken.iter().any(|t| t == &cand) {
+            dupes += 1;
+            continue;
+        }
+        taken.push(cand.clone());
         std::fs::write(outdir.join(format!("fix{have}.img")), &cand).map_err(|e| e.to_string())?;
         have += 1;
     }
-    Ok((tries, wrecked, inert))
+    Ok((tries, wrecked, inert, dupes))
 }
 
 #[cfg(test)]
@@ -1087,7 +1115,7 @@ mod tests {
         let t = live_targets(&base, &l);
         assert_eq!(t.entries.len(), 1);
         let mut img = base.clone();
-        poke(&mut img, "file-cluster-one", &t, &l);
+        poke(&mut img, "file-cluster-one", &t, &l, &mut rand::rng());
         assert!(usable(&img));
         assert!(changes_tree(&base, &img));
     }
@@ -1107,7 +1135,7 @@ mod tests {
         let t = live_targets(&base, &l);
         assert_eq!(t.root, Some(l.root_cluster));
         let mut img = base.clone();
-        poke(&mut img, "fat-chain", &t, &l);
+        poke(&mut img, "fat-chain", &t, &l, &mut rand::rng());
         let off = l.fat_off * l.bps + l.root_cluster as usize * 4;
         assert_eq!(u32le(&img, off), l.root_cluster);
         // The chain now stops on the repeat instead of hanging.
@@ -1126,6 +1154,47 @@ mod tests {
             }
         }
         assert_eq!(changed, 32);
+    }
+
+    #[test]
+    fn the_pool_holds_no_two_identical_fixtures() {
+        let base = volume();
+        let dir = std::env::temp_dir().join(format!("af-exfat-pool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // One file and one directory to aim at: three live pokes can make
+        // three distinct images, so ask for three (the builder fills what
+        // it can within `n * 40` tries and stops).
+        let (tries, wrecked, inert, dupes) = build_fixtures_path(&base, &dir, 3, 3).unwrap();
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        for i in 0..=3 {
+            let img = std::fs::read(dir.join(format!("fix{i}.img"))).unwrap_or_else(|e| {
+                panic!("fix{i} missing after {tries} tries ({wrecked} wrecked, {inert} inert, {dupes} dupes): {e}")
+            });
+            assert!(!seen.contains(&img), "fix{i} duplicates an earlier fixture");
+            seen.push(img);
+        }
+        // With one file and one directory to aim at, three live pokes and a
+        // drawn target produce repeats; the dedup gate is what rejects them.
+        assert!(dupes > 0, "expected the gate to see duplicates: {tries}/{wrecked}/{inert}/{dupes}");
+        let _ = std::fs::remove_dir_all(&dir);
+        // The test volume has one file and one directory: three live pokes
+        // aim at them, and with a drawn target some candidates repeat, so
+        // dupes being nonzero is the expected outcome, not a failure.
+        let _ = dupes;
+    }
+
+    fn build_fixtures_path(
+        seed: &[u8],
+        outdir: &std::path::Path,
+        n: usize,
+        s: u64,
+    ) -> Result<(usize, usize, usize, usize), String> {
+        let seed_path = outdir.with_extension("seed");
+        std::fs::create_dir_all(&outdir).unwrap();
+        std::fs::write(&seed_path, seed).unwrap();
+        let r = build_fixtures(&seed_path, outdir, n, s);
+        let _ = std::fs::remove_file(&seed_path);
+        r
     }
 
     #[test]

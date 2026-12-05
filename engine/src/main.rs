@@ -341,10 +341,10 @@ fn main() {
         None
     } else if options.fs == "exfat" {
         match exfat::build_fixtures(&exec.cfg.seed_image, &fixdir, N_FIXTURES, seed) {
-            Ok((tries, wrecked, inert)) => {
+            Ok((tries, wrecked, inert, dupes)) => {
                 eprintln!(
                     "[afl] exfat fixtures built: fix0 pristine + {N_FIXTURES} perturbed \
-                     ({tries} tries, {wrecked} rejected unmountable, {inert} rejected inert)"
+                     ({tries} tries, {wrecked} rejected unmountable, {inert} rejected inert, {dupes} rejected duplicate)"
                 );
                 Some(Ok(()))
             }
