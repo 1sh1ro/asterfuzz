@@ -607,6 +607,28 @@ impl SysMutator {
                     let name = tmpl.map(|t| t.name).unwrap_or("");
                     p.syscalls[si].args[ai] = self.path_arg(rng, p, name);
                     return MutationResult::Mutated;
+                } else if want == ArgKind::Int || want == ArgKind::Const
+                    || want == ArgKind::Flags
+                {
+                    // A scalar position points at a *scalar* variable. It
+                    // used to draw from every variable, string ones included,
+                    // and the guest then read the string's bytes as the
+                    // number: measured, `fchownat(..., uid=<var holding
+                    // "/mnt/many/n1/m13">)` set the inode's uid to 4914107,
+                    // which is that path's first four bytes. The oracle
+                    // reported it as a metadata finding -- a harness artifact
+                    // wearing a kernel finding's clothes.
+                    let scalars: Vec<u32> = p
+                        .variables
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, v)| v.vtype != T_STRING)
+                        .map(|(i, _)| i as u32)
+                        .collect();
+                    if scalars.is_empty() {
+                        return MutationResult::Skipped;
+                    }
+                    scalars[rng.random_range(0..scalars.len())]
                 } else {
                     rng.random_range(0..p.variables.len()) as u32
                 };
