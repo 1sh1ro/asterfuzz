@@ -20,6 +20,7 @@
 //! not use -- the executor here does one thing, and does it directly.
 
 mod cli;
+mod exfat;
 mod executor;
 mod image;
 mod input;
@@ -174,6 +175,38 @@ fn main() {
         std::process::exit(if same { 0 } else { 1 });
     }
 
+    // `-lsseed <image>`: print what the exFAT reader sees in a seed image,
+    // one path per line, and exit. The seed builder uses it as its own
+    // check (one parser, one truth), and it is the quick way to see why a
+    // `-fs exfat` run answers ENOENT on every path.
+    if let Some(path) = &options.lsseed {
+        let img = std::fs::read(path).unwrap_or_else(|e| {
+            eprintln!("[afl] FATAL read {}: {e}", path.display());
+            std::process::exit(2);
+        });
+        let Some(l) = exfat::Layout::parse(&img) else {
+            eprintln!("[afl] FATAL {} is not an exFAT volume", path.display());
+            std::process::exit(2);
+        };
+        println!(
+            "exfat: bps={} spc={} cluster_bytes={} root={} checksum_ok={}",
+            l.bps,
+            l.spc,
+            l.cluster_bytes,
+            l.root_cluster,
+            exfat::checksum_ok(&img, &l)
+        );
+        match exfat::walk(&img, &l, None) {
+            Some(tree) => {
+                for (path, node) in &tree[1..] {
+                    println!("{}{}{}", path, if node.is_dir { "/" } else { "" }, if node.is_dir { String::new() } else { format!(" {}", node.size) });
+                }
+            }
+            None => eprintln!("[afl] WARNING: root directory unreadable"),
+        }
+        std::process::exit(0);
+    }
+
     let output_root = options.workdir.join("out");
     if options.workers > 1 && options.worker_id.is_none() {
         std::process::exit(run_scheduler(&args, options.workers, &output_root));
@@ -293,31 +326,45 @@ fn main() {
     // months of measured corrections that a Rust port would get wrong first.
     const P_DIRTY: f64 = 0.25;
     const N_FIXTURES: usize = 4;
-    // Only ext2 has an image dimension: the fixture mutator is ext2-aware
-    // (its pokes speak the ext2 on-disk layout), ramfs mounts empty by
-    // definition, and exFAT has no ext2 mutator to perturb it with. Both
-    // run pristine-only, against the seed image as built.
-    let no_fixbuild = options.fixtures.is_some() || options.fs != "ext2";
+    // ramfs has no image dimension (it mounts empty), so it runs pristine.
+    // ext2 builds its fixtures through `oracle.fixtures` -- the Python
+    // mutator's pokes encode months of measured corrections and are the
+    // one place the Python side still owns. exFAT builds them here, in
+    // Rust (`exfat.rs`): the same shape of pool, one source of truth.
+    let no_fixbuild = options.fixtures.is_some() || options.fs == "ramfs";
     let fixdir = options.fixtures.clone().unwrap_or_else(|| runtime_dir.join("fixtures"));
     // The builder is `oracle.fixtures`, resolved from the repository this
     // crate was built in, not from a hardcoded deployment path. It used to say
     // `asterfuzz.fixtures`, the pre-rename package name, which does not exist
     // here: every run silently continued pristine-only.
-    let built: Option<std::io::Result<std::process::ExitStatus>> = if no_fixbuild {
+    let built: Option<Result<(), String>> = if no_fixbuild {
         None
+    } else if options.fs == "exfat" {
+        match exfat::build_fixtures(&exec.cfg.seed_image, &fixdir, N_FIXTURES, seed) {
+            Ok((tries, wrecked, inert)) => {
+                eprintln!(
+                    "[afl] exfat fixtures built: fix0 pristine + {N_FIXTURES} perturbed \
+                     ({tries} tries, {wrecked} rejected unmountable, {inert} rejected inert)"
+                );
+                Some(Ok(()))
+            }
+            Err(e) => {
+                eprintln!("[afl] WARNING: exfat fixture build failed: {e}");
+                Some(Err(e.to_string()))
+            }
+        }
     } else {
-        Some(
-            Command::new("python3")
-                .args([
-                    "-m", "oracle.fixtures",
-                    exec.cfg.seed_image.display().to_string().as_str(),
-                    fixdir.display().to_string().as_str(),
-                    &N_FIXTURES.to_string(),
-                ])
-                .current_dir(&repo_root)
-                .stdin(Stdio::null())
-                .status(),
-        )
+        let st = Command::new("python3")
+            .args([
+                "-m", "oracle.fixtures",
+                exec.cfg.seed_image.display().to_string().as_str(),
+                fixdir.display().to_string().as_str(),
+                &N_FIXTURES.to_string(),
+            ])
+            .current_dir(&repo_root)
+            .stdin(Stdio::null())
+            .status();
+        Some(st.map(|st| if st.success() { Ok(()) } else { Err(format!("exit {st}")) }).unwrap_or_else(|e| Err(e.to_string())))
     };
     let mut fixtures: Vec<std::path::PathBuf> = match std::fs::read_dir(&fixdir) {
         Ok(rd) => rd
@@ -328,7 +375,7 @@ fn main() {
         Err(_) => Vec::new(),
     };
     fixtures.sort();
-    let fix_build_ok = matches!(&built, Some(Ok(st)) if st.success());
+    let fix_build_ok = matches!(&built, Some(Ok(())));
     if no_fixbuild && !fixtures.is_empty() {
         eprintln!(
             "[afl] image fixtures: {} (pre-minted, builder disabled)",
@@ -345,8 +392,8 @@ fn main() {
         eprintln!("[afl] image fixtures: {} (fix0 pristine, frozen)", fixtures.len());
     } else {
         let why = match &built {
-            Some(Err(e)) => e.to_string(),
-            Some(Ok(st)) => format!("exit {st}"),
+            Some(Err(e)) => e.clone(),
+            Some(Ok(())) => "no fixtures written".to_string(),
             None => "builder disabled".to_string(),
         };
         eprintln!(

@@ -10,7 +10,7 @@ Three things are the same for every filesystem and must not be written twice:
 What is *not* here is everything that makes a filesystem a filesystem: how
 its image is built, where its metadata ends, what names it holds, and whether
 the symbolic model can read it. Each of those lives in its own package --
-`oracle/fs/ext2`, `oracle/fs/exfat` -- and is selected with `--fs`.
+`oracle/fs/ext2` -- and is selected with `--fs`.
 """
 from pathlib import Path
 

@@ -22,6 +22,8 @@ OUT="${1:-$ROOT/engine/target/seed_exfat.img}"
 mkdir -p "$(dirname "$OUT")" && OUT="$(cd "$(dirname "$OUT")" && pwd)/$(basename "$OUT")"
 
 SIZE_MB=8
+# The engine binary that reads the seed back; built by `cargo build --release`.
+ENGINE="${ASTERFUZZ_ENGINE:-$ROOT/engine/target/release/asterafl}"
 
 TREE_DIR="$(mktemp -d /tmp/af-exfat-tree.XXXXXX)"
 STAGE_MNT="$(mktemp -d /tmp/af-exfat-mnt.XXXXXX)"
@@ -75,20 +77,14 @@ PYEOF
 # the tree: the build needs loop devices, and a seed that already parses to
 # the shared tree is byte-identical in meaning to a fresh one.
 check_seed() {
-    python3 - "$ROOT" "$1" <<'PYEOF'
-import sys
-sys.path.insert(0, sys.argv[1])
-from pathlib import Path
-from oracle.fs import get
-drv = get("exfat")
-try:
-    img = Path(sys.argv[2]).read_bytes()
-    paths = drv.image_paths(img)
-except Exception:
-    sys.exit(1)
-want = {"D1", "D1/X", "F1", "TOP"}
-sys.exit(0 if want <= set(paths) else 1)
-PYEOF
+    # The engine's own reader (`asterafl -lsseed`) is the one parser in the
+    # repository now that the Python exFAT driver is gone; the builder uses
+    # it so a seed it accepts is a seed the fuzzer will read the same way.
+    local tree
+    tree="$("$ENGINE" -lsseed "$1" 2>/dev/null)" || return 1
+    printf '%s\n' "$tree" | grep -q '^D1/X ' || return 1
+    printf '%s\n' "$tree" | grep -q '^F1 ' || return 1
+    printf '%s\n' "$tree" | grep -q '^TOP '
 }
 
 if [ -n "${ASTERFUZZ_EXFAT_SEED:-}" ] && [ -f "$ASTERFUZZ_EXFAT_SEED" ]; then
@@ -147,16 +143,9 @@ cp "$IMG" "$OUT"
 rm -f "$IMG"
 trap - EXIT
 
-python3 - "$ROOT" "$OUT" <<'PYEOF'
-import sys
-sys.path.insert(0, sys.argv[1])
-from pathlib import Path
-from oracle.fs import get
-drv = get("exfat")
-paths = drv.image_paths(Path(sys.argv[2]).read_bytes())
-want = {"D1", "D1/X", "F1", "TOP"}
-if not want <= set(paths):
-    raise SystemExit(f"built seed is missing {want - set(paths)}")
-print(f"[af] exfat seed: {len(paths)} paths")
-PYEOF
+# The finished seed, read back by the engine: one parser, one truth.
+"$ENGINE" -lsseed "$OUT" >&2 || {
+    echo "engine could not read the seed it just built" >&2
+    exit 1
+}
 echo "$OUT"

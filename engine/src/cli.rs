@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const HELP: &str = "Usage: asterafl -kernel FILE -initrd FILE [-t SECONDS] [-workdir DIR] [options]
        asterafl -checkcov FILE [-toolchain DIR] [-coverage=SUBSTRING]
+       asterafl -lsseed FILE
 
 Run options:
   -t SECONDS              Wall-clock budget for the whole run, including setup.
@@ -25,6 +26,8 @@ Run options:
   -coverage[=SUBSTRING]   Collect profiles under WORKDIR/mc; optionally filter names
   -toolchain DIR          Rust toolchain root containing matching LLVM tools
   -lkl FILE               Use this LKL shared library for L2 comparison
+  -checkcov FILE          Check an existing coverage profile offline: no VM, no -kernel
+  -lsseed FILE            Print what the exFAT reader sees in a seed image and exit: no VM
 
   --help                  Show this help";
 
@@ -41,6 +44,8 @@ pub(crate) struct Options {
     pub fixture: Option<usize>,
     pub toolchain: Option<PathBuf>,
     pub checkcov: Option<PathBuf>,
+    // `-lsseed`: print an exFAT seed's path tree and exit. Offline, like -checkcov.
+    pub lsseed: Option<PathBuf>,
     // Filesystem under test. Default `ext2`; ramfs runs without an image.
     pub fs: String,
     // An empty string enables coverage without filtering function names.
@@ -94,6 +99,7 @@ impl Options {
                 "-lkl" => options.lkl = Some(cwd.join(value()?)),
                 "-toolchain" => options.toolchain = Some(cwd.join(value()?)),
                 "-checkcov" => options.checkcov = Some(cwd.join(value()?)),
+                "-lsseed" => options.lsseed = Some(cwd.join(value()?)),
                 "-fixture" => options.fixture = Some(value()?.parse().map_err(bad_number)?),
                 "-t" => options.seconds = value()?.parse().map_err(bad_number)?,
                 "-seed" => options.seed = value()?.parse().map_err(bad_number)?,
@@ -128,8 +134,8 @@ impl Options {
             }
         }
         // A run boots a kernel; the pair has to be complete. The offline
-        // `-checkcov` diagnostic boots nothing.
-        if options.checkcov.is_none() {
+        // `-checkcov` and `-lsseed` diagnostics boot nothing.
+        if options.checkcov.is_none() && options.lsseed.is_none() {
             match (options.kernel.is_some(), options.initrd.is_some()) {
                 (true, true) => {}
                 (false, _) => return Err("a run needs -kernel FILE (and -initrd FILE)".into()),

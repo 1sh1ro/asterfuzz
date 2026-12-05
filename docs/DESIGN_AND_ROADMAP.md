@@ -236,7 +236,7 @@ Hydra（*Finding Semantic Bugs in File Systems with an Extensible Fuzzing Framew
 - [ ] **实现 `diff_router.py`（Git Diff 智能靶向模式）**：自动提取 Git 改动符号并生成靶向代码覆盖窗口，动态调整变异维度配比。
 - [ ] **集成 QEMU 内存快照（`savevm/loadvm`）**：跳过固件与内核引导阶段，将单次执行周期压缩至亚秒级。
 - [ ] **融合 `syz` 裸系统调用注入器**：在操作生成器中引入 `syz_raw` 类型，支持在 VFS 序列中交织裸系统调用，穿透 glibc 封装层。
-- [x] **扩展 exFAT 变异支持**（OverlayFS 部分仍未做）：`oracle/fs/exfat/` 已提供引导扇区 poke（校验和重算 + 备份同步）、`live_targets()` 引导的簇链/目录项结构化变异（链自指循环、首簇置零、DataLength 与簇数不符）、FAT/目录/位图区域内的 havoc 与 splice，以及 `usable()` 可挂载闸门。剩余缺口：exFAT 符号模型（`SysReplay`，L2 依赖）与 OverlayFS 跨层交互算子。
+- [x] **扩展 exFAT 变异支持**（OverlayFS 部分仍未做）：exFAT 的读取器、引导扇区 poke（校验和重算 + 备份同步）、`live_targets()` 引导的簇链/目录项结构化变异（链自指循环、首簇置零、DataLength 与簇数不符）、元数据区 havoc 与 splice、`usable()` 可挂载闸门，现在全部在 Rust 引擎 `engine/src/exfat.rs`（原 `oracle/fs/exfat/` 已删除）。剩余缺口：exFAT 符号模型（`SysReplay`，L2 依赖）与 OverlayFS 跨层交互算子。
 - [ ] **补齐关键系统调用入口族**：
   依据源码覆盖统计，`fs/vfs/` 存在三处零覆盖盲区：`inotify.rs`（331 行，0%）、`range_lock.rs`（311 行，3.8%）及 `notify/mod.rs`（138 行，0%）。通过扩充 `inotify_init/add_watch` 与 `fcntl(F_SETLK)` 模板补齐入口，释放约 780 行核心代码的覆盖潜力。
 - [ ] **强化深层复杂路径组合变异**：

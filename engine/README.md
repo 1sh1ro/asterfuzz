@@ -128,7 +128,7 @@ Instrumentation is a build-time choice: `build-kernel.sh` has it on by default,
 
 ## Options
 
-15 run options. `-kernel` and `-initrd` are required, the rest are optional.
+16 run options. `-kernel` and `-initrd` are required, the rest are optional.
 `asterafl --help` is the authoritative list.
 
 | Option | Meaning |
@@ -151,6 +151,7 @@ Instrumentation is a build-time choice: `build-kernel.sh` has it on by default,
 | `-toolchain DIR` | rustup toolchain holding the LLVM tools. Without it, the engine reads the `.toolchain` record next to the kernel. |
 | `-lkl LIB` | Use this LKL shared library for the L2 errno comparison. Without it the built-in model is used. |
 | `-checkcov FILE` | Inspect an existing coverage profile offline. No virtual machine is started and neither required option above is needed. |
+| `-lsseed FILE` | Print a seed image's path tree with the engine's exFAT reader, then exit. No virtual machine. `build-exfat-seed.sh` uses it to accept the seed it just built. |
 
 ## Where the old boot fits in
 
@@ -181,6 +182,16 @@ An exFAT or ramfs run can only produce a finding from a crash, a hang, or a
 before/after state the kernel itself reports; a round whose paths all answer
 ENOENT leaves nothing to report. For an exFAT round to have content, the seed,
 the path pool and the corpus must all be uppercase (see above).
+
+### The image dimension
+
+| `-fs` | Image mutation | Where |
+|---|---|---|
+| `ext2` | 4 fixtures frozen at startup through `oracle.fixtures` (the Python mutator under its `mountable()` gate) | `oracle/fs/ext2/` |
+| `exfat` | 4 fixtures frozen at startup, in Rust: structural pokes (a FAT chain pointing at itself, a first cluster of 0 or 1, a valid size past its chain), havoc inside the metadata map, cluster-aligned splice; gated on `usable()` and on the tree having changed | `engine/src/exfat.rs` |
+| `ramfs` | none (a memory filesystem) | — |
+
+An exFAT round mounts a dirty fixture 25% of the time, like ext2. The Python exFAT driver is gone; `engine/src/exfat.rs` is the repository's one exFAT reader, and its tests carry a real `newfs_exfat` volume's boot-region checksum (`0x4127441f`) so it cannot merely agree with itself.
 
 ### Known divergences
 

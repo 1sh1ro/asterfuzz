@@ -16,17 +16,22 @@ A driver has to answer four questions, and no more:
     old whole-tail behaviour.
 
 `MODEL` says whether `model.tree_from_image` understands the format. It is
-not a promise about the driver: exFAT answers all four and still cannot be
-judged by the ext2 model, so main.py turns `strict_image` off and only L1 and
-the model-free checks speak. That state already existed for damaged images;
-this makes it explicit per filesystem instead of accidental.
+not a promise about the driver: a driver can answer every question and still
+not be judgeable by the ext2 model, in which case main.py turns
+`strict_image` off and only L1 and the model-free checks speak. That state
+already existed for damaged images; this makes it explicit per filesystem
+instead of accidental.
 
 Adding a type is a directory here plus a line in `PROFILES`. The syscall
 vocabulary, the executor, and the oracle do not change.
-"""
-from . import ext2, exfat
 
-PROFILES = {p.NAME: p for p in (ext2, exfat)}
+exFAT is not here any more: the Rust engine carries its own exFAT reader,
+pokes and mountability gate (`engine/src/exfat.rs`), so the Python side no
+longer needs a driver for it. The runner is ext2-only.
+"""
+from . import ext2
+
+PROFILES = {p.NAME: p for p in (ext2,)}
 DEFAULT = "ext2"
 MODEL_FS = frozenset(n for n, p in PROFILES.items() if p.MODEL)
 

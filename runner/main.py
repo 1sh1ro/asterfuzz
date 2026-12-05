@@ -4,7 +4,8 @@ The product path for ext2 is `engine/`. This runner is kept because it is the
 only driver for filesystem types the engine does not handle yet, and because
 it is an independent search policy over the same oracle; see `runner/README.md`.
 
-Dimension A: filesystem image bytes (ext2 by default; --fs picks the type).
+Dimension A: filesystem image bytes (ext2; the runner is ext2-only now that
+the engine carries exFAT itself).
 Dimension B: syscall programs -- a mountable image plus a sequence of raw
     syscalls issued against it, in the shape Hydra fuzzes Asterinas. A
     program is a parsed list of calls with named arguments, not a byte blob,
@@ -56,9 +57,9 @@ export PATH=/bin:/sbin
 /bin/busybox mount -t devtmpfs devtmpfs /dev
 echo "[X0] up"
 # The filesystem under test is named on the kernel command line (AFASTYPE=),
-# default ext2: an exFAT round boots the same ISO with AFASTYPE=exfat and the
-# same sysexec vocabulary. Everything downstream of the mount speaks paths
-# and bytes, so it is type-agnostic by construction.
+# default ext2. Everything downstream of the mount speaks paths and bytes
+# with the same sysexec vocabulary, so the init is type-agnostic by
+# construction; only the mount's type argument changes.
 AFASTYPE=ext2
 for kv in $(/bin/busybox cat /proc/cmdline); do
   case "$kv" in AFASTYPE=*) AFASTYPE=${kv#AFASTYPE=};; esac

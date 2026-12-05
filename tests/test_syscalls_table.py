@@ -71,8 +71,12 @@ def test_the_entry_call_is_in_the_generated_table():
     assert "mount" in rows, "the table has no mount row"
     cols = rows["mount"]
     assert cols[0] == "165", "mount is not syscall 165"
-    assert cols[2] == "sssti", cols[2]
+    # source, target, fstype are STR; flags a TABLE; data a CONST 0 (a
+    # random pointer is EFAULT before the mount code runs).
+    assert cols[2] == "ssstc", cols[2]
+    assert cols[3] == "0", cols[3]
     assert cols[6] == "/dev/vda;/mnt;ext2", cols[6]
+    assert cols[7] == "entry", cols[7]
     assert cols[7] == "entry", cols[7]
 
 

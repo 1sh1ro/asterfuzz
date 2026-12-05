@@ -26,14 +26,14 @@ fixture 上复用 guest。[VM 执行方式](SNAPSHOT.md)
    覆盖新颖性运行。各检查按其证据门控决定是否给出发现。[Bridge](../engine/oracle_bridge.py) ·
    [证据要求](ORACLE.md#轮次证据)
 5. 在引导运行中，引擎按覆盖特征和新发现签名决定是否入队。覆盖率解析可与下一轮
-   guest 执行重叠。[覆盖率与语料](../engine/README.zh-CN.md#覆盖率与判定)
+   guest 执行重叠。[覆盖率与语料](../engine/README.zh-CN.md#判定)
 
 ## 覆盖率
 
 Rust 和 Python 的执行路径都可从 LLVM 插桩过的 Asterinas guest 读取 minicov。
 宿主经 QEMU monitor 导出 profile，再通过 `llvm-profdata` 得到计数。函数入口与
 region 计数各自按桶组成特征。Rust 引擎可用空程序采集基线，把挂载、扫描等固定
-步骤的覆盖率计入已见集合。[配置与字段](../engine/README.zh-CN.md#覆盖率与判定)
+步骤的覆盖率计入已见集合。[配置与字段](../engine/README.zh-CN.md#判定)
 
 ## 文件系统类型
 

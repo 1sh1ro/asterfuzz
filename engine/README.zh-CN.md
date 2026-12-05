@@ -105,7 +105,7 @@ asterafl -workdir ~/af-run -fs ramfs -kernel engine/target/asterinas.elf \
 
 ## 参数
 
-15 个运行参数。`-kernel` 和 `-initrd` 必填，其余可选。`asterafl --help` 是最权威的列表。
+16 个运行参数。`-kernel` 和 `-initrd` 必填，其余可选。`asterafl --help` 是最权威的列表。
 
 | 参数 | 用途 |
 |---|---|
@@ -127,6 +127,7 @@ asterafl -workdir ~/af-run -fs ramfs -kernel engine/target/asterinas.elf \
 | `-toolchain DIR` | 覆盖率工具所在的 rustup 工具链。不写则读内核旁边的 `.toolchain` 记录。 |
 | `-lkl LIB` | 用这个 LKL 共享库做 L2 errno 比对。不写则用内置模型。 |
 | `-checkcov FILE` | 离线检查一个已有的覆盖率 profile，不启动虚拟机，不需要上面两个必填项。 |
+| `-lsseed FILE` | 用引擎的 exFAT 读取器打印种子盘里的路径树，然后退出。不启动虚拟机。`build-exfat-seed.sh` 用它验收自己产出的盘。 |
 
 ## 与旧版启动方式的关系
 
@@ -150,6 +151,16 @@ asterafl -workdir ~/af-run -fs ramfs -kernel engine/target/asterinas.elf \
 
 exFAT 和 ramfs 的运行只有崩溃、挂死和内核自述的前后状态能产生 finding；一个路径全部 ENOENT 的轮次
 不会留下任何可报的东西。要让 exFAT 的轮次有内容，种子盘、路径池和语料三处的路径必须大写（见上面）。
+
+### 镜像维度
+
+| `-fs` | 镜像变异 | 在哪 |
+|---|---|---|
+| `ext2` | 启动时经 `oracle.fixtures` 冻结 4 个 fixture（Python 变异器，`mountable()` 门） | `oracle/fs/ext2/` |
+| `exfat` | 启动时在 Rust 里冻结 4 个 fixture：结构化 poke（FAT 链自指、首簇置 0/1、valid size 超出簇链）、元数据区 havoc、簇对齐 splice；`usable()` 可挂载门 + 树变化门 | `engine/src/exfat.rs` |
+| `ramfs` | 无（内存盘） | — |
+
+exFAT 的每轮以 25% 概率挂脏 fixture，和 ext2 一样。Python 侧的 exFAT 驱动已删除，`engine/src/exfat.rs` 是仓库里唯一的 exFAT 解析器；它的测试带着一个真实 `newfs_exfat` 卷的引导区校验和向量（`0x4127441f`），所以它不可能只和自己达成一致。
 
 ## Worker 与语料
 

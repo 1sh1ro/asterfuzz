@@ -678,7 +678,11 @@ _add(_sc("mount", [ArgSpec("source", "STR"),
                    ArgSpec("target", "STR"),
                    ArgSpec("fstype", "STR"),
                    ArgSpec("flags", "TABLE", table="MOUNT_FLAGS"),
-                   ArgSpec("data", "INT")],
+                   # NULL: a random pointer here is EFAULT before the mount
+                   # code runs (ramfs strndup_user's it), so the call reaches
+                   # nothing. The kernel's data parameter is only read for
+                   # filesystems with mount options, which none under test has.
+                   ArgSpec("data", "CONST", value=0)],
          nr=165, entry=True,
          strs=[["/dev/vda"], ["/mnt"], ["ext2"]]))
 
