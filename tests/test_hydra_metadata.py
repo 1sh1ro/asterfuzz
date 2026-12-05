@@ -147,6 +147,81 @@ def test_afl_havoc_interesting_values_land_as_bytes():
         assert v & 0xFFFF in seen16
 
 
+
+def test_interesting_segments_skips_constant_byte_chunks():
+    """The heatmap's rule: a 64-byte chunk of one repeated byte is not
+    worth aiming at, anything else is."""
+    buf = bytearray(b"\x00" * 128) + bytearray(b"\xff" * 64)
+    buf += bytearray(range(64))
+    runs = base.interesting_segments(buf)
+    covered = {i for off, length in runs for i in range(off, off + length)}
+    # The all-zero and all-ones chunks are out.
+    assert not (covered & set(range(128)))
+    assert not (covered & set(range(128, 192)))
+    # The chunk with 64 distinct bytes is in.
+    assert covered & set(range(192, 256))
+    assert sum(length for _, length in runs) == len(covered)
+
+
+def test_interesting_segments_of_a_constant_buffer_is_empty():
+    assert base.interesting_segments(b"\x00" * 4096) == []
+
+
+def test_aimed_havoc_only_touches_the_runs_it_is_given():
+    rng = random.Random(3)
+    buf = bytearray(b"\x00" * 128) + bytearray(range(64))
+    runs = base.interesting_segments(buf)
+    assert runs
+    before = bytes(buf)
+    base.afl_havoc_aimed(buf, rng, runs)
+    assert len(buf) == len(before)
+    changed = {i for i in range(len(buf)) if buf[i] != before[i]}
+    covered = {i for off, length in runs for i in range(off, off + length)}
+    assert changed <= covered, sorted(changed - covered)[:5]
+
+
+def test_aimed_havoc_leaves_a_constant_buffer_alone_but_still_aims():
+    """With no interesting runs there is nothing to aim at; the aimed
+    variant must not corrupt anything."""
+    rng = random.Random(4)
+    buf = bytearray(b"\x00" * 256)
+    before = bytes(buf)
+    base.afl_havoc_aimed(buf, rng, [])
+    assert bytes(buf) == before
+
+
+def test_aimed_havoc_reaches_more_live_structure_than_an_unaimed_one():
+    """The point of the heatmap: an unaimed stack spends its operators on
+    the filler, so it touches far fewer structures the kernel parses."""
+    img, _, _ = _image_with_indirect()
+    ext = hydra.metadata_extents(img)
+    meta = hydra.compress(img, ext)
+    runs = base.interesting_segments(meta)
+    assert runs
+
+    def structures_touched(apply):
+        rng = random.Random(5)
+        touched = set()
+        for _ in range(200):
+            buf = bytearray(meta)
+            apply(buf, rng)
+            # The comparison is in the compressed buffer's coordinates: a
+            # change at buffer offset `i` is what the operator aimed at.
+            for off, length in runs:
+                for i in range(off, off + length):
+                    if buf[i] != meta[i]:
+                        touched.add((off, i))
+        return len(touched)
+
+    def unaimed(buf, rng):
+        base.afl_havoc(buf, rng)
+
+    def aimed(buf, rng):
+        base.afl_havoc_aimed(buf, rng, runs)
+
+    assert structures_touched(aimed) > structures_touched(unaimed)
+
+
 def test_mutator_changes_only_bytes_inside_the_extent_table():
     img, _, _ = _image_with_indirect()
     mut = make_image_mutator(img)

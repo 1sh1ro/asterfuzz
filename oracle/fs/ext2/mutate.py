@@ -36,9 +36,59 @@ syzkaller runs before spending a boot; the harness has no separate fsck
 pass, so parse() is what stands in for it.
 """
 from ... import ext2fmt
-from ..base import afl_havoc, havoc
+from ..base import (afl_havoc, afl_havoc_aimed, havoc, interesting_segments)
 from . import hydra
 
+
+
+def _repair_root(out, base):
+    """Put back what the mount needs to reach the root.
+
+    The mount gate (`mountable` below) needs three things, and an aimed
+    operator lands on all three far more often than an unaimed one does:
+
+    * every group's inode-table pointer, because the parser gives up on a
+      group whose pointer reads zero (`ext2fmt.py:110-112`), and a group
+      that will not parse means no inode at all, so the root cannot be
+      found;
+    * the root inode's file type, which has to say directory;
+    * the root inode's first block pointer, which has to be a block that
+      exists.
+
+    Unaimed havoc almost never hit them by accident; aimed havoc hits them
+    often, and each hit costs the round its verdict -- the boot is spent on
+    an image that does not mount. All of them are restored from `base`, the
+    parent, so the repair re-establishes what the guest needs without
+    restoring anything else.
+    """
+    L = ext2fmt.parse(out)
+    base_L = ext2fmt.parse(base)
+    if L is None or base_L is None:
+        return
+    # The group descriptors: block bitmap, inode bitmap, inode table.
+    for g, grp in enumerate(base_L.groups):
+        if g >= len(L.groups):
+            break
+        o = L.gd_off + g * L.desc_size
+        if o + L.desc_size > len(out):
+            break
+        bo = base_L.gd_off + g * base_L.desc_size
+        out[o:o + 12] = base[bo:bo + 12]
+    L = ext2fmt.parse(out)
+    if L is None:
+        return
+    off = L.inode_off(2)
+    base_off = base_L.inode_off(2)
+    if off is None or base_off is None:
+        return
+    # p_mode: the file type lives in its high nibble.
+    mode = ext2fmt.u16(out, off + ext2fmt.I_MODE)
+    base_mode = ext2fmt.u16(base, base_off + ext2fmt.I_MODE)
+    out[off + ext2fmt.I_MODE:off + ext2fmt.I_MODE + 2] = \
+        (base_mode & 0xF000 | (mode & 0x0FFF)).to_bytes(2, "little")
+    # The first block pointer: slot 0 of i_block, which starts at I_BLOCK.
+    out[off + ext2fmt.I_BLOCK:off + ext2fmt.I_BLOCK + 4] = \
+        base[base_off + ext2fmt.I_BLOCK:base_off + ext2fmt.I_BLOCK + 4]
 
 class _ExtentCache:
     """Extent tables by image identity, as upstream's fsfuzzer object holds
@@ -102,13 +152,33 @@ def make_image_mutator(seed_image):
             if dext == extents:
                 cut = rng.randrange(1, len(meta)) if len(meta) > 1 else 0
                 meta[cut:] = hydra.compress(donor, dext)[cut:]
-        afl_havoc(meta, rng)
+        # Aim the operators at the bytes the kernel parses as structure.
+        # The compressed metadata buffer is 97.4% filler on the 8 MiB seed
+        # (free inode slots, bitmap tails, directory padding), so an
+        # unaimed stack spends most of its operators on bytes no mount,
+        # lookup or readdir ever reads.
+        runs = interesting_segments(meta)
+        if runs:
+            afl_havoc_aimed(meta, rng, runs)
+        else:
+            afl_havoc(meta, rng)
         out = bytearray(hydra.decompress(base, bytes(meta), extents))
         hydra.fix_checksum(out)
+        # Aimed operators land on live structure, which includes the two
+        # fields the mount gate checks: the root inode's type and its first
+        # block pointer. Unaimed havoc almost never hit them by accident;
+        # aimed havoc hits them often, and each hit costs the round its
+        # verdict. Put them back, the way the exFAT mutator repairs the
+        # boot region after a poke.
+        _repair_root(out, base)
         if bytes(out) == base:
-            afl_havoc(meta, rng)
+            if runs:
+                afl_havoc_aimed(meta, rng, runs)
+            else:
+                afl_havoc(meta, rng)
             out = bytearray(hydra.decompress(base, bytes(meta), extents))
             hydra.fix_checksum(out)
+            _repair_root(out, base)
         if bytes(out) == base:
             out[extents[0][0]] ^= 0xFF
         return bytes(out)
