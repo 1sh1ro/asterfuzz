@@ -515,7 +515,6 @@ fn main() {
         // `openat("d1/a_rw")` -> ENOENT, `openat("/mnt/d1/a_rw")` -> 3).
         // Every filesystem gets the prefix for that reason, not just exFAT.
         .with_path_prefix("/mnt");
-        .with_path_prefix(if options.fs == "exfat" { "/mnt" } else { "" });
 
     // The queue of inputs the run kept. This used to be libAFL's `StdState` +
     // `InMemoryCorpus`; with the plugin feedback gone there is nothing for the
@@ -548,13 +547,6 @@ fn main() {
                         v.value = v.value.iter().map(|&b| b.to_ascii_uppercase()).collect();
                     }
                 }
-                // Path arguments get the mount point, the way the mutator
-                // does for the calls it builds. Only variables a *path*
-                // position names are touched: the same program carries
-                // xattr names and the filesystem type as strings, and
-                // prefixing those was the first attempt's bug (an xattr
-                // called "/MNT/USER.FOO" is EINVAL, not a name).
-                s.prog = mutator.prefix_seed_paths(s.prog.clone());
             }
             // Path arguments get the mount point, the way the mutator does
             // for the calls it builds. Every filesystem needs it: the init
