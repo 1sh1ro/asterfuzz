@@ -45,9 +45,15 @@ ONE_OF_TABLES = EXCLUSIVE_TABLES | {"MKNOD_MODE"}
 # The descriptor kinds keep separate characters: a `read(fd, ...)` inserted
 # with a random integer is rejected in argument validation and reaches no
 # filesystem code.
-KIND = {"CONST": "c", "PATH": "p", "PATH_NEW": "p", "TABLE": "t",
+KIND = {"CONST": "c", "PATH": "p", "PATH_NEW": "p", "PATH_EXIST": "p",
+        "TABLE": "t",
         "MODE": "i", "INT": "i", "LEN": "i", "STATXBUF": "b", "TIMES": "b",
-        "XATTR_NAME": "p", "XATTR_VALUE": "b", "DIRFD": "D", "BUF": "b",
+        # An xattr *name* is not a path: it is one of `user.*`/`system.*`,
+        # never a name in the image, and drawing it from the path pool made
+        # `setxattr(f, "d1/a_rw", ...)` -- a name no kernel accepts -- while
+        # costing the call its real name argument. `s` is the string kind
+        # the xattr templates carry their candidates in.
+        "XATTR_NAME": "s", "XATTR_VALUE": "b", "DIRFD": "D", "BUF": "b",
         "FD_FILE": "f", "FD_DIR": "d", "FD_ANY": "a",
         "FLAGS": "t", "STR": "s"}
 

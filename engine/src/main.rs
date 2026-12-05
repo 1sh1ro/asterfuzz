@@ -502,7 +502,13 @@ fn main() {
     if options.fs == "exfat" {
         eprintln!("[afl] image dimension: derives from the seed at P_DIRTY, kept images join the pool");
     }
-    let mut mutator = SysMutator::new(table, 48, pool, kb);
+    let mut mutator = SysMutator::new(table, 48, pool, kb)
+        // Relative-path resolution is broken on exFAT (measured: from /mnt,
+        // `openat("D1/A_RW")` answers ENOENT and `openat("/mnt/D1/A_RW")`
+        // opens the file), so a corpus written with relative paths reaches
+        // nothing there. The mount point is what the engine's own entry call
+        // uses.
+        .with_path_prefix(if options.fs == "exfat" { "/mnt" } else { "" });
 
     // The queue of inputs the run kept. This used to be libAFL's `StdState` +
     // `InMemoryCorpus`; with the plugin feedback gone there is nothing for the
@@ -535,6 +541,13 @@ fn main() {
                         v.value = v.value.iter().map(|&b| b.to_ascii_uppercase()).collect();
                     }
                 }
+                // Path arguments get the mount point, the way the mutator
+                // does for the calls it builds. Only variables a *path*
+                // position names are touched: the same program carries
+                // xattr names and the filesystem type as strings, and
+                // prefixing those was the first attempt's bug (an xattr
+                // called "/MNT/USER.FOO" is EINVAL, not a name).
+                s.prog = mutator.prefix_seed_paths(s.prog.clone());
             }
             if mutator.ensure_entry(&mut rng, &mut s.prog) {
                 prefixed += 1;
@@ -842,6 +855,30 @@ fn run_round(
         .unwrap_or_else(|| fixture_image.clone());
     exec.stage_image(&stage_src)
         .map_err(|e| format!("cannot stage {}: {e}", stage_src.display()))?;
+    // The tree the model replays against, read from the image this round
+    // staged. Only exFAT asks for it: ext2's bridge still parses the image
+    // itself (its reader lives in Python), and ramfs mounts nothing.
+    // Written before the boot so the bridge has it when the round is judged.
+    if exec.cfg.fs == "exfat" {
+        let tree_path = exec
+            .cfg
+            .target_image
+            .parent()
+            .map(|d| d.join("fs_tree.json"))
+            .unwrap_or_else(|| std::path::PathBuf::from("fs_tree.json"));
+        match exfat::dump_tree_json(&stage_src, &tree_path) {
+            Ok(()) => oracle.set_fs_tree(Some(tree_path)),
+            Err(e) => {
+                // No tree means no model for this round, which the bridge
+                // already handles; the round is still judged by L1 and the
+                // byte-fact oracles.
+                eprintln!("[afl] WARN: exFAT tree for this round: {e}");
+                oracle.set_fs_tree(None);
+            }
+        }
+    } else {
+        oracle.set_fs_tree(None);
+    }
     oracle.set_post_image(Some(exec.cfg.target_image.clone()));
     let res = exec.run(input);
     if let Some(job) = lkl_job {

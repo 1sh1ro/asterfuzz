@@ -60,7 +60,12 @@ from .checks.l3_preserved import preserved_lost as _preserved_raw
 from .checks.l1_crash import CrashOracle          # noqa: E402
 from .checks.l2_errno import find_divergence      # noqa: E402
 
-SX_RE = re.compile(r"\[SX\s+(\d+)\]\s+(\w+)\s+r=(-?\d+)\s+e=(-?\d+)"
+# The name is `\S+?` and not `\w+`: sysexec prints a bare `?` for a call it
+# has no name for, and `mount` is one of them (the guest executes it fine,
+# the name table just does not list 165). Requiring a word character dropped
+# the whole line, which made the mount call look absent -- and a bridge that
+# cannot see the mount cannot tell that the filesystem was never mounted.
+SX_RE = re.compile(r"\[SX\s+(\d+)\]\s+(\S+?)\s+r=(-?\d+)\s+e=(-?\d+)"
                    r"(?:\s+md5=([0-9a-f]{32}))?")
 
 

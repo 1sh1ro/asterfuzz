@@ -25,19 +25,33 @@ instead of accidental.
 Adding a type is a directory here plus a line in `PROFILES`. The syscall
 vocabulary, the executor, and the oracle do not change.
 
-exFAT is not here any more: the Rust engine carries its own exFAT reader,
-pokes and mountability gate (`engine/src/exfat.rs`), so the Python side no
-longer needs a driver for it. The runner is ext2-only.
+exFAT is here for one thing only: the *model's* view of it. Its on-disk
+reader, pokes and mountability gate live in the Rust engine
+(`engine/src/exfat.rs`), so this profile has no parser and no image mutator
+-- `tree()` is absent and the model builds its tree from the JSON the
+engine dumps. The runner, which does its own seeds and mutation, is
+ext2-only.
 """
-from . import ext2
+from . import exfat, ext2
 
-PROFILES = {p.NAME: p for p in (ext2,)}
+PROFILES = {p.NAME: p for p in (ext2, exfat)}
 DEFAULT = "ext2"
 MODEL_FS = frozenset(n for n, p in PROFILES.items() if p.MODEL)
 
 
 def names() -> list:
     return sorted(PROFILES)
+
+def runnable() -> list:
+    """The profiles a *runner* can drive: one that builds its own seed.
+
+    exFAT's profile exists for the model, not for a search: the engine owns
+    its seed builder and mutator, so `python -m runner.main --fs exfat`
+    would fail on `.make_seed` a few lines in. Listing it in `--help` and
+    then dying is worse than not listing it.
+    """
+    return sorted(n for n, p in PROFILES.items()
+                  if hasattr(p, "make_seed") and hasattr(p, "make_image_mutator"))
 
 
 def get(name: str):

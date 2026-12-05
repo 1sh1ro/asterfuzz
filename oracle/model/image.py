@@ -1,4 +1,11 @@
-"""Reading an ext2 image into the model's Tree, and argument adaptation."""
+"""Reading an image into the model's Tree, and argument adaptation.
+
+Two sources: ext2 is parsed here (`ext2fmt` is the one ext2 reader in the
+repository); exFAT comes from the engine as JSON, because the engine owns
+the only exFAT parser (`engine/src/exfat.rs`).
+"""
+
+import json
 
 from .. import ext2fmt
 from .paths import canon
@@ -111,5 +118,52 @@ def tree_from_image(img, max_nodes=4000, max_depth=12):
     add(2, "", 0)
     if root["mode"] == 0o644:      # root inode unreadable; keep a sane default
         root.update(mode=0o755, nlink=2)
+    return t
+
+
+def tree_from_engine_json(path, name_key=None):
+    """Build a Tree from the engine's `dump_tree_json` output.
+
+    `name_key` is the filesystem's name-comparison form (`str.upper` for
+    exFAT, which stores names uppercased). Without it a lowercase path in a
+    program is ENOENT here while the guest, whose lookup upcases, finds it
+    -- and every such miss becomes a phantom finding.
+
+    Returns None when the file is missing or malformed, which the caller
+    treats as "no model for this round" (the same contract as
+    `tree_from_image` returning None).
+    """
+    try:
+        with open(path, "r") as f:
+            blob = json.load(f)
+    except (OSError, ValueError):
+        return None
+    nodes = blob.get("nodes")
+    if not isinstance(nodes, list):
+        return None
+    t = Tree()
+    t.nodes[""] = Tree._node("dir", mode=0o777, nlink=2)
+    key = name_key or (lambda n: n)
+    for rec in nodes:
+        if not isinstance(rec, dict):
+            continue
+        raw = rec.get("path")
+        if not raw:
+            continue
+        parts = [key(p) for p in raw.split("/")]
+        path = canon("/".join(parts))
+        typ = "dir" if rec.get("type") == "dir" else "file"
+        size = int(rec.get("size") or 0)
+        # exFAT has no mode, owner or group: every node is 0777/0/0, so a
+        # permission check can never disagree with the guest about exFAT.
+        t.nodes[path] = Tree._node(
+            typ, size=size, mode=0o777 if typ != "dir" else 0o777,
+            uid=0, gid=0, nlink=2 if typ == "dir" else 1)
+        # Parent directories exist implicitly in the dump when a directory
+        # is empty; walk() lists every directory, so this is a safety net
+        # for a hand-edited dump rather than the normal path.
+        parent = path.rsplit("/", 1)[0] if "/" in path else ""
+        if parent not in t.nodes:
+            t.nodes[parent] = Tree._node("dir", mode=0o777, nlink=2)
     return t
 

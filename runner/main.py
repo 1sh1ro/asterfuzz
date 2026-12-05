@@ -316,7 +316,7 @@ def main():
     ap.add_argument("--no-cov", action="store_true",
                     help="run blind: skip the minicov dump even if "
                          "ASTERFUZZ_MINICOV is set")
-    ap.add_argument("--fs", choices=fs_mod.names(),
+    ap.add_argument("--fs", choices=fs_mod.runnable(),
                     default=os.environ.get("ASTERFUZZ_FS", fs_mod.DEFAULT),
                     help="filesystem under test (default: ext2). The image "
                          "dimension, the seed fixture, and AFASTYPE on the "

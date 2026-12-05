@@ -17,7 +17,7 @@ from ..tree import Fd, Tree
 class _BaseOps:
     """The state every handler runs against."""
 
-    def __init__(self, prog, base: "Tree | None" = None):
+    def __init__(self, prog, base: "Tree | None" = None, caps=None):
         # The replay writes a call's return value into the variable the call
         # records it in, so it needs a program it may change. The caller's
         # program is not that program: the bridge and the Python runner both
@@ -52,11 +52,42 @@ class _BaseOps:
         self.gids = (0, 0, 0)
         self.uid = 0
         self.notes: list[str] = []
+        # The mount point the program mounted at, from the mount call. The
+        # tree is keyed relative to it, so `_abs` strips the prefix.
+        self.mount_point: str = ""
+        # MS_RDONLY on the mount: a write answers EROFS.
+        self.read_only: bool = False
+        # What this filesystem can represent. A handler that assumes a
+        # symlink, a mode bit or an xattr on a volume that has none predicts
+        # success where the guest answers EINVAL -- every such program would
+        # be a phantom finding. The default is ext2's full set.
+        from oracle import caps as _caps
+        self.caps = _caps.EXT2 if caps is None else caps
         # The two-state (memory vs disk) view a power cut is judged against.
         # It starts as a copy of the base tree: before the program runs, the
         # disk and memory agree. See CrashState for what is and is not
         # modelled.
         self.crash = CrashState(self.t)
+    def _write_errno(self) -> int:
+        """EROFS when the volume was mounted read-only, else 0."""
+        from oracle.model.errors import E_ROFS
+        return E_ROFS if self.read_only else 0
+
+    def _no_cap(self, bit: int, errno: int | None = None) -> int:
+        """The errno to answer when this filesystem cannot do the operation.
+
+        0 when it can. The errno is the guest's own, measured: exFAT
+        answers EINVAL for a symlink, a FIFO and a hard link, but
+        EOPNOTSUPP for an extended attribute -- a known thing the volume
+        declines to store rather than an operation it cannot represent --
+        which is why the caller names the errno instead of this function
+        picking one.
+        """
+        from oracle.model.errors import E_INVAL
+        if self.caps & bit:
+            return 0
+        return E_INVAL if errno is None else errno
+
     def _alloc_fd(self, var_index: int | None, fd: Fd,
                   num: int | None = None) -> None:
         """Record a descriptor under the kernel's number.
@@ -267,7 +298,14 @@ class _BaseOps:
         if path.startswith("/"):
             # An absolute path is resolved from the mount root and the dirfd
             # is never consulted -- not even for validity.
-            return join(base="", path=path)
+            p = join(base="", path=path)
+            # The tree is keyed relative to the mount point, so `/mnt/d1/x`
+            # and `d1/x` name the same node. Without this the absolute form
+            # became `mnt/d1/x`, which the tree never has, and the model
+            # answered ENOENT where the guest opened the file -- measured on
+            # exFAT, whose corpus has to name absolute paths (relative
+            # resolution answers ENOENT there, a kernel bug of its own).
+            return self._strip_mount(p)
         base, err = self._dirfd_path(dirfd_arg)
         if err:
             raise _FdFault(err)
@@ -361,13 +399,27 @@ class _BaseOps:
             # The target replaces the components that were pending.
             pending = tparts + pending
         return E_OK
+    def _strip_mount(self, p: str) -> str:
+        """Drop the mount point from a canonical path.
+
+        The tree is keyed relative to the mount point, so `/mnt/d1/x` and
+        `d1/x` name the same node. Every entry point that canonicalises a
+        path has to run through here: the `*at` form (`_abs`) and the plain
+        form (`_path_of`) both did, or the model answered ENOENT for one
+        spelling and found the file for the other.
+        """
+        mp = self.mount_point
+        if mp and (p == mp or p.startswith(mp + "/")):
+            return p[len(mp):].lstrip("/")
+        return p
+
     def _path_of(self, arg) -> str:
         """The path a non-`*at` syscall names, as an absolute tree key."""
         path = self._str(arg)
         err = self._empty_path_errno(path)
         if err:
             raise _FdFault(err)
-        return canon(path)
+        return self._strip_mount(canon(path))
     def _parent(self, path, check_perm=True):
         """(errno, parent node) for creating/removing an entry at `path`.
 
@@ -414,7 +466,16 @@ class _BaseOps:
         through here rather than through `perms.can` directly: the group
         class is consulted when the caller is not the owner but is in the
         file's group.
+
+        A filesystem without mode bits (exFAT) allows everything: there is
+        nothing to check, and the guest's kernel agrees -- measured, an
+        unprivileged `unlinkat` of another user's file on an exFAT volume
+        succeeds. This is the single entry point for the check, so one gate
+        here covers every handler that asks.
         """
+        from oracle import caps as C
+        if not self.caps & C.PERMS:
+            return True
         return can(self.uid, node, bit, self.egid)
     def _searchable(self, p) -> int:
         """EACCES if any directory on the way to `p` cannot be searched.

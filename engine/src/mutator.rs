@@ -33,6 +33,16 @@ pub enum MutClass {
     Argument,
 }
 pub struct SysMutator {
+    /// A prefix every `ArgKind::Path` value gets, `""` for none.
+    ///
+    /// exFAT resolves relative paths against cwd incorrectly (measured:
+    /// `openat("D1/A_RW")` from /mnt answers ENOENT while
+    /// `openat("/mnt/D1/A_RW")` opens the file), so a corpus written with
+    /// relative paths reaches nothing on that filesystem. Prefixing here
+    /// covers both the pool values and the invented names, and leaves the
+    /// strings a syscall takes (xattr names, the mount type) alone -- those
+    /// are `ArgKind::Str`, not `ArgKind::Path`.
+    path_prefix: String,
     table: SysTable,
     inserts: Vec<usize>,
     /// Paths that really exist in the frozen seed image, partitioned by type.
@@ -58,12 +68,19 @@ pub struct SysMutator {
 }
 
 impl SysMutator {
+    /// Set the prefix `ArgKind::Path` values carry. `""` disables it.
+    pub fn with_path_prefix(mut self, prefix: &str) -> Self {
+        self.path_prefix = prefix.to_string();
+        self
+    }
+
     pub fn new(table: SysTable, max_ops: usize, pool: Option<PathPool>, kb: OpKb) -> Self {
         let inserts = table.path_touching();
         SysMutator {
             table,
             inserts,
             pool,
+            path_prefix: String::new(),
             p_structural: 0.5,
             max_ops,
             kb,
@@ -128,7 +145,7 @@ impl SysMutator {
         for _ in 0..8 {
             name.push(ALPHA[rng.random_range(0..ALPHA.len())] as char);
         }
-        Arg::var(intern(p, &format!("{}/{}", dir.path, name)))
+        self.intern_path(p, &format!("{}/{}", dir.path, name))
     }
 
 
@@ -247,12 +264,65 @@ impl SysMutator {
         match want_for(name, rng) {
             Want::Fresh => self.fresh_path(rng, p),
             want => match pool.pick(want, rng) {
-                Some(o) => Arg::var(intern(p, &o.path)),
+                Some(o) => self.intern_path(p, &o.path),
                 None => pick_ref(rng, p),
             },
         }
     }
 
+    /// Intern a path with the filesystem's prefix, when it has one.
+    ///
+    /// A path already carrying the prefix is left alone: the pool and the
+    /// corpus agree on the prefixed form, so interning twice would name
+    /// `/mnt/mnt/d1` -- a path the guest answers ENOENT for, which is how
+    /// the first attempt at this produced a finding on every program.
+    fn intern_path(&self, p: &mut Prog, path: &str) -> Arg {
+        if self.path_prefix.is_empty() {
+            return Arg::var(intern(p, path));
+        }
+        let prefixed = format!("{}/{}", self.path_prefix.trim_end_matches('/'), path);
+        Arg::var(intern(p, &prefixed))
+    }
+
+
+    /// Give every path-typed argument of a loaded program the prefix.
+    ///
+    /// A program from the corpus names `d1/a_rw`; on a filesystem whose
+    /// relative resolution does not work (exFAT, measured) the call has to
+    /// name `/mnt/d1/a_rw`. The *positions* come from the table, so an
+    /// xattr name or the mount type in the same program is left alone.
+    pub fn prefix_seed_paths(&self, mut prog: Prog) -> Prog {
+        if self.path_prefix.is_empty() {
+            return prog;
+        }
+        for sc in prog.syscalls.iter_mut() {
+            let Some(t) = self.table.get(sc.nr) else { continue };
+            for (ai, kind) in t.kinds.iter().enumerate() {
+                if *kind != ArgKind::Path {
+                    continue;
+                }
+                let Some(a) = sc.args.get_mut(ai) else { continue };
+                if a.is_variable == 0 {
+                    continue;
+                }
+                let Some(v) = prog.variables.get_mut(a.payload as usize) else { continue };
+                if v.vtype != T_STRING || v.value.is_empty() {
+                    continue;
+                }
+                let cur = String::from_utf8_lossy(&v.value)
+                    .trim_end_matches('\0')
+                    .to_string();
+                if cur.starts_with('/') {
+                    continue;
+                }
+                let mut with = format!("{}/{}", self.path_prefix.trim_end_matches('/'), cur);
+                with.push('\0');
+                v.size = with.len() as u32;
+                v.value = with.into_bytes();
+            }
+        }
+        prog
+    }
 
     /// Index of the first call a mutation may touch. 1 when the program
     /// opens with an entry call that must stay first, else 0.

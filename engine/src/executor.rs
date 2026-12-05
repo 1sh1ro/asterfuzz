@@ -94,6 +94,10 @@ pub struct QemuCfg {
     /// path this engine started with was removed -- its callbacks never fired
     /// under KVM and the plugin is not installed on the build host).
     pub accel: String,
+    /// The filesystem under test (`-fs`), carried here because the executor
+    /// is what knows which image a round staged and what to tell the oracle
+    /// about it.
+    pub fs: String,
     /// HMP monitor socket, needed only for minicov runs: the coverage blob
     /// is announced as a guest pointer, and the monitor is the only way to
     /// read it back out of a QEMU that is on its way out.
@@ -131,6 +135,7 @@ impl QemuCfg {
             console: runtime_dir.join("console.log"),
             mon_sock: runtime_dir.join("mon.sock"),
             accel: accel.to_owned(),
+            fs: fs.to_string(),
             minicov,
             boot_timeout_s: 150,
         }

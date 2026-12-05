@@ -25,11 +25,27 @@ class _MountOps:
         if flags & ~0x9FF:
             return E_INVAL
         # A filesystem type the kernel has no driver for is ENODEV. The
-        # engine only ever mounts ext2, so this is the branch a wrong
-        # string would take.
+        # engine mounts one of the three it can build: ext2, exfat (both
+        # registered in `fs/fs_impls/mod.rs`) or ramfs. The set is not the
+        # *driver* list -- the runner's exFAT profile is model-only -- so it
+        # is spelled out here rather than asking the registry.
         fstype = self._str(self._a(sc, 2))
-        if fstype not in ("", "ext2"):
+        if fstype not in ("", "ext2", "exfat", "ramfs"):
             return E_NODEV
+        # Remember where it was mounted. The tree is keyed relative to the
+        # mount point, so a program naming `/mnt/d1/x` and one naming `d1/x`
+        # mean the same file; without this the absolute form canonicalised
+        # to `mnt/d1/x`, a path the tree does not have, and every such call
+        # came back ENOENT against the guest's success.
+        # MS_RDONLY (1): every write to the volume afterwards is EROFS. The
+        # mutator draws mount flags from the MS_* set, so this is not a rare
+        # corner -- measured, a program that mounted with flags=1 knew
+        # `linkat` and `utimensat` were EROFS and the model did not.
+        self.read_only = bool(flags & 1)
+        target = self._str(self._a(sc, 1))
+        if target:
+            from oracle.model.paths import canon
+            self.mount_point = canon(target)
         return E_OK
 
 

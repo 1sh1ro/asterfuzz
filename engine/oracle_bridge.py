@@ -58,10 +58,10 @@ def envelope(findings, oracles=None):
 
 
 def main(argv):
-    if len(argv) not in (3, 4, 5, 6, 7, 8, 9, 10):
+    if len(argv) not in (3, 4, 5, 6, 7, 8, 9, 10, 11):
         sys.stderr.write(
             "usage: oracle_bridge.py <prog> <console> [timed_out] [dur]"
-            " [image] [dirty] [post_image] [lkl_trace] [fs]\n")
+            " [image] [dirty] [post_image] [lkl_trace] [fs] [fs_tree]\n")
         return 2
 
     timed_out = len(argv) >= 4 and argv[3] == "1"
@@ -94,6 +94,10 @@ def main(argv):
     if fs not in ("ext2", "exfat", "ramfs"):
         sys.stderr.write("unknown fs %r\n" % fs)
         return 2
+    # argv[10]: the tree the engine's reader saw in this round's image, as
+    # JSON. Only filesystems whose reader lives in Rust send one; ext2 is
+    # parsed here.
+    fs_tree = argv[10] if len(argv) >= 11 and argv[10] not in ("", "-") else None
     blob = open(argv[1], "rb").read()
     console = open(argv[2], "r", errors="replace").read()
 
@@ -121,11 +125,11 @@ def main(argv):
     # the whole bridge call, and the engine records that as a bridge failure
     # rather than as a round judged without the model.
     #
-    # Per -fs: only ext2 feeds the symbolic model (its image parser is ext2's;
-    # `oracle/fs/__init__.py` documents the protocol). exFAT keeps the
-    # crash detector and the byte-fact oracles with strict_image off -- the
-    # same surface a damaged ext2 image already got. ramfs mounts empty by
-    # definition, so there is no image and no pre/post state to compare.
+    # Per -fs, where the tree comes from. ext2 is parsed here (`ext2fmt` is
+    # the repository's ext2 reader); exFAT's reader is the engine's, so the
+    # tree arrives as JSON and is built from that -- one parser per format,
+    # and the model sees exactly what the guest mounted. ramfs mounts empty
+    # by definition, so there is no image and no pre/post state to compare.
     seed = None
     strict = (image is not None) and not dirty
     if fs == "ext2":
@@ -134,12 +138,40 @@ def main(argv):
         elif config.SEED_IMAGE.is_file():
             seed = M.tree_from_image(config.SEED_IMAGE.read_bytes())
     elif fs == "exfat":
-        strict = False
+        if fs_tree is not None:
+            seed = M.tree_from_engine_json(fs_tree, str.upper)
+        # The model replays against a *mounted* filesystem. If the guest's
+        # mount did not succeed -- `flags` can carry MS_REMOUNT, which exFAT
+        # answers EINVAL, and a corrupted volume can answer anything -- then
+        # every later call is against no filesystem at all, and a model that
+        # assumed the mount would predict ENOENT/success for a tree nobody
+        # mounted. Measured: seed4 mounts with flags=32, gets EINVAL, and
+        # the model's truncate expectation becomes a phantom finding.
+        mounted = True
+        ops = prog.syscalls
+        if ops and ops[0].name == "mount":
+            sx = OR.parse_sx(console, len(ops))
+            first = sx[0] if sx else None
+            mounted = first is not None and first["ret"] == 0
+        if not mounted:
+            seed = None
+        # No tree (or no mount) means no model for this round, which `check`
+        # already handles (model_replay=None); the strict comparison needs
+        # one, so it stays off in that case.
+        strict = strict and seed is not None
     else:  # ramfs
         strict = False
         image = None
         post_image = None
-    replay = (M.SysReplay(prog, seed).replay() if seed is not None else None)
+    # What the filesystem can represent. The handlers encode POSIX-on-ext2;
+    # on exFAT a symlink, a FIFO or an xattr is refused by the guest, and a
+    # model that assumed otherwise would read every such program as a
+    # divergence. `caps` is the driver's declaration, not a guess.
+    caps = None
+    if fs == "exfat":
+        from oracle import caps as C
+        caps = C.EXFAT
+    replay = (M.SysReplay(prog, seed, caps).replay() if seed is not None else None)
 
     out = OR.check(
         console,

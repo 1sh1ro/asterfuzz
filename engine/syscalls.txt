@@ -1,6 +1,6 @@
 0	read	fbi			
 1	write	fbi			
-2	open	iti		O_FLAGS:3fdec3	L
+2	open	pti		O_FLAGS:3fdec3	L
 3	close	a			
 4	stat	pb			
 5	fstat	ab			
@@ -43,25 +43,25 @@
 138	fstatfs	ab			
 162	sync				
 165	mount	ssstc	0	MOUNT_FLAGS:9ff	0	/dev/vda;/mnt;ext2	entry
-188	setxattr	ppiit		XATTR_FLAGS:3	E
-189	lsetxattr	ppiit		XATTR_FLAGS:3	E
-190	fsetxattr	apiii			
-191	getxattr	ppbi			
-192	lgetxattr	ppbi			
-193	fgetxattr	apbi			
+188	setxattr	psiit		XATTR_FLAGS:3	E	user.foo|system.posix_acl_access|system.posix_acl_default|user.bar	
+189	lsetxattr	psiit		XATTR_FLAGS:3	E	user.foo|system.posix_acl_access|system.posix_acl_default|user.bar	
+190	fsetxattr	asiii			
+191	getxattr	psbi				user.foo|system.posix_acl_access|system.posix_acl_default|user.bar	
+192	lgetxattr	psbi				user.foo|system.posix_acl_access|system.posix_acl_default|user.bar	
+193	fgetxattr	asbi			
 194	listxattr	pbi			
 195	llistxattr	pbi			
 196	flistxattr	abi			
-197	removexattr	pp			
-198	lremovexattr	pp			
-199	fremovexattr	ap			
+197	removexattr	ps				user.foo|system.posix_acl_access|system.posix_acl_default|user.bar	
+198	lremovexattr	ps			
+199	fremovexattr	as			
 217	getdents64	dbi			
 221	fadvise64	aiit		FADVISE:0|1|2|3|4|5	V
 252	ioprio_get	ii			
 253	inotify_init				
 254	inotify_add_watch	apt		INOTIFY_MASK:cc000fff	0
 255	inotify_rm_watch	ai			
-257	openat	Diti		O_FLAGS:3fdec3	L
+257	openat	Dpti		O_FLAGS:3fdec3	L
 258	mkdirat	Dpi			
 259	mknodat	cptc	-100,0	MKNOD_MODE:b000	E
 260	fchownat	Dpiit		AT_FLAGS_NO_RM:1d00	0

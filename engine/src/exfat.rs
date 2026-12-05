@@ -889,6 +889,44 @@ pub fn build_fixtures(
     Ok((tries, wrecked, inert, dupes))
 }
 
+/// Write what the reader sees in `image` as JSON, for the Python model.
+///
+/// The engine owns the exFAT reader; the model needs the tree the guest
+/// mounted to replay its syscalls against. Dumping it keeps one parser --
+/// a second Python reader would be free to disagree about where a field
+/// lives, and the disagreement would surface as phantom findings.
+///
+/// Shape: `{"root": "", "nodes": [{"path": ..., "type": "file"|"dir",
+/// "size": N}]}`, no JSON crate involved (the engine has no serde_json
+/// dependency and this is one flat array of strings and integers).
+pub fn dump_tree_json(image: &std::path::Path, out: &std::path::Path) -> Result<(), String> {
+    let img = std::fs::read(image).map_err(|e| format!("read {}: {e}", image.display()))?;
+    let l = Layout::parse(&img).ok_or_else(|| format!("{} is not an exFAT volume", image.display()))?;
+    let tree = walk(&img, &l, None).ok_or_else(|| "root directory unreadable".to_string())?;
+    let mut s = String::with_capacity(64 + tree.len() * 48);
+    s.push_str("{\"root\":\"\",\"nodes\":[");
+    for (i, (path, node)) in tree.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str("{\"path\":\"");
+        for c in path.chars() {
+            match c {
+                '"' => s.push_str("\\\""),
+                '\\' => s.push_str("\\\\"),
+                _ => s.push(c),
+            }
+        }
+        s.push_str("\",\"type\":\"");
+        s.push_str(if node.is_dir { "dir" } else { "file" });
+        s.push_str("\",\"size\":");
+        s.push_str(&node.size.to_string());
+        s.push('}');
+    }
+    s.push_str("]}");
+    std::fs::write(out, s).map_err(|e| format!("write {}: {e}", out.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

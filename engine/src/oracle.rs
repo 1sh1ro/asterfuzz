@@ -76,6 +76,14 @@ pub struct Oracle {
     post_image: Option<PathBuf>,
     /// Optional path to LKL trace JSON for the current round.
     lkl_trace: Option<PathBuf>,
+    /// Path to the exFAT tree JSON for the image this round ran against.
+    ///
+    /// The engine owns the exFAT reader (`exfat.rs`), and the Python model
+    /// needs the tree the guest mounted to replay against. Rather than keep
+    /// a second exFAT parser on the Python side -- two readers that could
+    /// disagree about where a field lives -- the engine dumps what it read
+    /// and the bridge builds its Tree from that.
+    fs_tree: Option<PathBuf>,
     /// The last round's per-oracle gate status, as the bridge reported it.
     /// Empty until the first round completes.
     pub last_status: Vec<OracleStatus>,
@@ -399,6 +407,7 @@ impl Oracle {
             fs: "ext2".to_string(),
             post_image: None,
             lkl_trace: None,
+            fs_tree: None,
             last_status: Vec::new(),
             status_tally: std::collections::BTreeMap::new(),
         }
@@ -420,6 +429,12 @@ impl Oracle {
     }
 
     /// Set the LKL replay JSON path produced in parallel with QEMU for this round.
+    /// The exFAT tree JSON for this round's image. Called next to
+    /// `set_post_image`, from the same place that knows which image ran.
+    pub fn set_fs_tree(&mut self, p: Option<std::path::PathBuf>) {
+        self.fs_tree = p;
+    }
+
     pub fn set_lkl_trace(&mut self, p: Option<std::path::PathBuf>) {
         self.lkl_trace = p;
     }
@@ -522,6 +537,14 @@ impl Oracle {
             // it parses anything -- the image parser, the model replay and
             // the strict-image gate are all fs-shaped.
             .arg(&self.fs)
+            // argv[10]: the tree the engine's exFAT reader saw in the image
+            // this round ran against, when there is one. The bridge uses it
+            // instead of parsing the image itself.
+            .arg(self
+                .fs_tree
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default())
             .stdin(Stdio::null());
         let out = crate::stop::wait_output(&mut bridge, crate::stop::HELPER_TIMEOUT);
         match out {

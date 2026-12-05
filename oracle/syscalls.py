@@ -596,23 +596,33 @@ _add(_sc("fcntl", [ArgSpec("fd", "FD_ANY"),
 # fourth (fifth for set) register, and a program that omits it hands the
 # kernel whatever happened to be in that register.  Omitting it made every
 # xattr case in the canary store and return zero-length values.
+# The attribute names a program may use. A name is a *string argument*, not
+# a path: `user.foo` is what the kernel stores, and drawing a path from the
+# image pool here named a file instead of an attribute. The four names cover
+# the three classes the kernel treats differently -- a plain user attribute,
+# the two POSIX ACL names (which the model intercepts), and a second plain
+# one so a get/set pair can differ.
+XATTR_NAME_ANY = "user.foo|system.posix_acl_access|system.posix_acl_default|user.bar"
+
 _add(_sc("setxattr", [ArgSpec("path", "PATH"), ArgSpec("name", "XATTR_NAME"),
                       ArgSpec("value", "XATTR_VAL"),
                       ArgSpec("size", "LEN"),
-                      ArgSpec("flags", "TABLE", table="XATTR_FLAGS")]))
+                      ArgSpec("flags", "TABLE", table="XATTR_FLAGS")],
+         strs=[[XATTR_NAME_ANY]]))
 _add(_sc("lsetxattr", [ArgSpec("path", "PATH"), ArgSpec("name", "XATTR_NAME"),
                        ArgSpec("value", "XATTR_VAL"),
                        ArgSpec("size", "LEN"),
-                       ArgSpec("flags", "TABLE", table="XATTR_FLAGS")]))
+                       ArgSpec("flags", "TABLE", table="XATTR_FLAGS")],
+         strs=[[XATTR_NAME_ANY]]))
 _add(_sc("fsetxattr", [ArgSpec("fd", "FD_ANY"), ArgSpec("name", "XATTR_NAME"),
                        ArgSpec("value", "XATTR_VAL"), ArgSpec("size", "LEN"),
                        ArgSpec("flags", "LEN")]))
 _add(_sc("getxattr", [ArgSpec("path", "PATH"), ArgSpec("name", "XATTR_NAME"),
                       ArgSpec("value", "BUF"), ArgSpec("size", "LEN")],
-         ret="count"))
+         ret="count", strs=[[XATTR_NAME_ANY]]))
 _add(_sc("lgetxattr", [ArgSpec("path", "PATH"), ArgSpec("name", "XATTR_NAME"),
                        ArgSpec("value", "BUF"), ArgSpec("size", "LEN")],
-         ret="count"))
+         ret="count", strs=[[XATTR_NAME_ANY]]))
 _add(_sc("fgetxattr", [ArgSpec("fd", "FD_ANY"), ArgSpec("name", "XATTR_NAME"),
                        ArgSpec("value", "BUF"), ArgSpec("size", "LEN")],
          ret="count"))
@@ -623,7 +633,8 @@ _add(_sc("llistxattr", [ArgSpec("path", "PATH"), ArgSpec("list", "BUF"),
 _add(_sc("flistxattr", [ArgSpec("fd", "FD_ANY"), ArgSpec("list", "BUF"),
                         ArgSpec("size", "LEN")], ret="count"))
 _add(_sc("removexattr", [ArgSpec("path", "PATH"),
-                         ArgSpec("name", "XATTR_NAME")]))
+                         ArgSpec("name", "XATTR_NAME")],
+         strs=[[XATTR_NAME_ANY]]))
 _add(_sc("lremovexattr", [ArgSpec("path", "PATH"),
                           ArgSpec("name", "XATTR_NAME")]))
 _add(_sc("fremovexattr", [ArgSpec("fd", "FD_ANY"),

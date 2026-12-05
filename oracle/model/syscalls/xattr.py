@@ -17,6 +17,16 @@ class _XattrOps:
         e, node, p = self._lookup(path)
         if e:
             return e
+        # Read-only first: writing an attribute on a read-only mount is
+        # EROFS, not "the volume does not store attributes" -- measured.
+        e = self._write_errno()
+        if e:
+            return e
+        from oracle import caps as C
+        from oracle.model.errors import E_OPNOTSUPP
+        e = self._no_cap(C.XATTR, E_OPNOTSUPP)
+        if e:
+            return e
         return self._set_xattr(node, sc, 1, 2, flag_i=4, size_i=3, path=p)
     def sc_fsetxattr(self, sc):
         k, fd = self._arg(self._a(sc, 0), fd=True)
@@ -112,6 +122,15 @@ class _XattrOps:
         e, node, _ = self._lookup(self._path_of(self._a(sc, 0)))
         if e:
             return e
+        # The path resolves first: the guest answers ENOENT for a missing
+        # file and EOPNOTSUPP only once there is a file to ask about
+        # (measured on exFAT). A gate before the lookup had the model
+        # answer EOPNOTSUPP where the guest answered ENOENT.
+        from oracle.caps import XATTR as _XATTR
+        from oracle.model.errors import E_OPNOTSUPP
+        e = self._no_cap(_XATTR, E_OPNOTSUPP)
+        if e:
+            return e
         return self._get_xattr(node, sc, 1)
     def sc_fgetxattr(self, sc):
         k, fd = self._arg(self._a(sc, 0), fd=True)
@@ -155,6 +174,15 @@ class _XattrOps:
         e, node, _ = self._lookup(self._path_of(self._a(sc, 0)))
         if e:
             return e
+        # The path resolves first: the guest answers ENOENT for a missing
+        # file and EOPNOTSUPP only once there is a file to ask about
+        # (measured on exFAT). A gate before the lookup had the model
+        # answer EOPNOTSUPP where the guest answered ENOENT.
+        from oracle.caps import XATTR as _XATTR
+        from oracle.model.errors import E_OPNOTSUPP
+        e = self._no_cap(_XATTR, E_OPNOTSUPP)
+        if e:
+            return e
         return self._list_xattr(node, sc, 1)
     def sc_flistxattr(self, sc):
         k, fd = self._arg(self._a(sc, 0), fd=True)
@@ -178,6 +206,19 @@ class _XattrOps:
         return self._ret_bytes(sc, n)
     def sc_removexattr(self, sc):
         e, node, _ = self._lookup(self._path_of(self._a(sc, 0)))
+        if e:
+            return e
+        # A read-only mount answers EROFS, after the name resolved.
+        e = self._write_errno()
+        if e:
+            return e
+        # The path resolves first: the guest answers ENOENT for a missing
+        # file and EOPNOTSUPP only once there is a file to ask about
+        # (measured on exFAT). A gate before the lookup had the model
+        # answer EOPNOTSUPP where the guest answered ENOENT.
+        from oracle.caps import XATTR as _XATTR
+        from oracle.model.errors import E_OPNOTSUPP
+        e = self._no_cap(_XATTR, E_OPNOTSUPP)
         if e:
             return e
         name = self._str(self._a(sc, 1))

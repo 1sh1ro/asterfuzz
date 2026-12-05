@@ -1174,6 +1174,40 @@ and is out of date; the corrected state is:
   (`tools/build-exfat-seed.sh`, `image::pool_from_seed_tree(true)`,
   main.rs seed pass). It is still unjudged: the engine has no exFAT model,
   and a round whose paths all miss sees no L3 state change to report.
+* **exFAT has an errno model now** (2026-12-05): the engine dumps the tree
+  its reader saw (`exfat::dump_tree_json`), the bridge builds the model's
+  tree from that, and `-fs exfat` runs L2 and the model-derived L3 checks.
+  Three phantom classes had to be measured out before it was usable, each
+  a place where the model assumed ext2:
+    * relative path resolution. `openat("D1/A_RW")` from /mnt answers
+      ENOENT on exFAT while `openat("/mnt/D1/A_RW")` opens the file, so the
+      corpus has to name absolute paths there (`SysMutator::path_prefix`
+      applies it to `ArgKind::Path` positions only -- an xattr name in the
+      same program is a string, not a path) and the model strips the mount
+      point again. This is a kernel defect of its own, recorded below.
+    * capabilities. `symlinkat`, `linkat` and `mknodat` of a FIFO answer
+      EINVAL, `setxattr`/`getxattr` answer EOPNOTSUPP, `chmod`/`chown`
+      return 0 with no effect. A gate before the path lookup got the order
+      wrong: the guest resolves the parent first (ENOENT) and answers
+      EINVAL/EOPNOTSUPP only for a name that would otherwise be creatable.
+      `chown` is the exception -- it refuses before the lookup.
+    * ownership. exFAT has no mode bits and no POSIX owner field, yet a
+      delete by a non-root uid is EPERM whether or not that uid "owns" the
+      file, while root succeeds. So `CAPS = OWNERS` and the unlink path
+      enforces root-only. A model that let everything through reported
+      every unlink as a divergence.
+  Plus MS_RDONLY: the mutator draws mount flags from the MS_* set, so a
+  volume mounted with `flags=1` answers EROFS for every write -- before it
+  looks the name up (`unlinkat` of a missing file is EROFS, not ENOENT).
+  The model had no read-only state at all.
+* **`preserved` finding on a pristine exFAT volume**: `/D3/S2` appears in
+  the guest's pre-program listing and is gone from the post-program
+  remount, with no program naming it. Reproduced with two seeds on the
+  pristine fixture (signature `8c883f87f4f4`), so it is deterministic, not
+  a dirty-image artifact. A readdir that loses an entry between two mounts
+  of the same untouched volume is the same defect family as the name-hash
+  truncation above; it is unjudged in the sense that no model predicts
+  readdir order, and L3 `preserved` is the check that catches it.
 * `O_DIRECT` is now judged without a model: `l3.read-consistency` compares
   the executor's digests of the same (path, offset, length) read buffered
   and through O_DIRECT, and reports the exFAT physical-address divergence

@@ -176,6 +176,14 @@ class _MetaOps:
         else:
             path = self._abs(Arg_lit(AT_FDCWD), self._str(self._a(sc, base)))
             u, g = base + 1, base + 2
+        # A volume with no owner model refuses the change *before* it looks
+        # the path up: measured, `chown` of a name that does not exist on
+        # exFAT answers EINVAL where ext2 answers ENOENT. The reverse
+        # ordering (symlinkat) is measured too -- the two differ because
+        # one validates the inode's owner field and the other does not.
+        from oracle.caps import PERMS as _PERMS
+        if not self.caps & _PERMS:
+            return E_INVAL
         e, node, p = self._lookup(path, follow)
         if e:
             return e
@@ -240,6 +248,11 @@ class _MetaOps:
         e, node, _ = self._lookup(path, not (flags & AT_SYMLINK_NOFOLLOW))
         if e:
             return e
+        # A read-only mount answers EROFS, after the name resolved.
+        e = self._write_errno()
+        if e:
+            return e
+
         # Not the owner and not root: EACCES, not EPERM. The two are
         # different errno classes -- EPERM says "the operation is not
         # permitted to you at all", EACCES says "the permission bits or the

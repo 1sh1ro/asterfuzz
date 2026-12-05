@@ -41,6 +41,12 @@ def test_ext2_driver_still_routes_to_the_old_parsers():
     assert not mut.usable(b"\0" * 8192)
 
 
-def test_the_registry_no_longer_names_exfat():
-    assert "exfat" not in fs_mod.names()
+def test_exfat_is_a_model_profile_not_a_runnable_driver():
+    """exFAT's profile exists so the model can judge its rounds; its reader,
+    seed builder and mutator are the engine's. A runner that listed it would
+    die on `.make_seed`."""
+    assert "exfat" in fs_mod.names()
+    assert "exfat" not in fs_mod.runnable()
+    assert fs_mod.get("exfat").MODEL is True
+    assert not hasattr(fs_mod.get("exfat"), "make_seed")
     assert fs_mod.DEFAULT == "ext2"
