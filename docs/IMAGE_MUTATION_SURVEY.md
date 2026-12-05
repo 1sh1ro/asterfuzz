@@ -6,16 +6,28 @@
 
 ## 一句话结论
 
-**不能直接抄 syzkaller,而且方向是反的。**
+**"直接用 syzkaller 的"实测下来更差。**
 
-syzkaller 的镜像变异是**整镜像随机字节覆写**,简单到只有 15 行,但它把"镜像是否合法"
-完全交给内核去撞;AsterFuzz 的镜像是**元数据区定向 Havoc**,复杂得多,但它保证了镜像
-仍是"能挂载的 ext2",这才是它能做语义 oracle 的前提。
+把 syzkaller 的 `mutateImage` 逐行移植过来直接跑,**能跑**(过 `mountable()` 门
+100%),但**打偏**:它有 40% 的变异落在元数据区之外,而且它的算子比现有的
+AFL havoc 弱(只有随机整数覆写,没有 bit flip、没有 interesting value)。
 
-两者的目标不同:syzkaller 找**内核崩溃**,AsterFuzz 找**语义分歧**(errno 对不对、
-状态对不对)。后者要求镜像可解析,否则模型无法比对。
+**要抄的是它的选点(heatmap),不是它的算子。** 实测每轮变动的"活结构"字节:
 
-想从 syzkaller 抄的,只有一样东西值得抄:**它的 heatmap 选点**。
+```
+当前(均匀 havoc)                       21.1
+heatmap 选点 + 随机整数覆写(syzkaller)  18.7~19.3    <-- 负收益
+heatmap 选点 + AFL havoc(只在选中的段内) 218.6         <-- 10.4x
+```
+
+两者的目标也不同:syzkaller 找**内核崩溃**,镜像挂不上就挂不上;
+AsterFuzz 找**语义分歧**(errno 对不对、状态对不对),这要求模型和内核
+看到同一批字节,所以多了 `mountable()` 门和"只动元数据"的约束。
+
+而且——仓库自己的 `docs/FINDINGS_LEDGER.md` §1c/§1d 已经实测过:
+镜像维度"是内容提供者,不是覆盖率杠杆"(image-only ≈ 0),
+且**镜像不可遗传**(测试用例只存程序,不存 image+program 对)。
+这两条比选点更根本。
 
 ## 另:与 Hydra 上游的核对
 
@@ -209,17 +221,122 @@ syzkaller 的目标是**整个磁盘镜像**,里面大部分是 0。ext2 的元�
 inode 表、目录项、块位图都是密集的结构。所以 heatmap 的收益在 AsterFuzz 上
 **小于**在 syzkaller 上,但仍显著(2.6% 的有效目标 vs 100% 均匀)。
 
-### 3.3 一个反直觉的实测
+### 3.3 "直接用 syzkaller 的"实测:能跑,但打偏
 
-我测了 300 轮,看 inode 表前 256 字节(第一个活跃 inode)被改的概率:
+把 syzkaller 的 `mutateImage` 逐行移植过来(`prog/mutation.go:448`),
+直接对**整个原始镜像**做,然后过 AsterFuzz 现有的 `mountable()` 门。
+
+**通过率一样**——两种做法都是 100%(50/50),因为 syzkaller 的变异太稀疏
+(每轮最多 10 次覆写),打不坏 ext2。但这不代表可以换。
+
+差异在**打在哪**。每轮变动的块分布(40 轮平均):
+
+| | syzkaller 原始镜像 | AsterFuzz Hydra |
+|---|---|---|
+| 变动元数据块/轮 | 5.80 | 29.35 |
+| 其中落在非元数据块(浪费) | 2.35 | 0 |
+| inode 表 | 1.35 | 20.82 |
+| GDT / 位图 / superblock 备份 | 0.51 | 3.80 |
+
+syzkaller 那套有 **40% 的变异落在元数据之外**——落在文件数据区。
+对 syzkaller 没问题(它要的就是崩溃),但对 AsterFuzz 有两个问题:
+
+1. **浪费预算**:它把一半的火力用在了内核不会当结构解析的字节上。
+2. **数据块的内容被改了**,而 L3 内容检查(`l3_content`)读的正是这些字节。
+
+关于第 2 点,**我一开始判断错了**:以为数据块被改会触发
+"程序没写过的文件内容变了"的假阳性。**实测不是。**
+
+`oracle/checks/l3_content.py` 的第二段比较是
+`post_ct[path] != r.fixture_digest(path)`,而 `fixture_digest`
+(`oracle/roundctx.py:261`)读的 `self.fixture` 就是
+`base_image`(`roundctx.py:178-179`),也就是**本轮挂载的那张已变异镜像**
+(`runner/main.py:531` 传的是 `base_image=bytes(img_data)`)。
+所以镜像里的数据块被改了,**两边同时变**,比较仍然相等。
+
+实测确认(15 轮 × 82 个可读文件,逐文件比对):
 
 ```
-300 rounds: superblock bytes changed in 0 rounds
-              inode-table bytes changed in 3 rounds
+would-mismatch count (guest-view vs fixture-view): 0
 ```
 
-而整块 4KiB 被改的概率是 15/60。**说明 havoc 确实在做改动,但改的字节大多落在
-结构性弱的位置**——恰好是 heatmap 会跳过、但内核不读的地方。
+所以数据块变异**不会**造成 L3 内容检查的假阳性。真正的约束在别处:
+**模型读的是同一张镜像**。`l2_errno` 的 gate 是
+`r.strict_image and r.model is not None`(`l2_errno.py:162`),而
+`strict_image=(not image_dirty and drv.MODEL)`(`runner/main.py:527`),
+`image_dirty = fx != 0`(`runner/main.py:462`)——只要用了非 pristine 的
+fixture,模型的严格比对**整个关掉**。
+
+**但要注意 `image_dirty` 的粒度**:它由 fixture 下标决定,**与变异落在
+元数据还是数据块无关**。也就是说:
+
+* 现在的实现(fixture 池在启动时造好,每轮选一个)——**任何**非 pristine fixture
+  都会让这一轮的 L2 语义判定失效,不管它被扰动成什么样。
+* 换句话说,`strict_image` 的降级是**按 fixture 粒度**的,不是按"变异有多脏"。
+  这意味着"让模型能读脏镜像"(比如让模型容忍解析失败的结构)比
+  "选点更准"更有价值:它直接决定这些轮次能不能出语义发现。
+
+(`oracle/fs/__init__.py:20` 的注释说明了当前立场:"judged by the ext2 model,
+so main.py turns `strict_image` off and only L1 and the model-free checks speak.")
+
+### 3.4 正确的问题不是"用 syzkaller 还是用 Hydra"
+
+把两者混在一起问会得出错误结论。真正的分解是**两个正交的轴**:
+
+| 轴 | 选项 | 当前 |
+|---|---|---|
+| **选哪块字节** | 原始镜像 / 元数据区 | 元数据区 |
+| **怎么改那些字节** | 随机整数覆写(syzkaller) / AFL havoc | AFL havoc |
+
+syzkaller 的 heatmap 属于**第一个轴**(选点),它的随机整数覆写属于**第二个轴**(算子)。
+AsterFuzz 已经在第二个轴上做得更好(havoc 有 12 个 case,含 bit flip 和
+interesting value;syzkaller 只有随机整数覆写)。**要抄的是第一个轴。**
+
+实测四种组合(每轮变动的"活结构"字节数,活结构 = 元数据块内非 64 字节常量的部分,
+共 18752 字节):
+
+```
+当前(均匀 havoc)                       21.1 /轮
+heatmap 选点 + 随机整数覆写(syzkaller)  18.7~19.3 /轮
+heatmap 选点 + AFL havoc(只在选中的段内) 218.6 /轮   <-- 10.4x
+heatmap 选点 + AFL havoc x3 段          473.1 /轮   <-- 22.4x
+```
+
+**关键**:单独把 syzkaller 的算子搬过来是**负收益**(18.7~19.3 < 21.1),
+因为随机整数覆写只会改 1-8 个字节,且可能落在字段的无关位上。
+只有**用 heatmap 选点 + 保留 AFL havoc 的算子栈**,才拿到 10 倍提升。
+
+所以"直接用 syzkaller 的"这个方案,实测下来是**更差**的。
+
+
+### 3.5 但还有更重要的一层:仓库自己已经测过这件事
+
+`docs/FINDINGS_LEDGER.md` §1c/§1d 里有**实测**结论,比本文档更根本:
+
+> §1c: "the image dimension is decorative for coverage"——当前镜像维度
+> 对覆盖率的贡献约 6%,且 fix1/f2 之类的扰动**对所有程序的 fs 覆盖率完全相同**。
+
+> §1d: "the image is a *content provider*, not a coverage lever:
+> image-only ≈ 0, and image content pays only when the program dimension
+> consumes it."
+
+实测:把 `d1/big1` 在 0/1M/3M 处读一遍,fs 覆盖率 **+52**;
+`getxattr`+`listxattr` 解锁整个 xattr reader,**+104 个函数**。
+对照组的收益是 +1(ENOENT 路径)。
+
+> 也就是说:**镜像变异的价值不在于"镜像变脏",而在于"镜像里有程序要读的内容"。
+> 一个变异得更准的镜像维度,如果程序不去读那些内容,收益是 0。**
+
+§1c 还指出了结构性问题:镜像**不是可遗传的维度**。测试用例只存程序,
+不存 (image, program) 对,所以镜像解锁的覆盖率被记到了程序头上。
+Hydra 两个实现都是相反的顺序——**镜像是 AFL 测试用例,语料队列存的是镜像**。
+
+所以单看"选点更准"这一层,天花板不高。真正的杠杆是:
+
+1. 让镜像维度可遗传(存 (image, program) 对,或按 Hydra 的方式以镜像为父)。
+2. 让程序维度去消费镜像里的内容(`read` 跨偏移、`getxattr`、`getdents64`)。
+
+这两条都不是"抄 syzkaller"能解决的。
 
 ## 四、发现的两个真实缺陷
 
@@ -332,10 +449,13 @@ Hydra 上游的规则是 `S_ISDIR(...) || blockcnt < 0`(`ext4_fuzzer.cc:40`):
 
 按性价比排序:
 
-1. **在 `afl_havoc` 之前加 heatmap 选点。**
-   在 `oracle/fs/ext2/mutate.py` 里实现 syzkaller 的 `calculateLengthAndSegments`
-   (64 字节粒度、跳过常量块),把选点权重从均匀改为按"有趣段"长度加权。
-   约 30 行,直接针对上面 97.4% 的死区。**这是本调查唯一推荐动手的项。**
+1. **heatmap 选点 + 保留 AFL havoc 算子。**
+   实测:heatmap 选点后每轮变动的活结构字节从 21.1 涨到 218.6(10.4 倍),
+   取 3 段则是 473.1(22.4 倍)。
+   **注意:只把 syzkaller 的算子搬过来是负收益**(19.3 < 21.1)——
+   要的是它的**选点**,不是它的**覆写**。
+   约 30 行,在 `oracle/fs/ext2/mutate.py` 里实现 `calculateLengthAndSegments`,
+   把选中的段交给 `afl_havoc` 而不是均匀施加。
 
 2. **修文档,不要修代码(superblock)。**
    实测证明当前行为与 Hydra 上游一致(上游的零前缀过滤同样排除 4 KiB 文件系统的
@@ -353,11 +473,35 @@ Hydra 上游的规则是 `S_ISDIR(...) || blockcnt < 0`(`ext4_fuzzer.cc:40`):
    当前元数据 buffer 是上游的 4.1 倍,其中 97.4% 是常量区。
    上游的过滤器能把有效目标占比从 2.6% 提到 10.9%。但**这会同时缩小覆盖面**,
    属于"更准 vs 更全"的取舍,必须先用覆盖率数据(A/B)证明哪边收益大,
-   不能拍脑袋。
+   不能拍脑袋。注意这与第 1 项**重叠**:heatmap 选点在不缩小集合的前提下
+   达到了类似的效果,可能更划算。
 
-5. **不要**引入 syzkaller 的 `syz-imagegen` 式离线 mkfs 种子。
+5. **让模型能读脏镜像(`strict_image` 的粒度)。**
+   `image_dirty = fx != 0`(`runner/main.py:462`)意味着**任何**非 pristine fixture
+   都会关掉 L2 的语义判定,不管扰动多轻。`l2_errno.py:145-150` 的理由是
+   "模型可能拒绝解析内核仍然看得见的结构,然后静默丢掉整个子树"。
+   让模型容忍这类结构(而不是拒绝)能把这些轮次从"只有 L1"变回"有语义判定"。
+   **这一项比选点更值钱**:选点只提高命中率,这一项决定命中的轮次能不能出发现。
+
+6. **不要**引入 syzkaller 的 `syz-imagegen` 式离线 mkfs 种子。
    AsterFuzz 已有 fixture 池;而且 mkfs 生成的镜像会让元数据区更稀疏,
    反而放大上面 97.4% 的问题。
+
+7. **不要**用 syzkaller 的整镜像随机覆写替换现有实现。
+   实测:它有 40% 的变异落在元数据之外(见 3.3),且算子比 AFL havoc 弱。
+
+## 六之二:比以上都更根本的两条
+
+`docs/FINDINGS_LEDGER.md` §1c/§1d 里有实测结论,应当先于上面任何一项:
+
+* **§1d:"the image is a content provider, not a coverage lever"**——
+  image-only ≈ 0,镜像里的内容要被程序维度消费(`read` 跨偏移、`getxattr`、
+  `getdents64`)才兑现。实测 `getxattr`+`listxattr` 解锁 104 个函数。
+* **§1c:镜像维度不可遗传**——测试用例只存程序,不存 (image, program) 对,
+  镜像解锁的覆盖率被记到程序头上。Hydra 两个实现都是**以镜像为 AFL 测试用例**,
+  语料队列存镜像。
+
+这两条不解决,镜像维度做得再准,产出也上不去。
 
 ## 七、验证方法
 
@@ -403,6 +547,39 @@ print('AsterFuzz blocks:',len(bl),' upstream blocks:',len(up))
 print('upstream - asterfuzz (should be empty):', sorted(set(up)-set(bl)))"
 ```
 
+
+```sh
+# 6. 复现"heatmap 选点 + AFL havoc"的 10 倍提升
+#    (需要本文件描述的 syz_mut.py 辅助脚本:calculateLengthAndSegments + mutate_image_syz)
+python3 -c "
+import sys,random; sys.path.insert(0,'/tmp'); sys.path.insert(0,'.')
+from syz_mut import calc_segments, mutate_image_syz
+from oracle.fs.base import afl_havoc
+from oracle.fs.ext2 import make_image_mutator, hydra
+from oracle import ext2fmt
+img=open('/tmp/seed1h.img','rb').read(); L=ext2fmt.parse(img)
+meta=set(hydra.metadata_blocks(img)); m=make_image_mutator(img)
+live=set()
+for b in meta:
+    segs,_=calc_segments(img[b*L.bs:(b+1)*L.bs])
+    for off,l in segs:
+        for o in range(off,off+l): live.add(b*L.bs+o)
+def hm_havoc(r):
+    ext=hydra.metadata_extents(img); buf=bytearray(hydra.compress(img,ext))
+    segs,hlen=calc_segments(bytes(buf))
+    hi=r.randrange(hlen); cum=0
+    for off,l in segs:
+        if hi<cum+l: t=bytearray(buf[off:off+l]); break
+        cum+=l
+    afl_havoc(t,r); buf[off:off+l]=t[:l]
+    out=bytearray(hydra.decompress(img,bytes(buf),ext)); hydra.fix_checksum(out)
+    return bytes(out)
+for name,gen in (('current',lambda r: m(img,img,r)),('heatmap+havoc',hm_havoc)):
+    r=random.Random(9); lh=0
+    for i in range(40):
+        out=gen(r); lh+=sum(1 for o in live if out[o]!=img[o])
+    print('%-14s live bytes changed/round = %.1f' % (name, lh/40))"
+```
 ## 附:本次调查未做的事
 
 - 未运行引擎或 guest,所有镜像层结论来自静态读取 + 离线 Python 复算。
