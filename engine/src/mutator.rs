@@ -145,7 +145,10 @@ impl SysMutator {
         for _ in 0..8 {
             name.push(ALPHA[rng.random_range(0..ALPHA.len())] as char);
         }
-        self.intern_path(p, &format!("{}/{}", dir.path, name))
+        // The root pool entry has an empty path; a "//" there is accepted
+        // by the kernel but is not what a program would spell.
+        let fresh = if dir.path.is_empty() { name } else { format!("{}/{}", dir.path, name) };
+        self.intern_path(p, &fresh)
     }
 
 
@@ -263,9 +266,16 @@ impl SysMutator {
         };
         match want_for(name, rng) {
             Want::Fresh => self.fresh_path(rng, p),
+            // A pool with nothing of the wanted kind (ramfs has only the
+            // root, so no file and no directory below it) used to fall back
+            // to `pick_ref`, which hands the call a literal integer for a
+            // path -- and the guest maps that address, so `mkdirat(0x400000)`
+            // *succeeds* while the model answers EFAULT. A fresh name is
+            // the honest answer: there is nothing to look up, so the call
+            // can only be creating.
             want => match pool.pick(want, rng) {
                 Some(o) => self.intern_path(p, &o.path),
-                None => pick_ref(rng, p),
+                None => self.fresh_path(rng, p),
             },
         }
     }
@@ -473,6 +483,18 @@ impl SysMutator {
             return MutationResult::Skipped;
         }
         let i = rng.random_range(self.first_mutable()..p.syscalls.len());
+        // The entry call is never duplicated. A second `mount` of the same
+        // source is not a second filesystem: the guest stacks it over the
+        // first, so every path below the mount point afterwards belongs to
+        // whichever layer the kernel picks, and a rename across the two is
+        // EXDEV. The model cannot predict that split, and a program that
+        // mounts twice is not a shape worth testing -- the engine's entry
+        // call is the same call.
+        if let Some(entry) = self.table.entry {
+            if p.syscalls[i].nr == entry {
+                return MutationResult::Skipped;
+            }
+        }
         let c = p.syscalls[i].clone();
         p.syscalls.insert(i + 1, c);
         MutationResult::Mutated
@@ -638,7 +660,17 @@ impl SysMutator {
         if donor.syscalls.is_empty() || p.syscalls.len() >= self.max_ops {
             return MutationResult::Skipped;
         }
-        let d = &donor.syscalls[rng.random_range(0..donor.syscalls.len())];
+        // The donor's entry call is not spliced. A program that mounts a
+        // second time mounts a *second filesystem* over the same point, and
+        // every path below it afterwards belongs to whichever layer the
+        // kernel picks (measured: a rename across the two is EXDEV). The
+        // model cannot predict that split, and a second mount is not a
+        // shape worth testing -- the engine's entry call is always the same.
+        let pick = rng.random_range(0..donor.syscalls.len());
+        let d = &donor.syscalls[pick];
+        if Some(d.nr) == self.table.entry {
+            return MutationResult::Skipped;
+        }
         let Some(t) = self.table.get(d.nr).cloned() else {
             return MutationResult::Skipped;
         };
