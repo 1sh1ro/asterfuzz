@@ -3,7 +3,7 @@
 from ...program import PUCHAR, PVOID
 from ..errors import (
     AT_EACCESS, AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT,
-    AT_SYMLINK_NOFOLLOW, E_ACCES, E_BADF, E_FAULT, E_INVAL, E_OK, E_PERM,
+    AT_SYMLINK_NOFOLLOW, E_ACCES, E_BADF, E_FAULT, E_INVAL, E_NOENT, E_OK, E_PERM,
     FCHMODAT2_FLAG_VALUES, FCHOWNAT_FLAG_VALUES, UTIME_NOW, UTIME_OMIT,
 )
 from ..image import Arg_lit
@@ -176,14 +176,15 @@ class _MetaOps:
         else:
             path = self._abs(Arg_lit(AT_FDCWD), self._str(self._a(sc, base)))
             u, g = base + 1, base + 2
-        # A volume with no owner model refuses the change *before* it looks
-        # the path up: measured, `chown` of a name that does not exist on
-        # exFAT answers EINVAL where ext2 answers ENOENT. The reverse
-        # ordering (symlinkat) is measured too -- the two differ because
-        # one validates the inode's owner field and the other does not.
+        # A volume with no owner model refuses the change, and the errno
+        # depends on the caller: measured on exFAT, root gets EINVAL for a
+        # missing name (the volume cannot hold an owner) while a non-root
+        # caller gets ENOENT even for a name that exists -- the volume's
+        # answer does not leak whether the file is there, the way the
+        # kernel avoids leaking it through a permission error either.
         from oracle.caps import PERMS as _PERMS
         if not self.caps & _PERMS:
-            return E_INVAL
+            return E_INVAL if self.uid == 0 else E_NOENT
         e, node, p = self._lookup(path, follow)
         if e:
             return e

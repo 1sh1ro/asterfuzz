@@ -101,8 +101,13 @@ def test_the_entry_mount_is_modelled():
     tgt = p.new_str("/mnt")
     fstype = p.new_str("ext2")
     p.syscalls.append(Syscall(165, "mount",
+                              # flags 0: a plain mount. 0x9FF is the mask
+                              # of accepted bits, not an accepted word --
+                              # bit 5 is MS_REMOUNT, and the program's mount
+                              # is the first one, so the guest answers
+                              # EINVAL for it (measured).
                               [Arg.var(src), Arg.var(tgt), Arg.var(fstype),
-                               Arg.lit(0x9FF), Arg.lit(0)], -1))
+                               Arg.lit(0), Arg.lit(0)], -1))
     r = SysReplay(p)
     rep = r.replay()
     assert not rep.notes, rep.notes

@@ -1200,6 +1200,26 @@ and is out of date; the corrected state is:
   volume mounted with `flags=1` answers EROFS for every write -- before it
   looks the name up (`unlinkat` of a missing file is EROFS, not ENOENT).
   The model had no read-only state at all.
+* **Relative path resolution is broken on every filesystem, not just exFAT.**
+  The init script does `cd /mnt` before the program runs, and the program
+  then mounts the volume *over* `/mnt`. The shell's cwd is a dentry for the
+  directory that was just covered, so a relative path resolves against the
+  old layer and answers ENOENT while the same file opens by absolute name.
+  Measured on ext2 (`openat("d1/a_rw") -> ENOENT`, `openat("/mnt/d1/a_rw") -> 3`)
+  and identically on exFAT. Every corpus written with relative paths --
+  which is all of them, the generator emits relative paths because the
+  model's tree is keyed that way -- was therefore reaching nothing, on
+  every filesystem, and the rounds scored as "kernel allowed" against a
+  model that predicted success. The engine now prefixes `ArgKind::Path`
+  positions with the mount point for every `-fs` (`SysMutator::path_prefix`),
+  and the model strips it again (`_strip_mount`) so the tree keys stay
+  relative. The first exFAT run with the prefix went from every seed's
+  first path call answering ENOENT to `openat r=3`.
+* **`MS_REMOUNT` on the entry mount is EINVAL.** The mutator draws mount
+  flags from the MS_* set, so `flags=32` reaches the first mount of the
+  volume, and there is nothing to remount: the guest answers EINVAL where
+  the model answered 0, and every later call in that program was judged
+  against a filesystem that was never mounted. Now EINVAL in the model.
 * **`preserved` finding on a pristine exFAT volume**: `/D3/S2` appears in
   the guest's pre-program listing and is gone from the post-program
   remount, with no program naming it. Reproduced with two seeds on the

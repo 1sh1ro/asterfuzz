@@ -24,6 +24,13 @@ class _MountOps:
         flags = self._int(self._a(sc, 3))
         if flags & ~0x9FF:
             return E_INVAL
+        # MS_REMOUNT (32) asks the kernel to change the flags of an existing
+        # mount. The program's mount is the *first* mount of this volume, so
+        # there is nothing to remount: measured, the guest answers EINVAL
+        # where the old model answered 0 and every later call in the program
+        # was then judged against a filesystem that was never mounted.
+        if flags & 32:
+            return E_INVAL
         # A filesystem type the kernel has no driver for is ENODEV. The
         # engine mounts one of the three it can build: ext2, exfat (both
         # registered in `fs/fs_impls/mod.rs`) or ramfs. The set is not the
