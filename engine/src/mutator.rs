@@ -106,7 +106,9 @@ impl SysMutator {
         }
         let ti = self.inserts[rng.random_range(0..self.inserts.len())];
         let t = self.table.tmpls[ti].clone();
-        let at = rng.random_range(0..=p.syscalls.len());
+        // The entry call, when the table names one, stays at index 0: it is
+        // the mount, and every later call acts on what it mounted.
+        let at = rng.random_range(self.first_mutable()..=p.syscalls.len());
         let sc = self.build_call(rng, &t, p);
         p.syscalls.insert(at, sc);
         MutationResult::Mutated
@@ -143,6 +145,7 @@ impl SysMutator {
         let mut args = Vec::with_capacity(t.kinds.len());
         let mut ci = 0usize;
         let mut gi = 0usize;
+        let mut si = 0usize;
         // Built from the program as it stands *before* this call goes in, so an
         // inserted call can only use descriptors the earlier calls opened.
         let fds = build_fd_table(&self.table, self.pool.as_ref(), p);
@@ -154,6 +157,7 @@ impl SysMutator {
                 match k {
                     ArgKind::Const => ci += 1,
                     ArgKind::Flags => gi += 1,
+                    ArgKind::Str => si += 1,
                     _ => {}
                 }
                 args.push(Arg::lit(v));
@@ -163,6 +167,19 @@ impl SysMutator {
                 ArgKind::Const => {
                     args.push(Arg::lit(*t.consts.get(ci).unwrap_or(&-100)));
                     ci += 1;
+                }
+                ArgKind::Str => {
+                    // The template names the legal values; pick one. The
+                    // string lives in the program's variable table so the
+                    // guest can pass a pointer to it.
+                    let choices = t.strs.get(si).cloned().unwrap_or_default();
+                    si += 1;
+                    if choices.is_empty() {
+                        args.push(Arg::lit(0));
+                    } else {
+                        let s = &choices[rng.random_range(0..choices.len())];
+                        args.push(Arg::var(intern(p, s)));
+                    }
                 }
                 ArgKind::Flags => {
                     let gate = t.gates.get(gi).copied().unwrap_or(0);
@@ -237,8 +254,35 @@ impl SysMutator {
     }
 
 
+    /// Index of the first call a mutation may touch. 1 when the program
+    /// opens with an entry call that must stay first, else 0.
+    fn first_mutable(&self) -> usize {
+        usize::from(self.table.entry.is_some())
+    }
+
+
+    /// Make a program start with the entry call, when the table names one.
+    ///
+    /// Seeds written before the table had an entry call do not open with
+    /// it, and a program that never mounts has nothing for its later calls
+    /// to act on. The call is built fresh -- not copied from another program
+    /// -- so it carries this program's own variable indices.
+    pub fn ensure_entry(&self, rng: &mut impl Rng, p: &mut Prog) -> bool {
+        let Some(nr) = self.table.entry else { return false };
+        if p.syscalls.first().is_some_and(|c| c.nr == nr) {
+            return false;
+        }
+        let Some(t) = self.table.get(nr).cloned() else { return false };
+        let sc = self.build_call(rng, &t, p);
+        p.syscalls.insert(0, sc);
+        true
+    }
     fn delete_call(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
-        let i = rng.random_range(0..p.syscalls.len());
+        let first = self.first_mutable();
+        if p.syscalls.len() <= first {
+            return MutationResult::Skipped;
+        }
+        let i = rng.random_range(first..p.syscalls.len());
         p.syscalls.remove(i);
         MutationResult::Mutated
     }
@@ -251,10 +295,10 @@ impl SysMutator {
     /// nearly every finding this fuzzer produces, and neither call on its own
     /// gets there.
     fn split_call(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
-        if p.syscalls.len() >= self.max_ops || p.syscalls.is_empty() {
+        if p.syscalls.len() >= self.max_ops || p.syscalls.len() <= self.first_mutable() {
             return MutationResult::Skipped;
         }
-        let i = rng.random_range(0..p.syscalls.len());
+        let i = rng.random_range(self.first_mutable()..p.syscalls.len());
         let orig = p.syscalls[i].clone();
         // Does the original actually produce a descriptor? Only then is there
         // anything for the second half to consume -- and only for the calls
@@ -355,21 +399,23 @@ impl SysMutator {
     }
 
     fn duplicate_call(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
-        if p.syscalls.len() >= self.max_ops || p.syscalls.is_empty() {
+        if p.syscalls.len() >= self.max_ops || p.syscalls.len() <= self.first_mutable() {
             return MutationResult::Skipped;
         }
-        let i = rng.random_range(0..p.syscalls.len());
+        let i = rng.random_range(self.first_mutable()..p.syscalls.len());
         let c = p.syscalls[i].clone();
         p.syscalls.insert(i + 1, c);
         MutationResult::Mutated
     }
 
     fn move_call(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
-        if p.syscalls.len() < 2 {
+        if p.syscalls.len() <= self.first_mutable() + 1 {
             return MutationResult::Skipped;
         }
-        let i = rng.random_range(0..p.syscalls.len());
-        let j = rng.random_range(0..p.syscalls.len());
+        // Both indices stay past the entry, so removing one call and
+        // inserting it at the other can never land at or before index 0.
+        let i = rng.random_range(self.first_mutable()..p.syscalls.len());
+        let j = rng.random_range(self.first_mutable()..p.syscalls.len());
         let sc = p.syscalls.remove(i);
         p.syscalls.insert(j, sc);
         MutationResult::Mutated
@@ -409,7 +455,15 @@ impl SysMutator {
         // the call never reaches the syscall body. Measured over a 400-run
         // run, EINVAL was 23% of every operation the guest executed, and
         // this branch was the largest single source of it.
-        let pinned = matches!(kind, Some(ArgKind::Const) | Some(ArgKind::Flags));
+        //
+        // `Str` is pinned for the same reason as `Const`: the template names
+        // the only values the kernel accepts there, and a random integer in
+        // the filesystem-type slot of `mount` is ENODEV before any filesystem
+        // code runs.
+        let pinned = matches!(
+            kind,
+            Some(ArgKind::Const) | Some(ArgKind::Flags) | Some(ArgKind::Str)
+        );
         // A value somebody reviewed for this (syscall, argument) pair is not
         // a randomisation of a pinned position; it is the reason that
         // position is worth touching at all.
@@ -518,7 +572,7 @@ impl SysMutator {
         let Some(t) = self.table.get(d.nr).cloned() else {
             return MutationResult::Skipped;
         };
-        let at = rng.random_range(0..=p.syscalls.len());
+        let at = rng.random_range(self.first_mutable()..=p.syscalls.len());
         let sc = self.build_call(rng, &t, p);
         p.syscalls.insert(at, sc);
         MutationResult::Mutated
@@ -942,5 +996,50 @@ mod tests {
         }
         assert_eq!(reviewed, [0i64, 2, 3, 4].iter().copied().collect());
         assert!(generic > 0, "the gate must still be drawn sometimes");
+    }
+
+    #[test]
+    fn the_entry_call_is_first_builds_its_strings_and_stays_first() {
+        let table = SysTable::load("syscalls.txt").expect("table");
+        let kb = OpKb::load("operators.txt").expect("knowledge base");
+        let mut m = SysMutator::new(table, 96, None, kb);
+        assert_eq!(m.table.entry, Some(165), "mount is the entry call");
+
+        // Building the entry call yields its three fixed strings as
+        // variables, in the template's order, and a flags word inside the gate.
+        let t = m.table.get(165).cloned().expect("mount template");
+        assert_eq!(t.kinds.len(), 5);
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut seen_types = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let mut p = Prog::default();
+            let sc = m.build_call(&mut rng, &t, &mut p);
+            let strs: Vec<String> = sc.args[..3]
+                .iter()
+                .map(|a| {
+                    assert_eq!(a.is_variable, 1, "source, target and type are variables");
+                    let vi = a.payload as usize;
+                    let v = &p.variables[vi];
+                    assert_eq!(v.vtype, 0x02, "the guest passes a STRING as a pointer");
+                    String::from_utf8_lossy(&v.value[..v.size as usize - 1]).into_owned()
+                })
+                .collect();
+            assert_eq!(strs[0], "/dev/vda");
+            assert_eq!(strs[1], "/mnt");
+            seen_types.insert(strs[2].clone());
+            assert_eq!(sc.args[3].is_variable, 0, "flags is a literal");
+            assert_eq!(sc.args[3].payload as u64 & !0x9ff, 0, "flags inside the gate");
+        }
+        assert_eq!(seen_types, ["ext2"].iter().map(|s| s.to_string()).collect());
+
+        // Whatever the mutation, index 0 is still the entry call.
+        let mut p = Prog::default();
+        let entry = m.build_call(&mut rng, &t, &mut p);
+        p.syscalls.push(entry);
+        for _ in 0..400 {
+            let _ = m.mutate_once(&mut rng, &mut p);
+            assert_eq!(p.syscalls[0].nr, 165, "the mount must stay first");
+            assert!(p.syscalls.len() >= 1);
+        }
     }
 }

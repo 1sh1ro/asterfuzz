@@ -63,9 +63,20 @@ fn parse_minicov_marker(console: &str) -> Option<(String, usize)> {
     found
 }
 
+/// How the guest is started.
+#[derive(Clone, Debug)]
+pub enum Boot {
+    /// A bootable ISO under OVMF. The kernel, its initramfs and the boot
+    /// configuration are whatever the image carries.
+    Iso(PathBuf),
+    /// A kernel ELF and an initramfs handed to QEMU directly. No firmware
+    /// and no ISO: what runs at boot is exactly these two files.
+    Direct { kernel: PathBuf, initrd: PathBuf },
+}
+
 pub struct QemuCfg {
     runtime_dir: PathBuf,
-    pub iso: PathBuf,
+    pub boot: Boot,
     pub seed_image: PathBuf,
     pub target_image: PathBuf,
     pub workload_image: PathBuf,
@@ -91,7 +102,7 @@ impl QemuCfg {
     pub(crate) fn for_run(
         workdir: &Path,
         runtime_dir: &Path,
-        iso: Option<&Path>,
+        boot: Boot,
         seed_image: Option<&Path>,
         accel: &str,
         minicov: Option<PathBuf>,
@@ -113,7 +124,7 @@ impl QemuCfg {
         };
         Self {
             runtime_dir: runtime_dir.to_owned(),
-            iso: iso.map_or_else(|| workdir.join("asterfuzz.iso"), Path::to_owned),
+            boot,
             seed_image: seed_image.map_or_else(|| workdir.join("seed_ext2.img"), Path::to_owned),
             target_image: runtime_dir.join("disk.img"),
             workload_image: runtime_dir.join("ops.img"),
@@ -189,7 +200,22 @@ pub struct QemuExec {
 }
 
 impl QemuExec {
-    pub(crate) fn new(cfg: QemuCfg, profdata: &Path) -> Self {
+    pub(crate) fn new(mut cfg: QemuCfg, profdata: &Path) -> Self {
+        // QEMU's `-kernel` refuses an ELF64 on x86: its multiboot loader
+        // checks `e_machine` and stops at EM_X86_64. The Asterinas kernel is
+        // built as ELF64. osdk's own direct-boot path rewrites that one field
+        // to EM_386, and QEMU then loads the 64-bit segments correctly. The
+        // rewrite is made on a copy, so the kernel the user pointed at is
+        // never touched.
+        if let Boot::Direct { kernel, .. } = &mut cfg.boot {
+            match prepare_direct_kernel(kernel, &cfg.runtime_dir) {
+                Ok(patched) => *kernel = patched,
+                Err(e) => {
+                    eprintln!("[afl] FATAL: cannot prepare kernel {}: {e}", kernel.display());
+                    std::process::exit(2);
+                }
+            }
+        }
         if let Some(dir) = &cfg.minicov {
             eprintln!(
                 "[afl] coverage mode: minicov -> {} (accel={})",
@@ -226,6 +252,32 @@ impl QemuExec {
             last_round_dead: false,
         }
     }
+}
+
+/// Copy `kernel` next to the run's files with `e_machine` set to EM_386.
+///
+/// Returns the copy's path. A kernel that is already EM_386 is copied as is,
+/// so an osdk-patched ELF works too.
+fn prepare_direct_kernel(kernel: &Path, runtime_dir: &Path) -> std::io::Result<PathBuf> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut header = [0u8; 20];
+    std::fs::File::open(kernel)?.read_exact(&mut header)?;
+    if &header[..4] != b"\x7fELF" || header[4] != 2 || header[5] != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a little-endian 64-bit ELF",
+        ));
+    }
+    let out = runtime_dir.join("boot.elf");
+    std::fs::copy(kernel, &out)?;
+    // e_machine sits at offset 18, little endian, two bytes.
+    let mut f = std::fs::OpenOptions::new().write(true).open(&out)?;
+    f.seek(SeekFrom::Start(18))?;
+    f.write_all(&[0x03, 0x00])?;
+    Ok(out)
+}
+
+impl QemuExec {
 
     /// Stage a specific image as the run's filesystem: the pristine seed, one
     /// of the frozen fixtures, or (with -fixture) a pinned one. The
@@ -611,18 +663,38 @@ impl QemuExec {
                 path
             }
         }
-        let mut args = vec![
-            "-drive".into(),
-            format!("file={},format=raw,index=2,media=cdrom", drive_path(&self.cfg.iso)),
-            "-cpu".into(), "Icelake-Server,+x2apic,+vmx".into(),
+        // The boot method decides what QEMU loads and which CPU model it
+        // needs: the ISO carries its own boot chain under OVMF, while direct
+        // boot hands QEMU the kernel and the initramfs and nothing else.
+        let mut args: Vec<String> = match &self.cfg.boot {
+            Boot::Iso(iso) => vec![
+                "-drive".into(),
+                format!("file={},format=raw,index=2,media=cdrom", drive_path(iso)),
+                "-cpu".into(), "Icelake-Server,+x2apic,+vmx".into(),
+                "-machine".into(), "q35,kernel-irqchip=split".into(),
+            ],
+            Boot::Direct { kernel, initrd } => vec![
+                "-kernel".into(), drive_path(kernel).into_owned(),
+                "-initrd".into(), drive_path(initrd).into_owned(),
+                // The guest's own init mounts nothing: the program's first
+                // call is the mount. loglevel and the console are what the
+                // kernel prints and where.
+                "-append".into(), "loglevel=error earlycon console=ttyS0".into(),
+                "-cpu".into(), "max".into(),
+                "-machine".into(), "q35".into(),
+                // A coverage dump reads guest memory after the kernel has
+                // halted; the VM must still exist for that.
+                "-no-shutdown".into(),
+            ],
+        };
+        args.extend([
             "-smp".into(), "1".into(),
             "-m".into(), "1G".into(),
             "--no-reboot".into(),
-            "-machine".into(), "q35,kernel-irqchip=split".into(),
             "-accel".into(), self.cfg.accel.clone(),
             "-serial".into(), format!("file:{}", console.display()),
             "-display".into(), "none".into(),
-        ];
+        ]);
         let (fs_format, workload_options) = if let Some((qmp, monitor)) = snapshot_sockets {
             args.extend([
                 "-no-shutdown".into(),
@@ -651,8 +723,12 @@ impl QemuExec {
             "virtio-blk-pci,bus=pcie.0,addr=0xd,drive=x3,serial=vw2,\
              disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1".into(),
             "-drive".into(), format!("if=none,format=raw,id=x3,file={}{workload_options}", drive_path(workload)),
-            "-bios".into(), self.cfg.ovmf.display().to_string(),
         ]);
+        if let Boot::Iso(_) = self.cfg.boot {
+            args.extend([
+                "-bios".into(), self.cfg.ovmf.display().to_string(),
+            ]);
+        }
         args
     }
 }
@@ -925,7 +1001,7 @@ mod tests {
     #[test]
     fn the_executor_starts_with_no_deaths_and_no_recoveries() {
         let dir = std::env::temp_dir();
-        let cfg = QemuCfg::for_run(&dir, &dir, None, None, "kvm", None);
+        let cfg = QemuCfg::for_run(&dir, &dir, Boot::Iso(dir.join("asterfuzz.iso")), None, "kvm", None);
         let exec = QemuExec::new(cfg, Path::new("unused"));
         assert_eq!(exec.guest_deaths, 0);
         assert_eq!(exec.guest_recoveries, 0);
@@ -936,8 +1012,8 @@ mod tests {
         let workdir = Path::new("/work dir");
         let runtime = workdir.join("w1");
         let coverage = workdir.join("mc/w1");
-        let cfg = QemuCfg::for_run(workdir, &runtime, None, None, "tcg", Some(coverage.clone()));
-        assert_eq!(cfg.iso, workdir.join("asterfuzz.iso"));
+        let cfg = QemuCfg::for_run(workdir, &runtime, Boot::Iso(workdir.join("asterfuzz.iso")), None, "tcg", Some(coverage.clone()));
+        assert!(matches!(cfg.boot, Boot::Iso(p) if p == workdir.join("asterfuzz.iso")));
         assert_eq!(cfg.seed_image, workdir.join("seed_ext2.img"));
         assert_eq!(cfg.target_image, runtime.join("disk.img"));
         assert_eq!(cfg.workload_image, runtime.join("ops.img"));
@@ -952,7 +1028,7 @@ mod tests {
         let workdir = Path::new("/work dir");
         let iso = Path::new("/image dir/custom.iso");
         let seed = Path::new("/image dir/custom.img");
-        let cfg = QemuCfg::for_run(workdir, workdir, Some(iso), Some(seed), "kvm", None);
+        let cfg = QemuCfg::for_run(workdir, workdir, Boot::Iso(iso.to_path_buf()), Some(seed), "kvm", None);
         assert_eq!(cfg.seed_image, seed);
         let exec = QemuExec::new(cfg, Path::new("unused"));
         let args = exec.qemu_args();

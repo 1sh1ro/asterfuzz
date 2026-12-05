@@ -42,7 +42,7 @@ use libafl::inputs::Input;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-use executor::{QemuCfg, QemuExec};
+use executor::{Boot, QemuCfg, QemuExec};
 use input::SysInput;
 use mutator::SysMutator;
 use operators::OpKb;
@@ -209,11 +209,24 @@ fn main() {
     };
 
     let minicov = options.coverage.as_ref().map(|_| options.worker_dir(options.workdir.join("mc")));
-    let cfg = QemuCfg::for_run(&options.workdir, &runtime_dir, options.iso.as_deref(),
+    // Direct boot when a kernel was named, else the ISO. The pair has been
+    // checked to be complete by the option parser.
+    let boot = match (options.kernel.clone(), options.initrd.clone()) {
+        (Some(kernel), Some(initrd)) => Boot::Direct { kernel, initrd },
+        _ => Boot::Iso(options.iso.clone().unwrap_or_else(|| options.workdir.join("asterfuzz.iso"))),
+    };
+    let cfg = QemuCfg::for_run(&options.workdir, &runtime_dir, boot,
         options.seed_image.as_deref(), &options.accel, minicov);
     let mut exec = QemuExec::new(cfg, &profdata_bin);
     eprintln!("[afl] seed image: {}", exec.cfg.seed_image.display());
-    eprintln!("[afl] guest ISO: {}", exec.cfg.iso.display());
+    match &exec.cfg.boot {
+        Boot::Iso(iso) => eprintln!("[afl] guest ISO: {}", iso.display()),
+        Boot::Direct { kernel, initrd } => eprintln!(
+            "[afl] direct boot: kernel {} initrd {}",
+            kernel.display(),
+            initrd.display()
+        ),
+    }
     let mut oracle = Oracle::new(&manifest_dir.join("oracle_bridge.py").to_string_lossy(), &out_dir);
     oracle.set_post_image(Some(exec.cfg.target_image.clone()));
     if let Some(lib) = lkl_lib {
@@ -405,7 +418,23 @@ fn main() {
     // the count is the whole state.
     let mut corpus: usize = 0;
 
-    let seeds = load_seeds(&seed_dir.to_string_lossy());
+    let mut seeds = load_seeds(&seed_dir.to_string_lossy());
+    // A program that does not open with the entry call has nothing for its
+    // later calls to act on, so every seed gets one. Counted, because a
+    // corpus that needed this on every entry is a corpus written against a
+    // different contract.
+    {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut prefixed = 0usize;
+        for s in seeds.iter_mut() {
+            if mutator.ensure_entry(&mut rng, &mut s.prog) {
+                prefixed += 1;
+            }
+        }
+        if prefixed > 0 {
+            eprintln!("[afl] {prefixed} of {} seeds lacked the entry call; added", seeds.len());
+        }
+    }
     eprintln!(
         "[afl] seeds={} budget={} boot_timeout={}s",
         seeds.len(),
@@ -2297,6 +2326,20 @@ fn write_queue_entry(
     let _ = std::fs::write(queue_dir.join(format!("{tag}.feats")), format!("{body}\n"));
 }
 
+/// A dedup key turned into something a filesystem accepts as a name.
+///
+/// L1 keys are prose (`init process terminates with code 0`), and L2 keys
+/// carry the syscall and errno (`openat:13:2`). Neither is a file name on
+/// every filesystem, and a finding that cannot be written is a finding lost.
+fn safe_file_stem(key: &str) -> String {
+    let cleaned: String = key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() { "finding".to_string() } else { trimmed.to_string() }
+}
+
 /// Record the findings of one round: log the ones that are new to this run,
 /// keep them all in `findings.json`, and save the exact input that produced
 /// them next to the report.
@@ -2368,7 +2411,7 @@ fn record_findings(
     // than another finding's.
     for f in fs {
         let path = std::path::Path::new(out_dir)
-            .join(format!("{}_{}.prog", f.dedup, input.prog.syscalls.len()));
+            .join(format!("{}_{}.prog", safe_file_stem(&f.dedup), input.prog.syscalls.len()));
         if let Err(e) = input.to_file(&path) {
             eprintln!("[afl] WARNING: could not write {}: {e}", path.display());
         }

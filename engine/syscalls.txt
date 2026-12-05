@@ -84,3 +84,4 @@
 439	faccessat2	Dptt		ACCESS_MODE:7,FACCESSAT2_FLAGS:1300	E,0
 452	fchmodat2	Dpit		AT_FLAGS:1f00	0
 458	listmount	ibii			
+165	mount	sssti		MOUNT_FLAGS:9ff	0	/dev/vda;/mnt;ext2	entry

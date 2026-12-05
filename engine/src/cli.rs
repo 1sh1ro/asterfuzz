@@ -9,7 +9,9 @@ Run options:
   -workdir DIR            Run directory (default: current directory); results in DIR/out
   -seed N                 Random seed (default: 0)
   -iso FILE               Guest ISO (default: WORKDIR/asterfuzz.iso)
-  -seedimg FILE           Initial filesystem (default: WORKDIR/seed_ext2.img)
+  -kernel FILE            Boot this kernel ELF directly instead of an ISO.
+                          Needs -initrd; the two replace -iso.
+  -initrd FILE            Initramfs for -kernel.
   -seeds DIR              Program seeds (default: REPO/canary/cases)
   -repo DIR               AsterFuzz checkout for bundled assets and tools
   -accel kvm|tcg          QEMU acceleration (default: kvm)
@@ -28,6 +30,8 @@ pub(crate) struct Options {
     pub workdir: PathBuf,
     pub repo: PathBuf,
     pub iso: Option<PathBuf>,
+    pub kernel: Option<PathBuf>,
+    pub initrd: Option<PathBuf>,
     pub seed_image: Option<PathBuf>,
     pub seeds: Option<PathBuf>,
     pub lkl: Option<PathBuf>,
@@ -71,6 +75,8 @@ impl Options {
                 "-workdir" => options.workdir = cwd.join(value()?),
                 "-repo" => options.repo = cwd.join(value()?),
                 "-iso" => options.iso = Some(cwd.join(value()?)),
+                "-kernel" => options.kernel = Some(cwd.join(value()?)),
+                "-initrd" => options.initrd = Some(cwd.join(value()?)),
                 "-seedimg" => options.seed_image = Some(cwd.join(value()?)),
                 "-seeds" => options.seeds = Some(cwd.join(value()?)),
                 "-fixtures" => options.fixtures = Some(cwd.join(value()?)),
@@ -109,6 +115,14 @@ impl Options {
             if options.workers <= 1 || id >= options.workers {
                 return Err("worker index outside the configured worker count".into());
             }
+        }
+        // Direct boot is a pair: a kernel with no initramfs has nothing to
+        // run, and an initramfs with no kernel is never reached.
+        if options.kernel.is_some() != options.initrd.is_some() {
+            return Err("-kernel and -initrd go together".into());
+        }
+        if options.kernel.is_some() && options.iso.is_some() {
+            return Err("-kernel boots instead of an ISO; pass one or the other".into());
         }
         Ok(options)
     }
