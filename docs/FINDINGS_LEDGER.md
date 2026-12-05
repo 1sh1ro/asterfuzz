@@ -1100,6 +1100,29 @@ was — an overnight window is still the only adjudicator that can move it
 Artifacts: `/home/ubuntu/af14/fk2_{on,off}{1..10}/{log,mc,out}` (~8,940
 blobs, ~127 GB).
 
+## 1i. The three filesystems, measured on the current tree
+
+One campaign per filesystem, same harness, same model, `-coverage`:
+
+| fs | wall | boots | corpus | distinct findings | hangs | layers |
+|---|---|---|---|---|---|---|
+| ext2 | 10 min | 56 | 45 | 9 | 1 | L1 + L2 + L3 all applied |
+| exFAT | 20 min | 136 | 100 | 9 | 3 | L1 + L2 + L3 all applied |
+| ramfs | 3 min | 44 | 38 | 0 | 0 | L1 + L2 applied, L3 integrity skipped (no post-state) |
+
+The exFAT findings include three L3 `preserved` cases -- a path the guest
+listed before the program is gone from the remount of a volume the program
+never wrote -- one of which (`8c883f87f4f4`) reproduces across seeds, and one
+`content` case where a file the program never wrote changed bytes.
+
+The ext2 number is the one to read carefully. A run before the two harness
+fixes below reported 27 distinct findings, most of them manufactured: a path
+position drawing a literal address (`mkdirat(0x400000)` succeeded because
+sysexec's mmap landed there) and a scalar position pointing at a string
+variable (`fchownat(uid=<a path string>)` wrote those ASCII bytes into the
+inode's uid). After both fixes the same campaign reports 9, and what remains
+is behaviour of the guest, not of the harness.
+
 ## 2. Withdrawn
 
 | claim | why it is gone |
