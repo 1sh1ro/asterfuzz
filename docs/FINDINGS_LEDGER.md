@@ -1133,7 +1133,14 @@ Of the 9 that remain, not all survived checking:
   a scalar equality the listing does not show. Unverified.
 * The `preserved` and `content` signatures are the ones with evidence: both
   come from comparing the kernel's own two listings and bytes it wrote
-  itself, and `preserved:8c883f87f4f4` reproduces across seeds on exFAT.
+  itself. `preserved:8c883f87f4f4` is **confirmed directly**: in
+  `exfat-long2/out/seed11.console` and `exfat-m6/out/seed11.console` — two
+  independent campaigns — `parse_ls` finds `/D3/S2` in the pre-program
+  listing and not in the post-program one, and the program names no path
+  under `/D3`. A file the guest listed before it ran is gone after it ran,
+  on a volume the program never wrote. That is a readdir defect in the
+  exFAT driver, and it is the first finding this harness produced on its
+  own rather than by a hand-built poke.
 
 A finding is what a rerun shows, not what one line of one log says. The
 three unverified signatures above are kept as leads, not as results.
