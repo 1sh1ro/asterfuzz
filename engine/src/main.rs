@@ -666,7 +666,7 @@ fn main() {
                         break;
                     }
                     let empty = SysInput::new(prog::Prog::default());
-                    let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &empty, *fx, None) {
+                    let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &empty, &fixtures, *fx, None) {
                         Ok(r) => r,
                         Err(e) => {
                             fails += 1;
@@ -768,15 +768,26 @@ fn run_round(
     pool: &mut Option<SnapshotPool>,
     oracle: &mut Oracle,
     input: &SysInput,
+    fixtures: &[std::path::PathBuf],
     fixture: usize,
     lkl_ctx: Option<(&str, &std::path::Path, &std::path::Path, &std::path::Path, &str)>,
 ) -> Result<executor::RunResult, String> {
+    // The one image this round runs against, resolved from the same list the
+    // oracle will judge against. It used to be resolved twice -- here from
+    // the snapshot pool, falling back to the pristine seed when there was no
+    // pool (every cold-boot run), and in the oracle call from `fixtures[fx]`
+    // -- so a cold run staged the pristine seed while the oracle was told it
+    // was judging fix3. The image dimension never reached the guest.
+    let fixture_image = fixtures
+        .get(fixture)
+        .cloned()
+        .unwrap_or_else(|| exec.cfg.seed_image.clone());
     oracle.set_lkl_trace(None);
     let lkl_image = pool
         .as_ref()
         .and_then(|p| p.image(fixture))
         .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| exec.cfg.seed_image.clone());
+        .unwrap_or_else(|| fixture_image.clone());
     let lkl_job = lkl_ctx.and_then(|(py, script, lib, workdir, tag)| {
         match oracle::LklJob::spawn(py, script, lib, &lkl_image, input, workdir, tag) {
             Ok(j) => Some(j),
@@ -811,11 +822,14 @@ fn run_round(
     // here: the snapshot path above set the oracle's post-image to the
     // snapshot's export, and that pathname would otherwise survive into a
     // round that ran cold and produced no export at all.
+    // `fixture_image` is already the snapshot pool's image for this index
+    // when there is a pool, else the fixture list's, else the seed: the
+    // same resolution the oracle call below makes.
     let stage_src = pool
         .as_ref()
         .and_then(|p| p.image(fixture))
         .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| exec.cfg.seed_image.clone());
+        .unwrap_or_else(|| fixture_image.clone());
     exec.stage_image(&stage_src)
         .map_err(|e| format!("cannot stage {}: {e}", stage_src.display()))?;
     oracle.set_post_image(Some(exec.cfg.target_image.clone()));
@@ -944,7 +958,7 @@ fn run_round(
                 seed_tag.as_str(),
             )
         });
-        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &s, seed_fixture, lkl_ctx) {
+        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &s, &fixtures, seed_fixture, lkl_ctx) {
             Ok(r) => r,
             Err(e) => {
                 // Consecutive launch failures mean the environment is broken
@@ -1328,7 +1342,7 @@ fn run_round(
                 iter_tag.as_str(),
             )
         });
-        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &inp, fx, lkl_ctx) {
+        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &inp, &fixtures, fx, lkl_ctx) {
             Ok(r) => r,
             Err(e) => {
                 launch_failures += 1;
@@ -1401,6 +1415,13 @@ fn run_round(
                 Vec::new()
             }
         };
+        // Which image this round ran against, so the image dimension is
+        // auditable after the fact: a run that drew dirty fixtures but
+        // staged the pristine seed every time (the old cold-boot bug) looks
+        // identical to one that never drew them unless this line exists.
+        if !fs.is_empty() || fx != 0 {
+            eprintln!("[afl] it{i}: fix{fx} ({}) findings={}", fixtures[fx].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), fs.len());
+        }
         let novel = record_findings(&mut dedup, &mut all_findings, &mut known_findings,
                                    &baseline, &out_dir, &fs, &inp, &tag);
 
