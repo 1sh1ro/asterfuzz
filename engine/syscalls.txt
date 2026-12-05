@@ -42,6 +42,7 @@
 137	statfs	pb			
 138	fstatfs	ab			
 162	sync				
+165	mount	sssti		MOUNT_FLAGS:9ff	0	/dev/vda;/mnt;ext2	entry
 188	setxattr	ppiit		XATTR_FLAGS:3	E
 189	lsetxattr	ppiit		XATTR_FLAGS:3	E
 190	fsetxattr	apiii			
@@ -84,4 +85,3 @@
 439	faccessat2	Dptt		ACCESS_MODE:7,FACCESSAT2_FLAGS:1300	E,0
 452	fchmodat2	Dpit		AT_FLAGS:1f00	0
 458	listmount	ibii			
-165	mount	sssti		MOUNT_FLAGS:9ff	0	/dev/vda;/mnt;ext2	entry
