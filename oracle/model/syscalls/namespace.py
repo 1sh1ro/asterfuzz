@@ -98,7 +98,11 @@ class _NamespaceOps:
             return e
         if rmdir:
             if p == "":
-                return E_INVAL
+                # The mount point itself. Measured on ramfs: rmdir of the
+                # mount point answers EBUSY (16), not EISDIR or EINVAL --
+                # there is a filesystem on it.
+                from oracle.model.errors import E_BUSY
+                return E_BUSY if self.mount_point else E_INVAL
             if node["type"] != "dir":
                 return E_NOTDIR
         elif node["type"] == "dir":

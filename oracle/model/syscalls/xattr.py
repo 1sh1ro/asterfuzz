@@ -171,6 +171,13 @@ class _XattrOps:
         """
         return E_OK
     def sc_listxattr(self, sc):
+        # The size is validated before the path is read: measured on exFAT,
+        # `listxattr(path, buf, -2)` answers E2BIG (7) for a file that
+        # exists, where the capability gate alone answered EOPNOTSUPP. A
+        # negative size is not a buffer the kernel can write into.
+        size = self._int(self._a(sc, 2))
+        if size < 0:
+            return 7  # E2BIG
         e, node, _ = self._lookup(self._path_of(self._a(sc, 0)))
         if e:
             return e

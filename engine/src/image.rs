@@ -360,6 +360,24 @@ pub fn pool_from_image(img: &[u8]) -> Option<PathPool> {
     Some(pool)
 }
 
+/// The path pool for a filesystem that mounts empty: just the root.
+///
+/// ramfs starts with nothing on it, so every "existing" path the seed tree
+/// would name is a lie -- `openat("/mnt/d1/a_rw")` answers ENOENT, and the
+/// model (correctly) agrees, so the round judges cleanly but reaches no
+/// code. With only the root in the pool, every path a call names is a
+/// fresh one under it (`fresh_path`), and a program builds the filesystem
+/// it then exercises: mkdirat, openat O_CREAT, write, readdir over what it
+/// made. That is the only corpus shape an empty filesystem can be tested
+/// with.
+pub fn pool_for_empty_fs() -> PathPool {
+    PathPool {
+        objs: vec![Obj { path: String::new(), kind: Kind::Dir }],
+        dirs: vec![0],
+        non_dirs: Vec::new(),
+    }
+}
+
 /// The path pool for a filesystem without an image dimension (ramfs) or one
 /// the engine cannot parse (exfat): the shared seed tree `oracle/fs/base.py`
 /// stages on every mountable filesystem. The engine's ext2 reader cannot

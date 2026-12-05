@@ -25,12 +25,15 @@ class _MountOps:
         if flags & ~0x9FF:
             return E_INVAL
         # MS_REMOUNT (32) asks the kernel to change the flags of an existing
-        # mount. The program's mount is the *first* mount of this volume, so
-        # there is nothing to remount: measured, the guest answers EINVAL
-        # where the old model answered 0 and every later call in the program
-        # was then judged against a filesystem that was never mounted.
-        if flags & 32:
+        # mount. On the *first* mount of the volume there is nothing to
+        # remount and the guest answers EINVAL (measured). A second plain
+        # `mount` of the same source later in the program is different:
+        # ramfs stacks it and succeeds, exFAT/ext2 refuse with EBUSY. Only
+        # the remount bit is refused here; a later plain mount is judged on
+        # what it does to the tree, which for a stacking mount is nothing.
+        if flags & 32 and not self.mounted_once:
             return E_INVAL
+        self.mounted_once = True
         # A filesystem type the kernel has no driver for is ENODEV. The
         # engine mounts one of the three it can build: ext2, exfat (both
         # registered in `fs/fs_impls/mod.rs`) or ramfs. The set is not the

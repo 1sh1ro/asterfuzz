@@ -114,7 +114,18 @@ fn main() {
     let seed = options.seed;
     let repo_root = &options.repo;
     let manifest_dir = repo_root.join("engine");
-    let seed_dir = options.seeds.clone().unwrap_or_else(|| repo_root.join("canary/cases"));
+    // The committed corpus was written against a populated ext2 image: it
+    // opens paths that exist. ramfs mounts empty, so those seeds answer
+    // ENOENT on their first call and reach nothing; its own corpus builds
+    // the filesystem first (mkdir, open O_CREAT, write) and then exercises
+    // what it built.
+    let seed_dir = options.seeds.clone().unwrap_or_else(|| {
+        if options.fs == "ramfs" {
+            repo_root.join("engine/ramfs-seeds")
+        } else {
+            repo_root.join("canary/cases")
+        }
+    });
     let lkl_replay_script = repo_root.join("tools/lkl_replay.py");
     let lkl_lib = &options.lkl;
     let snapshot_mode = options.snapshot;
@@ -468,9 +479,15 @@ fn main() {
             .ok()
             .and_then(|b| image::pool_from_image(&b))
     } else {
-        // exFAT and ramfs: the engine's ext2 reader cannot walk the image
-        // (and ramfs mounts nothing), so the pool is the shared seed tree.
-        Some(image::pool_from_seed_tree(options.fs == "exfat"))
+        if options.fs == "ramfs" {
+            // ramfs mounts empty: the only truthful "existing" path is the
+            // root, and every call names a fresh one under it.
+            Some(image::pool_for_empty_fs())
+        } else {
+            // exFAT: the engine's ext2 reader cannot walk the image, so the
+            // pool is the shared seed tree.
+            Some(image::pool_from_seed_tree(true))
+        }
     };
     match &pool {
         Some(p) if options.fs == "ext2" => eprintln!(

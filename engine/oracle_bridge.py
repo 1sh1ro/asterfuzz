@@ -140,13 +140,24 @@ def main(argv):
     elif fs == "exfat":
         if fs_tree is not None:
             seed = M.tree_from_engine_json(fs_tree, str.upper)
-        # The model replays against a *mounted* filesystem. If the guest's
-        # mount did not succeed -- `flags` can carry MS_REMOUNT, which exFAT
-        # answers EINVAL, and a corrupted volume can answer anything -- then
-        # every later call is against no filesystem at all, and a model that
-        # assumed the mount would predict ENOENT/success for a tree nobody
-        # mounted. Measured: seed4 mounts with flags=32, gets EINVAL, and
-        # the model's truncate expectation becomes a phantom finding.
+    else:  # ramfs
+        # ramfs mounts empty and supports the full POSIX surface (measured:
+        # mkdir/open/symlink/setxattr/getxattr all succeed, a cross-user
+        # unlink is EACCES). Its model is an empty tree with ext2's
+        # capabilities: the program builds the filesystem as it goes, and L2
+        # judges every call against what the earlier calls created.
+        seed = M.Tree()
+        image = None
+        post_image = None
+        # `strict_image` asks whether the model's starting tree is exactly
+        # what the guest mounted. For ramfs that is trivially true -- both
+        # are empty -- so the errno matrix is sound without an image.
+        strict = not dirty
+    # The mount gate applies to every filesystem whose model assumes a mount
+    # happened: a failed first mount means every later call runs against
+    # nothing. exFAT's `flags` can carry MS_REMOUNT (EINVAL) and a corrupted
+    # volume can answer anything; ramfs refuses a bad flag word too.
+    if fs in ("exfat", "ramfs"):
         mounted = True
         ops = prog.syscalls
         if ops and ops[0].name == "mount":
@@ -159,10 +170,6 @@ def main(argv):
         # already handles (model_replay=None); the strict comparison needs
         # one, so it stays off in that case.
         strict = strict and seed is not None
-    else:  # ramfs
-        strict = False
-        image = None
-        post_image = None
     # What the filesystem can represent. The handlers encode POSIX-on-ext2;
     # on exFAT a symlink, a FIFO or an xattr is refused by the guest, and a
     # model that assumed otherwise would read every such program as a
@@ -171,6 +178,9 @@ def main(argv):
     if fs == "exfat":
         from oracle import caps as C
         caps = C.EXFAT
+    elif fs == "ramfs":
+        from oracle import caps as C
+        caps = C.EXT2
     replay = (M.SysReplay(prog, seed, caps).replay() if seed is not None else None)
 
     out = OR.check(

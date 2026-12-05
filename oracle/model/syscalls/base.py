@@ -57,6 +57,9 @@ class _BaseOps:
         self.mount_point: str = ""
         # MS_RDONLY on the mount: a write answers EROFS.
         self.read_only: bool = False
+        # Whether a mount already happened in this program, so a second
+        # mount is not mistaken for the entry mount.
+        self.mounted_once: bool = False
         # What this filesystem can represent. A handler that assumes a
         # symlink, a mode bit or an xattr on a volume that has none predicts
         # success where the guest answers EINVAL -- every such program would

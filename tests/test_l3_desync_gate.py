@@ -59,8 +59,14 @@ def test_a_failed_umount_silences_the_tree_comparison():
         model = object()
         strict_image = True
         umount_failed = False
+        # The post-state listing. A filesystem whose init takes no snapshot
+        # (ramfs) has none, and the comparison has nothing to compare then.
+        real_ls = {"": {"type": "dir"}}
 
     r = R()
     assert IntegrityOracle().applies(r)
     r.umount_failed = True
     assert not IntegrityOracle().applies(r)
+    r.umount_failed = False
+    r.real_ls = None
+    assert not IntegrityOracle().applies(r), "no post-state: nothing to compare"
