@@ -1143,6 +1143,19 @@ and is out of date; the corrected state is:
   `cluster_id * cluster_size`, returning bytes from the wrong disk offset;
   and a valid size larger than the allocated chain returns `EINVAL` on the
   first read past the chain.
+* `FAT-chain self-loop hangs mount`, first auto-reproduced by the engine's
+  growing image pool (2026-12-05, `-fs exfat`, 30 min, seed 11): round 30
+  derived an image whose `FAT[5]` (the root cluster) reads `0x5` instead of
+  `0xFFFFFFFF`, mount never returned, and L1 reported `hang:timeout` after
+  the 150 s QEMU deadline. The finding record carries the image
+  (`images/it30.img`, `image_id c04e9d6f287107ba`) and the replayable
+  program (`int30.prog`), so the divergence is one boot away. This was
+  measured earlier only as a hand-built poke; the path from a growing pool
+  (25 % of rounds derive one image step further from the parent's, a kept
+  entry is bound to its image and later mutations replay against the same
+  bytes) found it on its own. Same campaign: 43 derived images, dirty
+  rounds averaged +44 features against +4 clean — 87 % of the coverage
+  growth came from rounds on mutated images.
 * A separate current-kernel defect blocks ordinary `mkfs.exfat` fixtures:
   the driver computes the stream name hash from the original case even
   though the on-disk hash covers the uppercase name. Every lowercase entry

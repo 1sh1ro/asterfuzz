@@ -156,11 +156,15 @@ exFAT 和 ramfs 的运行只有崩溃、挂死和内核自述的前后状态能�
 
 | `-fs` | 镜像变异 | 在哪 |
 |---|---|---|
-| `ext2` | 启动时经 `oracle.fixtures` 冻结 4 个 fixture（Python 变异器，`mountable()` 门） | `oracle/fs/ext2/` |
-| `exfat` | 启动时在 Rust 里冻结 4 个 fixture：结构化 poke（FAT 链自指、首簇置 0/1、valid size 超出簇链）、元数据区 havoc、簇对齐 splice；`usable()` 可挂载门 + 树变化门 | `engine/src/exfat.rs` |
+| `ext2` | 启动时经 `oracle.fixtures` 冻结 4 个 fixture（Python 变异器，`mountable()` 门），之后池不变 | `oracle/fs/ext2/` |
+| `exfat` | 启动时在 Rust 里建 4 个 fixture：结构化 poke（FAT 链自指、首簇置 0/1、valid size 超出簇链）、元数据区 havoc、簇对齐 splice；`usable()` 可挂载门 + 树变化门 + 池内去重。**运行中池会增长**（见下） | `engine/src/exfat.rs` |
 | `ramfs` | 无（内存盘） | — |
 
-exFAT 的每轮以 25% 概率挂脏 fixture，和 ext2 一样。Python 侧的 exFAT 驱动已删除，`engine/src/exfat.rs` 是仓库里唯一的 exFAT 解析器；它的测试带着一个真实 `newfs_exfat` 卷的引导区校验和向量（`0x4127441f`），所以它不可能只和自己达成一致。
+exFAT 的镜像维度和程序维度一样有反馈闭环。每条语料条目记住它触达新代码时挂的那张盘（`SysInput.fixture`）：
+一轮的镜像默认就是父辈的盘；25% 的轮次在父辈的盘之上再派生一层（`exfat::mutate`），派生盘写进 `<runtime>/images/it<N>.img`，
+能挂载才进池；派生轮若触达新代码被保留，这条语料就绑定那张新盘，后续从它变异的程序都复现同一组字节。
+日志里 `it<N>: fix<K>` 是本轮实际挂的池索引，`it<N> parent=pool[P] ... img=K kept=true` 里 `img≥5` 表示派生盘被保留。
+Python 侧的 exFAT 驱动已删除，`engine/src/exfat.rs` 是仓库里唯一的 exFAT 解析器；它的测试带着一个真实 `newfs_exfat` 卷的引导区校验和向量（`0x4127441f`），所以它不可能只和自己达成一致。
 
 ## Worker 与语料
 

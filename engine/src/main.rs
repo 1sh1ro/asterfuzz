@@ -492,6 +492,16 @@ fn main() {
             exec.cfg.seed_image.display()
         ),
     }
+
+    // The image dimension's working set for a run that derives images: the
+    // directory derived images are written to, and the seed's bytes as the
+    // splice donor (the same role `base` plays in `build_fixtures`).
+    let imgdir = runtime_dir.join("images");
+    std::fs::create_dir_all(&imgdir).unwrap_or_else(|e| startup_error(format!("{}: {e}", imgdir.display())));
+    let seed_bytes = std::fs::read(&exec.cfg.seed_image).unwrap_or_default();
+    if options.fs == "exfat" {
+        eprintln!("[afl] image dimension: derives from the seed at P_DIRTY, kept images join the pool");
+    }
     let mut mutator = SysMutator::new(table, 48, pool, kb);
 
     // The queue of inputs the run kept. This used to be libAFL's `StdState` +
@@ -1232,26 +1242,16 @@ fn run_round(
                 );
             }
         }
-        // Image first: which filesystem this input runs against is drawn
-        // before the program is mutated, and it stays fixed while the
-        // program's mutation steps run. Zero means the pristine seed; anything
-        // else is one of the frozen fixtures. A pinned index skips the draw --
-        // the image dimension is then held constant on purpose.
-        let fx = force_fixture.unwrap_or_else(|| {
-            if fixtures.len() > 1 && rng.random_bool(P_DIRTY) {
-                1 + rng.random_range(0..(fixtures.len() - 1) as u64) as usize
-            } else {
-                0
-            }
-        });
         // Every so often, take an input another worker found interesting and
         // mutate *that* instead of this worker's own pool. Without this,
         // each worker explores its own neighbourhood and the run is N
-        // fuzzers side by side rather than one campaign. The input joins
-        // this worker's pool too, so it is not replayed once and forgotten.
-        // A flag for whether the parent of this round came from the shared
-        // corpus. It is what the mutation-yield metric is about: the
-        // question is not how many inputs the workers handed over, but
+        // fuzzers side by side instead of one campaign. The input joins
+        // this worker's pool too, so it is not replayed once and forgotten,
+        // and it joins *before* the queue walk so the walk can pick it; the
+        // image is then derived after the walk, from whichever parent won.
+        //
+        // `parent_from_shared` is what the mutation-yield metric is about:
+        // the question is not how many inputs the workers handed over, but
         // what came of mutating them.
         let mut parent_from_shared = false;
         if let Some(sc) = shared.as_mut() {
@@ -1277,8 +1277,38 @@ fn run_round(
                 }
             }
         }
-        // Image drawn and fixed; then the parent (AFL queue walk).
+        // Parent first (AFL queue walk), then the image. The order used to
+        // be the other way round, with the image drawn from the frozen pool
+        // before the parent was known; a corpus entry now remembers the
+        // image it reached new code on, and the image dimension derives
+        // from that, so the parent has to be picked first.
         let (parent_idx, base) = pick_queue(&pool, &mut pool_cursor);
+        // The image this round runs against: the parent's, by default, so a
+        // program kept from a dirty round is replayed and mutated against
+        // the image it was found on. At P_DIRTY the image is *derived* one
+        // step further from the parent's (the seed when the parent has
+        // none): the image dimension mutates like the program does, and a
+        // derived image that reaches new code joins the pool as a new
+        // fixture its keeper is bound to. A pinned index skips all of this
+        // -- the image dimension is then held constant on purpose.
+        let mut derived: Option<std::path::PathBuf> = None;
+        let fx = if let Some(pinned) = force_fixture {
+            pinned
+        } else if options.fs == "exfat" && rng.random_bool(P_DIRTY) {
+            let src = base
+                .fixture
+                .clone()
+                .unwrap_or_else(|| exec.cfg.seed_image.clone());
+            match derive_fixture(&mut fixtures, &imgdir, &src, &seed_bytes, i, &mut rng) {
+                Some((ix, path)) => {
+                    derived = Some(path);
+                    ix
+                }
+                None => fixture_index_of(&fixtures, base.fixture.as_deref()),
+            }
+        } else {
+            fixture_index_of(&fixtures, base.fixture.as_deref())
+        };
         let mut inp = base.clone();
         let nsteps = 1 + rng.random_range(0..3);
         let mut changed = false;
@@ -1443,6 +1473,13 @@ fn run_round(
             parent_idx,
             nsteps,
             fixture: fx,
+            derived: derived.clone(),
+            parent_image: base
+                .fixture
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "-".into()),
             input: inp.clone(),
             novel,
             parent_from_shared,
@@ -1872,6 +1909,41 @@ fn pick_queue(pool: &[SysInput], cursor: &mut usize) -> (usize, SysInput) {
     (i, pool[i].clone())
 }
 
+/// The pool index of `image`, or 0 when it is none or not in the pool. A
+/// corpus entry's image is always one the pool holds (it was added when the
+/// image was derived, or it is the seed), so the fallback is for an entry
+/// loaded from a queue whose image file has since gone.
+fn fixture_index_of(fixtures: &[std::path::PathBuf], image: Option<&std::path::Path>) -> usize {
+    image
+        .and_then(|p| fixtures.iter().position(|f| f == p))
+        .unwrap_or(0)
+}
+
+/// Derive one image from `src` and, when the guest can mount it, add it to
+/// the pool. Returns the new index and its path. The derived image is
+/// written under `imgdir` as `it{round}.img`, so a kept corpus entry's
+/// `fixture` names a file that outlives the run; the pool only grows at its
+/// tail, so the snapshot pool's indices (built at startup for the frozen
+/// fixtures) stay aligned with it.
+fn derive_fixture(
+    fixtures: &mut Vec<std::path::PathBuf>,
+    imgdir: &std::path::Path,
+    src: &std::path::Path,
+    donor: &[u8],
+    round: u64,
+    rng: &mut impl rand::Rng,
+) -> Option<(usize, std::path::PathBuf)> {
+    let base = std::fs::read(src).ok()?;
+    let cand = exfat::mutate(&base, donor, rng);
+    if !exfat::usable(&cand) {
+        return None;
+    }
+    let path = imgdir.join(format!("it{round}.img"));
+    std::fs::write(&path, &cand).ok()?;
+    fixtures.push(path.clone());
+    Some((fixtures.len() - 1, path))
+}
+
 /// Extract the coverage features of one profraw blob.
 ///
 /// Under KVM, QEMU TCG plugins never execute, so Asterinas' built-in minicov
@@ -2091,6 +2163,14 @@ struct PendingRound {
     nsteps: usize,
     /// Which image the round ran against.
     fixture: usize,
+    /// The image this round derived, when it did: on keep, the corpus entry
+    /// is bound to it so later mutations replay against the same bytes.
+    derived: Option<std::path::PathBuf>,
+    /// The parent's bound image, by file name, for the log line: it is what
+    /// makes the inheritance auditable (`parent=pool[k] on it2.img img=7`
+    /// says the round ran on the parent's image or derived from it; `on -
+    /// img=0` says the parent had none).
+    parent_image: String,
     /// The input itself, needed to keep it.
     input: SysInput,
     /// How many findings this round's input was the first to produce.
@@ -2292,12 +2372,12 @@ fn settle_round(
         feedback_disp.push_str(&format!(" +novel_findings={}", p.novel));
     }
     eprintln!(
-        "[afl] it{} parent=pool[{}] steps={} img={} {} kept={}",
-        p.index, p.parent_idx, p.nsteps, p.fixture, feedback_disp, verdict.keep
+        "[afl] it{} parent=pool[{}] on {} steps={} img={} {} kept={}",
+        p.index, p.parent_idx, p.parent_image, p.nsteps, p.fixture, feedback_disp, verdict.keep
     );
     if verdict.keep {
         *corpus += 1;
-        pool.push(p.input.clone());
+        pool.push(SysInput::on_image(p.input.prog.clone(), p.derived.clone()));
         // A kept input goes into the corpus queue with the feature set it
         // reached, so `tools/cmin.py` can distil the queue.
         write_queue_entry(queue_dir, &format!("{tag}-{}", p.index), &p.input, &ids);
@@ -2586,6 +2666,27 @@ fn count_class(c: u64) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A corpus entry bound to a derived image resolves back to that image's
+    /// pool index, and an entry with no image (or one whose file has gone)
+    /// resolves to the seed. This is the link that makes the image
+    /// dimension heritable: without it a round whose parent was kept on
+    /// fix7 would run on the seed and the code the parent reached would
+    /// not be there.
+    #[test]
+    fn a_bound_image_resolves_to_its_pool_index() {
+        let dir = std::env::temp_dir().join(format!("af-bind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seed = dir.join("seed.img");
+        let fix7 = dir.join("fix7.img");
+        std::fs::write(&seed, b"seed").unwrap();
+        std::fs::write(&fix7, b"seven").unwrap();
+        let fixtures = vec![seed.clone(), dir.join("fix1.img"), fix7.clone()];
+        assert_eq!(fixture_index_of(&fixtures, Some(&fix7)), 2);
+        assert_eq!(fixture_index_of(&fixtures, None), 0);
+        assert_eq!(fixture_index_of(&fixtures, Some(&dir.join("gone.img"))), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A corpus queue entry has to carry the feature set it reached.
     ///

@@ -187,11 +187,12 @@ the path pool and the corpus must all be uppercase (see above).
 
 | `-fs` | Image mutation | Where |
 |---|---|---|
-| `ext2` | 4 fixtures frozen at startup through `oracle.fixtures` (the Python mutator under its `mountable()` gate) | `oracle/fs/ext2/` |
-| `exfat` | 4 fixtures frozen at startup, in Rust: structural pokes (a FAT chain pointing at itself, a first cluster of 0 or 1, a valid size past its chain), havoc inside the metadata map, cluster-aligned splice; gated on `usable()` and on the tree having changed | `engine/src/exfat.rs` |
+| `ext2` | 4 fixtures frozen at startup through `oracle.fixtures` (the Python mutator under its `mountable()` gate); the pool does not change afterwards | `oracle/fs/ext2/` |
+| `exfat` | 4 fixtures built at startup, in Rust: structural pokes (a FAT chain pointing at itself, a first cluster of 0 or 1, a valid size past its chain), havoc inside the metadata map, cluster-aligned splice; gated on `usable()`, on the tree having changed, and on being distinct from the pool. **The pool grows during the run** (below) | `engine/src/exfat.rs` |
 | `ramfs` | none (a memory filesystem) | — |
 
-An exFAT round mounts a dirty fixture 25% of the time, like ext2. The Python exFAT driver is gone; `engine/src/exfat.rs` is the repository's one exFAT reader, and its tests carry a real `newfs_exfat` volume's boot-region checksum (`0x4127441f`) so it cannot merely agree with itself.
+exFAT's image dimension has the same feedback loop as the program dimension. Every corpus entry remembers the image it reached new code on (`SysInput.fixture`): a round's image is its parent's by default, and 25% of rounds derive one step further from the parent's image (`exfat::mutate`), written to `<runtime>/images/it<N>.img` and admitted to the pool only if it mounts. When a deriving round is kept for reaching new code, that entry is bound to the new image and every program later mutated from it replays against the same bytes. In the log, `it<N>: fix<K>` is the pool index actually mounted, and `img=K` with `K >= 5` on a `kept=true` line means a derived image was kept.
+The Python exFAT driver is gone; `engine/src/exfat.rs` is the repository's one exFAT reader, and its tests carry a real `newfs_exfat` volume's boot-region checksum (`0x4127441f`) so it cannot merely agree with itself.
 
 ### Known divergences
 

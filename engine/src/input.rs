@@ -17,11 +17,23 @@ use crate::prog::Prog;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SysInput {
     pub prog: Prog,
+    /// The image this program reached new code on, when that was not the
+    /// pristine seed. A program kept from a dirty round is the *pair*
+    /// (program, image): replaying it on the seed does not reach the same
+    /// code, and mutating it should derive from the same image rather than
+    /// start over from the seed. `None` means "the pristine seed".
+    #[serde(default)]
+    pub fixture: Option<std::path::PathBuf>,
 }
 
 impl SysInput {
     pub fn new(prog: Prog) -> Self {
-        SysInput { prog }
+        SysInput { prog, fixture: None }
+    }
+
+    /// A program as kept from a round that ran on `fixture`.
+    pub fn on_image(prog: Prog, fixture: Option<std::path::PathBuf>) -> Self {
+        SysInput { prog, fixture }
     }
 
     /// The image-independent identity of a program, for corpus bookkeeping.
@@ -50,7 +62,7 @@ impl Input for SysInput {
         P: AsRef<Path>,
     {
         let blob = std::fs::read(path)?;
-        Ok(SysInput { prog: Prog::deserialize(&blob).map_err(Error::illegal_state)? })
+        Ok(SysInput::new(Prog::deserialize(&blob).map_err(Error::illegal_state)?))
     }
 
     fn generate_name(&self, id: Option<CorpusId>) -> String {
