@@ -1120,8 +1120,23 @@ fixes below reported 27 distinct findings, most of them manufactured: a path
 position drawing a literal address (`mkdirat(0x400000)` succeeded because
 sysexec's mmap landed there) and a scalar position pointing at a string
 variable (`fchownat(uid=<a path string>)` wrote those ASCII bytes into the
-inode's uid). After both fixes the same campaign reports 9, and what remains
-is behaviour of the guest, not of the harness.
+inode's uid). After both fixes the same campaign reports 9.
+
+Of the 9 that remain, not all survived checking:
+
+* `metadata /d1/a_ro: mode r--r--r-- -> ---------` **did not reproduce.**
+  The console it came from parses to `r--r--r--` on both sides, so the
+  drift was never there; the `---------` belongs to `/d1/a_none` and
+  `/ro/none`, whose mode is 0000 by construction. Treat this signature as
+  unverified until a rerun produces a console that shows it.
+* `metadata /many/n1/m13: uid 1000 -> 3` is the same class of suspicion:
+  a scalar equality the listing does not show. Unverified.
+* The `preserved` and `content` signatures are the ones with evidence: both
+  come from comparing the kernel's own two listings and bytes it wrote
+  itself, and `preserved:8c883f87f4f4` reproduces across seeds on exFAT.
+
+A finding is what a rerun shows, not what one line of one log says. The
+three unverified signatures above are kept as leads, not as results.
 
 ## 2. Withdrawn
 
