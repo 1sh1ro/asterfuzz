@@ -12,13 +12,17 @@ same rules for the engine and the reference runner.
 # 1. Build the engine (inside engine/)
 cargo build --release
 
-# 2. Make a run directory with the two images
-mkdir -p ~/af-run
-cp /path/to/asterfuzz.iso ~/af-run/           # Asterinas kernel ISO
-bash tools/mkseed2.sh ~/af-run/seed_ext2.img  # seed image, built by the script
+# 2. Build the kernel and the initramfs (first run clones Asterinas, a few minutes; rebuilds take about one)
+bash tools/build-kernel.sh        # produces engine/target/asterinas.elf, coverage-instrumented by default
+bash tools/build-initramfs.sh     # produces engine/target/initramfs.cpio.gz
 
-# 3. Run
-engine/target/release/asterafl -workdir ~/af-run
+# 3. Prepare the run directory and the seed image
+bash tools/mkseed2.sh ~/af-run/seed_ext2.img
+
+# 4. Run
+engine/target/release/asterafl -workdir ~/af-run \
+    -kernel engine/target/asterinas.elf -initrd engine/target/initramfs.cpio.gz \
+    -coverage
 ```
 
 Without `-t` the run goes until you press Ctrl+C. The engine prints its
@@ -29,38 +33,51 @@ pass `-t 1800` (seconds). Results land under `~/af-run/out/`.
 
 | | |
 |---|---|
-| Packages | `qemu-system-x86`, `ovmf`, `e2fsprogs` (provides `mke2fs` and `debugfs`) |
+| Packages | `qemu-system-x86`, `e2fsprogs` (provides `mke2fs` and `debugfs`); the kernel build also needs `gcc`, `make`, `flex`, `bison`, `bc`, `git` |
 | Python | 3.10 or newer. Standard library only, nothing to install |
+| Rust | rustup; the toolchain follows Asterinas' `rust-toolchain.toml` |
 | Acceleration | KVM by default, which needs read/write access to `/dev/kvm`. Without it, pass `-accel tcg`; measured here at about 11 seconds per boot against about 3 with KVM |
-| Engine | `cargo build --release` inside `engine/` |
 
-### The two images
+No OVMF, GRUB, xorriso or Nix anywhere. QEMU boots with `-kernel` directly;
+there is no firmware and no image layer.
 
-The engine looks for `asterfuzz.iso` and `seed_ext2.img` in the run directory
-by default. `-iso` and `-seedimg` point it elsewhere.
+### The three artifacts
 
-The **seed image** is built by a script in this repository and needs no root:
+The **kernel ELF** (`-kernel`) is built by `tools/build-kernel.sh`: it clones
+Asterinas to `/root/asterinas` (a second argument points at an existing
+checkout) and runs `cargo osdk build`, instrumented by default (`COVERAGE=1`).
+The script records the toolchain that compiled the kernel beside it, as
+`engine/target/asterinas.elf.toolchain`; the engine reads that record to pick
+`llvm-profdata` — only the LLVM that compiled the kernel parses its profraw,
+so the match is automatic. Build with `COVERAGE=0` and `-coverage` fails.
 
-```sh
-bash tools/mkseed2.sh ~/af-run/seed_ext2.img
-```
+The **initramfs** (`-initrd`) is packed by `tools/build-initramfs.sh`: busybox,
+a statically linked `sysexec`, and an init that leaves the mount to the
+program — **the program's first call is
+`mount("/dev/vda","/mnt","ext2",...)`; init mounts nothing before it**. Init
+takes a filesystem snapshot before and after the program (mounting the same
+disk), which the L3 judgement compares.
 
-The **kernel ISO** you have to bring yourself. It is an Asterinas image whose
-initramfs contains `sysexec`, and this repository does not build kernels.
-Without it the engine cannot run. `tools/mkiso.py` splices a `sysexec`
-initramfs into an existing coverage ISO, but it still needs a coverage-instrumented
-kernel ISO to start from. See the [tool index](../tools/README.md).
+The **seed image** (`-seedimg`, default `seed_ext2.img` in the run directory)
+is built by `tools/mkseed2.sh` and needs no root.
 
-For the `OVMF.fd` firmware, install the `ovmf` package. The engine looks in the
-run directory first, then three common system paths, then `/root/ovmf/release/OVMF.fd`.
+### How a program executes
+
+Every round is a cold boot: the kernel, the initramfs and two virtio disks (the
+seed image on `/dev/vda`, the program image on `/dev/vdb`). Init starts
+devtmpfs and calls `sysexec`, which reads the AFS1 program from `/dev/vdb` and
+issues its calls one by one starting at `mount`. Each call prints one serial
+line, `[SX n] name r=<ret> e=<errno>`. When the guest exits, the kernel prints
+`#### Coverage: <address> <length>` and the engine saves that memory as a
+profraw file through the QEMU monitor.
 
 ### What the first run looks like
 
 Startup builds the fixture pool, then runs every seed in the corpus once, and
-only then starts mutating. A cold boot is about 3 seconds, so the 37 committed
-seeds take around two minutes before any mutation happens. A `-t 30` run
-therefore ends during the seed pass. That is expected. Give the run real time
-to see mutation: `-t 600` or more.
+only then starts mutating. A round with evidence collection is about 7 seconds
+under KVM, so the 37 committed seeds take several minutes before any mutation
+happens. A `-t 60` run therefore ends during the seed pass. That is expected.
+Give the run real time to see mutation: `-t 600` or more.
 
 The `[afl] done:` line is the summary. `boots` is how many virtual machines
 were started and `distinct_findings` is the number of findings. Replayable
@@ -70,26 +87,30 @@ cases for any finding are under `out/queue/`.
 
 ```sh
 # Coverage feedback, 4 workers in parallel, 2 hours
-asterafl -workdir ~/af-run -t 7200 -coverage -workers 4
+asterafl -workdir ~/af-run -kernel engine/target/asterinas.elf \
+    -initrd engine/target/initramfs.cpio.gz -t 7200 -coverage -workers 4
 
 # Reproducible with a fixed seed
-asterafl -workdir ~/af-run -t 600 -seed 12345
+... -t 600 -seed 12345
 ```
 
 Turning on `-coverage` is recommended. Without it the engine judges only by
 crashes and errno and keeps no input that reached new code; the log says `BLIND`.
-It needs an ISO built from a coverage-instrumented kernel. A plain ISO yields
-no data.
+Instrumentation is a build-time choice: `build-kernel.sh` has it on by default,
+`COVERAGE=0 bash tools/build-kernel.sh` turns it off.
 
 ## Options
 
-15 run options, all optional. `asterafl --help` is the authoritative list.
+14 run options. `-kernel` and `-initrd` are required, the rest are optional.
+`asterafl --help` is the authoritative list.
 
 | Option | Meaning |
 |---|---|
+| `-kernel FILE` | Asterinas kernel ELF, built by `tools/build-kernel.sh`. Required to run. |
+| `-initrd FILE` | initramfs, packed by `tools/build-initramfs.sh`. Required to run. |
 | `-t SECONDS` | Wall-clock budget for the whole run, including setup. Without it the run is unbounded. |
 | `-workdir DIR` | Run directory, default the current directory. Reports and queues go under `out/`. |
-| `-iso PATH`, `-seedimg PATH` | Kernel ISO and seed image. Defaults are `asterfuzz.iso` and `seed_ext2.img` in the run directory. |
+| `-seedimg PATH` | Seed image. Default is `seed_ext2.img` in the run directory. |
 | `-seeds DIR` | Program corpus, default the repository's `canary/cases`. |
 | `-repo DIR` | Checkout supplying both tables and the Python bridge under `engine/`. Defaults to the build checkout. |
 | `-seed N` | Random seed, default 0. |
@@ -99,14 +120,17 @@ no data.
 | `-fixtures DIR` | Reuse a prebuilt fixture pool and skip building one at startup. |
 | `-fixture INDEX` | Run every round against one fixture. 0 is the pristine seed. |
 | `-coverage[=SUBSTRING]` | Coverage feedback, with raw profiles under `mc/`. The optional substring filters function names. |
-| `-toolchain DIR` | rustup toolchain directory holding the LLVM tools. Defaults to the nightly toolchain. |
+| `-toolchain DIR` | rustup toolchain holding the LLVM tools. Without it, the engine reads the `.toolchain` record next to the kernel. |
 | `-lkl LIB` | Use this LKL shared library for the L2 errno comparison. Without it the built-in model is used. |
-| `-checkcov FILE` | Inspect an existing coverage profile offline. No virtual machine is started. |
+| `-checkcov FILE` | Inspect an existing coverage profile offline. No virtual machine is started and neither required option above is needed. |
 
-When migrating an older launch, replace each `ASTERFUZZ_*` environment variable
-with its option: `-workdir` for output, `-repo` for the bridge and tables. The
-engine finds `python3` through `PATH`. The standalone Python runner keeps its
-own [configuration](../oracle/config.py) and is not affected.
+## Where the old boot fits in
+
+Before `fcd8791` the engine booted an ISO (OVMF + GRUB); the init script
+pre-mounted the image, so the mount path itself went untested. That path is
+gone: the kernel and the initramfs are separate files now, each rebuilt by its
+own script, and the program does the mount. The standalone Python runner still
+boots an ISO; see [its README](../runner/README.md).
 
 ## Oracle
 

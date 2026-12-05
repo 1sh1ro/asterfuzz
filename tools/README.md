@@ -26,6 +26,9 @@ these directly (`canary.py`, `cmin.py`, `reach.py`, `select_cases.py`,
 
 | Tool | What it does |
 |---|---|
+| `build-kernel.sh` | Clone and build the Asterinas kernel with `cargo osdk` (coverage-instrumented by default), producing the ELF the engine boots with `-kernel`, plus a `<kernel>.elf.toolchain` record the engine reads to pick matching coverage tools |
+| `build-initramfs.sh` | Pack busybox, a static `sysexec` and an init that mounts nothing, leaving the disk mount to the program itself — the image the engine boots with `-initrd` |
+| `mkiso.py` | Splice an initramfs into an existing coverage ISO at the ISO9660 level, under the size constraint grub imposes — only the Python runner still boots an ISO |
 | `mkseed2.sh` | Build the 8 MB mutation-tuned ext2 image (permission ladder, sticky dir, xattrs, link sets) |
 | `verify_seed.py` | Check the built image against the modes/types/owners its builder declares — the check that caught a delivered image with three inodes at mode 0 |
 | `mkcanary.py` | (Re)generate the canary case programs |

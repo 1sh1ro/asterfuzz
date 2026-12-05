@@ -11,13 +11,17 @@ Rust 引擎负责 ext2 用例执行、程序变异、覆盖率反馈和语料管
 # 1. 编译引擎（在 engine/ 下）
 cargo build --release
 
-# 2. 准备一个运行目录，放入两个镜像
-mkdir -p ~/af-run
-cp /path/to/asterfuzz.iso ~/af-run/           # Asterinas 内核 ISO
-bash tools/mkseed2.sh ~/af-run/seed_ext2.img  # 种子盘，脚本生成
+# 2. 构建内核和 initramfs（首次克隆 Asterinas，约几分钟；增量构建约 1 分钟）
+bash tools/build-kernel.sh        # 产出 engine/target/asterinas.elf（默认带覆盖率插桩）
+bash tools/build-initramfs.sh     # 产出 engine/target/initramfs.cpio.gz
 
-# 3. 跑
-engine/target/release/asterafl -workdir ~/af-run
+# 3. 准备运行目录和种子盘
+bash tools/mkseed2.sh ~/af-run/seed_ext2.img
+
+# 4. 跑
+engine/target/release/asterafl -workdir ~/af-run \
+    -kernel engine/target/asterinas.elf -initrd engine/target/initramfs.cpio.gz \
+    -coverage
 ```
 
 不写 `-t` 就一直跑，按 Ctrl+C 停止。引擎会先打印汇总再退出，连按两次则立即结束。
@@ -27,32 +31,40 @@ engine/target/release/asterafl -workdir ~/af-run
 
 | | |
 |---|---|
-| 系统包 | `qemu-system-x86`、`ovmf`、`e2fsprogs`（提供 `mke2fs` 和 `debugfs`） |
+| 系统包 | `qemu-system-x86`、`e2fsprogs`（提供 `mke2fs` 和 `debugfs`）；内核构建另需 `gcc`、`make`、`flex`、`bison`、`bc`、`git` |
 | Python | 3.10 或更新，只用标准库，不需要装包 |
+| Rust | rustup，工具链按 Asterinas 的 `rust-toolchain.toml` 自动安装 |
 | 加速 | 默认用 KVM，需要对 `/dev/kvm` 有读写权限。没有就加 `-accel tcg`，实测每次启动约 11 秒，KVM 约 3 秒 |
-| 引擎 | 在 `engine/` 下 `cargo build --release` |
 
-### 两个镜像
+不需要 OVMF、GRUB、xorriso 或 Nix。QEMU 直接 `-kernel` 启动，没有固件和镜像层次。
 
-引擎默认在运行目录里找 `asterfuzz.iso` 和 `seed_ext2.img`，也可以用 `-iso`、`-seedimg` 指定别处。
+### 三个产物
 
-**种子盘**由仓库脚本生成，不需要 root：
+**内核 ELF**（`-kernel`）由 `tools/build-kernel.sh` 构建：克隆 Asterinas 到 `/root/asterinas`
+（可用第二个参数指向已有 checkout），`cargo osdk build` 编译，默认 `COVERAGE=1` 插桩。
+脚本把编译用的工具链写在 `engine/target/asterinas.elf.toolchain`，引擎读它来选
+`llvm-profdata`——profraw 的格式只有编译内核的那个 LLVM 认，这个匹配是自动的。
+`COVERAGE=0` 构建则不插桩，`-coverage` 会报错。
 
-```sh
-bash tools/mkseed2.sh ~/af-run/seed_ext2.img
-```
+**initramfs**（`-initrd`）由 `tools/build-initramfs.sh` 打包：busybox、静态编译的
+`sysexec`、和一个把挂载留给程序的 init——**程序的第一个调用是
+`mount("/dev/vda","/mnt","ext2",...)`，init 之前不挂载任何东西**。init 在程序前后各拍一次
+文件系统快照（挂载同一个盘），供 L3 判定比较。
 
-**内核 ISO** 需要自己准备。它是 initramfs 里带 `sysexec` 的 Asterinas 镜像，本仓库不构建内核。
-没有它引擎跑不起来。`tools/mkiso.py` 能把 `sysexec` 的 initramfs 拼进一个已有的覆盖率 ISO，
-但它要求你已经有一个覆盖率内核的 ISO。做法见[工具索引](../tools/README.md)。
+**种子盘**（`-seedimg`，默认运行目录下的 `seed_ext2.img`）由 `tools/mkseed2.sh` 生成，
+不需要 root。
 
-固件 `OVMF.fd` 装 `ovmf` 包即可。引擎依次找运行目录下的 `OVMF.fd`、系统的三个常见路径，
-最后是 `/root/ovmf/release/OVMF.fd`。
+### 程序怎么执行
+
+每轮冷启动：内核 + initramfs + 两块 virtio 盘（种子盘 `/dev/vda`、程序盘 `/dev/vdb`）。
+init 起 devtmpfs 后调用 `sysexec`，它读 `/dev/vdb` 里的 AFS1 程序，从 `mount` 开始逐个
+发出系统调用。串口上每个调用一行 `[SX n] name r=<ret> e=<errno>`。guest 退出时内核打印
+`#### Coverage: <地址> <长度>`，引擎通过 QEMU monitor 把这段内存存成 profraw。
 
 ### 第一次跑会看到什么
 
-启动时先构建 fixture 池，再把语料里的种子逐个跑一遍，然后开始变异。每轮冷启动约 3 秒，
-仓库自带的 37 个种子光种子阶段就要两分钟左右。所以 `-t 30` 会在种子阶段就结束，
+启动时先构建 fixture 池，再把语料里的种子逐个跑一遍，然后开始变异。带证据采集的每轮约
+7 秒（KVM），仓库自带的 37 个种子光种子阶段就要几分钟。所以 `-t 60` 会在种子阶段就结束，
 这是正常的。要看变异阶段，给足时间：`-t 600` 以上。
 
 日志里 `[afl] done:` 那一行是汇总，`boots` 是启动虚拟机的次数，`distinct_findings` 是发现数。
@@ -62,24 +74,27 @@ bash tools/mkseed2.sh ~/af-run/seed_ext2.img
 
 ```sh
 # 开覆盖率反馈，4 个 worker 并行，跑 2 小时
-asterafl -workdir ~/af-run -t 7200 -coverage -workers 4
+asterafl -workdir ~/af-run -kernel engine/target/asterinas.elf \
+    -initrd engine/target/initramfs.cpio.gz -t 7200 -coverage -workers 4
 
 # 固定随机种子，结果可复现
-asterafl -workdir ~/af-run -t 600 -seed 12345
+... -t 600 -seed 12345
 ```
 
 建议开 `-coverage`。不开时引擎只靠崩溃和 errno 判定，不会保留触达新代码的输入，日志里会提示 `BLIND`。
-开它需要用覆盖率插桩过的 ISO，普通 ISO 采不到数据。
+插桩是构建时的事：`build-kernel.sh` 默认开，`COVERAGE=0 bash tools/build-kernel.sh` 关。
 
 ## 参数
 
-15 个运行参数，全部可选。`asterafl --help` 是最权威的列表。
+14 个运行参数。`-kernel` 和 `-initrd` 必填，其余可选。`asterafl --help` 是最权威的列表。
 
 | 参数 | 用途 |
 |---|---|
+| `-kernel FILE` | Asterinas 内核 ELF，由 `tools/build-kernel.sh` 构建。运行必填。 |
+| `-initrd FILE` | initramfs，由 `tools/build-initramfs.sh` 打包。运行必填。 |
 | `-t SECONDS` | 整个运行的时间预算，含启动和种子阶段。不写就一直跑。 |
 | `-workdir DIR` | 运行目录，默认当前目录。报告和队列写入其中的 `out/`。 |
-| `-iso PATH`、`-seedimg PATH` | 内核 ISO 和种子盘，默认取运行目录下的 `asterfuzz.iso` 和 `seed_ext2.img`。 |
+| `-seedimg PATH` | 种子盘，默认运行目录下的 `seed_ext2.img`。 |
 | `-seeds DIR` | 程序语料，默认取仓库的 `canary/cases`。 |
 | `-repo DIR` | 仓库目录，提供 `engine/` 下的两张表和 Python bridge，默认为构建时的仓库。 |
 | `-seed N` | 随机种子，默认 0。 |
@@ -89,13 +104,15 @@ asterafl -workdir ~/af-run -t 600 -seed 12345
 | `-fixtures DIR` | 复用预建的 fixture 池，跳过启动时的构建。 |
 | `-fixture INDEX` | 每轮固定用同一个 fixture，0 是原始种子盘。 |
 | `-coverage[=SUBSTRING]` | 开覆盖率反馈，原始 profile 写入 `mc/`。可按函数名子串筛选。 |
-| `-toolchain DIR` | 覆盖率工具所在的 rustup 工具链目录，默认自动找 nightly 工具链。 |
+| `-toolchain DIR` | 覆盖率工具所在的 rustup 工具链。不写则读内核旁边的 `.toolchain` 记录。 |
 | `-lkl LIB` | 用这个 LKL 共享库做 L2 errno 比对。不写则用内置模型。 |
-| `-checkcov FILE` | 离线检查一个已有的覆盖率 profile，不启动虚拟机。 |
+| `-checkcov FILE` | 离线检查一个已有的覆盖率 profile，不启动虚拟机，不需要上面两个必填项。 |
 
-从旧版本迁移时，把 `ASTERFUZZ_*` 环境变量换成对应的参数：输出位置用 `-workdir`，
-bridge 和表的位置用 `-repo`。引擎从 `PATH` 查找 `python3`。
-独立 Python runner 沿用自己的[配置](../oracle/config.py)，不受影响。
+## 与旧版启动方式的关系
+
+`fcd8791` 之前引擎从 ISO 启动（OVMF + GRUB），init 脚本预先挂载镜像，挂载路径本身不被测试。
+现在 ISO 路径已删除：内核和 initramfs 都是独立文件，改哪个重跑哪个脚本，挂载由程序自己做。
+独立 Python runner 仍从 ISO 启动，见[它的说明](../runner/README.md)。
 
 ## 判定
 

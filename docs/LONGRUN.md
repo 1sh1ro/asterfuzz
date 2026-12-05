@@ -10,10 +10,12 @@ Rust 引擎的构建和参数见[引擎说明](../engine/README.zh-CN.md)。
 定时窗口只有一个截止时间，所以两个入口都接受 `-t <秒>`：
 
 ```bash
-# Rust engine
-asterafl -t 3600 -seed 1 -workdir "$WD"
+# Rust engine（-kernel 和 -initrd 必填，产物来自 tools/build-kernel.sh 和 tools/build-initramfs.sh）
+asterafl -t 3600 -seed 1 -workdir "$WD" \
+    -kernel "$AF/engine/target/asterinas.elf" \
+    -initrd "$AF/engine/target/initramfs.cpio.gz"
 
-# Python driver
+# Python driver（仍从 ISO 启动，不受引擎改动影响）
 python3 -m runner.main run -t 3600 --seed 1
 ```
 

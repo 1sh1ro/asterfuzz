@@ -26,7 +26,7 @@ AsterFuzz 为 [Asterinas](https://github.com/asterinas/asterinas) 文件系统�
 | [Python runner](runner/README.md) | 参考驱动及 exFAT 支持 | 每轮冷启动。 |
 | [Canary](docs/CI.md#l1-差分-canary) | 回放仓库中的回归用例 | 每个用例冷启动。 |
 
-构建、镜像准备和配置见[引擎快速开始](engine/README.zh-CN.md#快速开始)。离线检查见[工具索引](tools/README.md)。
+构建引擎、内核和 initramfs 以及配置见[引擎快速开始](engine/README.zh-CN.md#快速开始)。离线检查见[工具索引](tools/README.md)。
 
 Rust 引擎用 `-accel` 选择 KVM 或 TCG，Python runner 使用 `ASTERFUZZ_ACCEL`。
 [快照模式](docs/SNAPSHOT.md)单独管理 VM 的复用。常驻 guest 执行器及两种模式的

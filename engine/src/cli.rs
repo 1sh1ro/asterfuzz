@@ -13,6 +13,7 @@ Run options:
   -initrd FILE            Initramfs whose init leaves the mount to the program
                           (tools/build-initramfs.sh). Required for a run.
   -seeds DIR              Program seeds (default: REPO/canary/cases)
+  -seedimg FILE           Seed ext2 image (default: WORKDIR/seed_ext2.img)
   -repo DIR               AsterFuzz checkout for bundled assets and tools
   -accel kvm|tcg          QEMU acceleration (default: kvm)
   -snapshot               Restore fixture snapshots between executions
