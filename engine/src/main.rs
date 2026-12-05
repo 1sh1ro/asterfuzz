@@ -508,6 +508,13 @@ fn main() {
         // opens the file), so a corpus written with relative paths reaches
         // nothing there. The mount point is what the engine's own entry call
         // uses.
+        // The init does `cd /mnt` before the program runs, and the program
+        // then mounts over /mnt -- so the cwd points at the layer that was
+        // just covered, and a *relative* path resolves against it and
+        // answers ENOENT (measured on ext2 and exFAT alike:
+        // `openat("d1/a_rw")` -> ENOENT, `openat("/mnt/d1/a_rw")` -> 3).
+        // Every filesystem gets the prefix for that reason, not just exFAT.
+        .with_path_prefix("/mnt");
         .with_path_prefix(if options.fs == "exfat" { "/mnt" } else { "" });
 
     // The queue of inputs the run kept. This used to be libAFL's `StdState` +
@@ -549,6 +556,15 @@ fn main() {
                 // called "/MNT/USER.FOO" is EINVAL, not a name).
                 s.prog = mutator.prefix_seed_paths(s.prog.clone());
             }
+            // Path arguments get the mount point, the way the mutator does
+            // for the calls it builds. Every filesystem needs it: the init
+            // does `cd /mnt` before the program runs and the program then
+            // mounts over /mnt, so a relative path resolves against the
+            // covered layer and answers ENOENT (measured on ext2 and exFAT
+            // alike). Only variables a *path* position names are touched --
+            // the same program carries xattr names and the filesystem type
+            // as strings, and prefixing those was the first attempt's bug.
+            s.prog = mutator.prefix_seed_paths(s.prog.clone());
             if mutator.ensure_entry(&mut rng, &mut s.prog) {
                 prefixed += 1;
             }
