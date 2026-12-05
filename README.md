@@ -3,7 +3,7 @@
 AsterFuzz tests the [Asterinas](https://github.com/asterinas/asterinas) filesystem
 with pairs of disk images and syscall programs. The Rust engine runs ext2 cases
 under QEMU, and the Python oracle evaluates the resulting evidence. The Python
-reference runner also supports exFAT.
+reference runner is an independent control arm over the same oracle.
 
 [简体中文](README.zh-CN.md) · [Documentation index](docs/README.md)
 
@@ -24,12 +24,34 @@ reference runner also supports exFAT.
   registered and currently exercised in offline checks. Findings are candidates
   for verification. [Findings ledger](docs/FINDINGS_LEDGER.md)
 
+## Repository layout
+
+| Directory | Role |
+|---|---|
+| [`engine/`](engine/README.md) | Rust engine: scheduling, mutation, VM execution, coverage feedback |
+| [`oracle/`](oracle/README.md) | Judgement layer: the model and the layered checks |
+| [`runner/`](runner/README.md) | Python reference driver (control arm), ext2 only |
+| [`tools/`](tools/README.md) | Seed images, offline checks, canary replay, corpus distillation |
+| [`canary/`](canary/) | Checked-in regression cases and the divergence baseline |
+| [`ci/`](ci/README.md) | Data tables read by the engine and the tools |
+| [`tests/`](tests/) | Python unit tests and cross-language consistency tests |
+| [`docs/`](docs/README.md) | Design documents |
+
+**[`kernel-fixtures/`](kernel-fixtures/README.md) does not belong to this
+repository.** It is a staging area of test cases destined for
+[asterinas](https://github.com/asterinas/asterinas); nothing in it takes part
+in this repository's build or runs. See its own README for the wiring.
+
+For the dependency direction between these directories, the several
+implementations of the AFS1 format, and the known defects, see the
+[architecture document](docs/ARCHITECTURE.md).
+
 ## Running it
 
 | Entry point | Role | Current VM lifecycle |
 |---|---|---|
 | [Rust engine](engine/README.md) | Primary ext2 driver | Cold boot per case by default. `-snapshot` restores a saved guest between cases when the fixture has a snapshot. |
-| [Python runner](runner/README.md) | Reference driver and exFAT support | Cold boot per case. |
+| [Python runner](runner/README.md) | Reference driver and control arm | Cold boot per case. |
 | [Canary](docs/CI.md#l1-差分-canary) | Replay checked-in regression cases | Cold boot per case. |
 
 See the [engine guide](engine/README.md#quick-start) for building the engine,

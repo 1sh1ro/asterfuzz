@@ -2,7 +2,7 @@
 
 AsterFuzz 为 [Asterinas](https://github.com/asterinas/asterinas) 文件系统测试磁盘镜像和
 系统调用程序的组合。Rust 引擎在 QEMU 里执行 ext2 用例，Python oracle 根据这一轮的证据
-判断结果。Python 参考驱动还支持 exFAT。
+判断结果。Python 参考驱动是覆盖同一套 oracle 的独立对照臂。
 
 [English](README.md) · [文档索引](docs/README.md)
 
@@ -18,12 +18,32 @@ AsterFuzz 为 [Asterinas](https://github.com/asterinas/asterinas) 文件系统�
   文件系统状态及块分配账目。各检查有各自的证据要求。L5 掉电一致性已注册，
   当前在离线检查中验证。运行产生的是待复核的发现项。[发现记录](docs/FINDINGS_LEDGER.md)
 
+## 仓库结构
+
+| 目录 | 职责 |
+|---|---|
+| [`engine/`](engine/README.zh-CN.md) | Rust 引擎：调度、变异、VM 执行、覆盖率反馈 |
+| [`oracle/`](oracle/README.md) | 判定层：模型与分层检查 |
+| [`runner/`](runner/README.md) | Python 参考驱动（对照臂），只支持 ext2 |
+| [`tools/`](tools/README.md) | 种子镜像、离线检查、canary 回放、语料蒸馏 |
+| [`canary/`](canary/) | 签入的回归用例及分歧基线 |
+| [`ci/`](ci/README.md) | 引擎与工具读取的数据表 |
+| [`tests/`](tests/) | Python 单元测试与跨语言一致性测试 |
+| [`docs/`](docs/README.md) | 设计文档 |
+
+**[`kernel-fixtures/`](kernel-fixtures/README.md) 不属于本仓库。** 那是给
+[asterinas](https://github.com/asterinas/asterinas) 准备的测试用例暂存区，
+不参与这里的任何构建或运行。接线方式见该目录自己的 README。
+
+各目录之间的依赖方向、AFS1 格式的多份实现，以及已知缺陷，见
+[架构文档](docs/ARCHITECTURE.md)。
+
 ## 运行
 
 | 入口 | 用途 | 当前 VM 行为 |
 |---|---|---|
 | [Rust 引擎](engine/README.zh-CN.md) | ext2 主驱动 | 默认每轮冷启动。使用 `-snapshot` 时，有快照的 fixture 每轮恢复已有 guest。 |
-| [Python runner](runner/README.md) | 参考驱动及 exFAT 支持 | 每轮冷启动。 |
+| [Python runner](runner/README.md) | 参考驱动及对照臂 | 每轮冷启动。 |
 | [Canary](docs/CI.md#l1-差分-canary) | 回放仓库中的回归用例 | 每个用例冷启动。 |
 
 构建引擎、内核和 initramfs 以及配置见[引擎快速开始](engine/README.zh-CN.md#快速开始)。离线检查见[工具索引](tools/README.md)。
