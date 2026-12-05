@@ -603,6 +603,10 @@ impl SysMutator {
                         // EBADF and costs a 25-second boot to learn nothing.
                         None => return MutationResult::Skipped,
                     }
+                } else if kind == Some(ArgKind::Path) && self.pool.is_some() {
+                    let name = tmpl.map(|t| t.name).unwrap_or("");
+                    p.syscalls[si].args[ai] = self.path_arg(rng, p, name);
+                    return MutationResult::Mutated;
                 } else {
                     rng.random_range(0..p.variables.len()) as u32
                 };
@@ -621,6 +625,18 @@ impl SysMutator {
             _ => {
                 if pinned {
                     return MutationResult::Skipped;
+                }
+                // A path position never takes a literal integer. The guest
+                // maps the integer as an address, and sysexec's own buffers
+                // land low -- measured: `mkdirat(0x400000)` *succeeded* on
+                // ramfs because 0x400000 happened to be a mapped buffer, and
+                // the same value ended up as an inode's uid on ext2
+                // (`metadata /d1/a_ro: uid 1000 -> 4194304`). That is a
+                // harness artifact wearing a kernel finding's clothes.
+                if kind == Some(ArgKind::Path) && self.pool.is_some() {
+                    let name = tmpl.map(|t| t.name).unwrap_or("");
+                    p.syscalls[si].args[ai] = self.path_arg(rng, p, name);
+                    return MutationResult::Mutated;
                 }
                 p.syscalls[si].args[ai] = Arg::lit(pick_int(rng));
                 MutationResult::Mutated

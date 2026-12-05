@@ -140,6 +140,12 @@ class _NamespaceOps:
         flags = self._int(self._a(sc, 4))
         if flags & ~RENAME_ALL_FLAGS:
             return E_INVAL
+        # RENAME_WHITEOUT asks for a whiteout inode, which only a filesystem
+        # with that concept can store. Measured on ramfs (and ext2): the
+        # guest answers EINVAL, where the model accepted the flag because it
+        # is in the kernel's own accepted word.
+        if flags & 4:  # RENAME_WHITEOUT
+            return E_INVAL
         if flags & RENAME_WHITEOUT and flags & RENAME_EXCHANGE:
             # The kernel rejects this combination outright.
             return E_INVAL

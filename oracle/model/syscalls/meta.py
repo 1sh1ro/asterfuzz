@@ -230,6 +230,15 @@ class _MetaOps:
         # asking. Every legal flag word behaves the same way here.
         if self._arg(self._a(sc, 1)) == ("lit", 0):
             return E_INVAL
+        # AT_EMPTY_PATH means "operate on the file the dirfd names, ignore the
+        # path". With a non-empty path the kernel rejects the combination
+        # before it looks at the times: measured on ramfs,
+        # `utimensat(AT_FDCWD, "/mnt/", ts, AT_SYMLINK_NOFOLLOW|AT_EMPTY_PATH)`
+        # answers EINVAL where the model answered EFAULT for a small buffer.
+        if flags & AT_EMPTY_PATH:
+            name = self._str(self._a(sc, 1))
+            if name:
+                return E_INVAL
         # The kernel copies the timespec pair -- 32 bytes -- before it
         # resolves the pathname, so a variable mapped for fewer bytes faults
         # EFAULT here. The model used to read the pair out of zero-padded

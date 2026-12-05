@@ -1220,6 +1220,28 @@ and is out of date; the corrected state is:
   volume, and there is nothing to remount: the guest answers EINVAL where
   the model answered 0, and every later call in that program was judged
   against a filesystem that was never mounted. Now EINVAL in the model.
+* **ramfs has a model too, and it needed its own corpus** (2026-12-05):
+  ramfs mounts empty, so the committed corpus -- which opens paths that
+  exist -- answered ENOENT on its first call and reached nothing. It now
+  ships four seeds (`engine/ramfs-seeds/`) that build the filesystem first
+  and then exercise it, and a root-only path pool so every call names a
+  fresh path the program creates. Measured semantics the model had to
+  learn: `rmdir` of the mount point is EBUSY (16); a second plain mount
+  succeeds (only MS_REMOUNT on the first is EINVAL); `listxattr` with a
+  negative size is E2BIG (7) before the capability gate.
+  Known model boundaries on ramfs, each measured and each *not* a kernel
+  defect: a path outside the mount (`unlinkat("/dev/vda")`) is judged
+  ENOENT by the model, whose tree only holds the mount, while the guest
+  resolves it globally and succeeds; `utimensat` with a small value buffer
+  answers EFAULT from the guest where the model checks flags first.
+* **The entry call is never duplicated or spliced.** A second `mount` of
+  the same source stacks a filesystem over the mount point, and every path
+  below it afterwards belongs to whichever layer the kernel picks --
+  measured: a program with three mounts got EXDEV from a rename between two
+  directories that both existed in the same tree. The model cannot predict
+  that split, and a program that mounts twice is not a shape worth testing.
+  After the fix, a 50-round ramfs run had zero programs with more than one
+  mount.
 * **`preserved` finding on a pristine exFAT volume**: `/D3/S2` appears in
   the guest's pre-program listing and is gone from the post-program
   remount, with no program naming it. Reproduced with two seeds on the
