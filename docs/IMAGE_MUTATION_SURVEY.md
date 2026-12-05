@@ -1,7 +1,8 @@
 # AsterFuzz 镜像变异 vs syzkaller 镜像变异
 
 分支 `feature/image-mutation-survey`(基于 `hydra-metadata`)。本文件只记录**已验证**的事实。
-所有行号引用自 `/tmp/asterfuzz-l2-lkl`。
+所有行号引用自 `/tmp/asterfuzz-l2-lkl`;Hydra 上游行号引用自
+`/tmp/hydra-upstream`(sslab-gatech/hydra,master)。
 
 ## 一句话结论
 
@@ -16,6 +17,27 @@ syzkaller 的镜像变异是**整镜像随机字节覆写**,简单到只有 15 �
 
 想从 syzkaller 抄的,只有一样东西值得抄:**它的 heatmap 选点**。
 
+## 另:与 Hydra 上游的核对
+
+AsterFuzz 的镜像变异自称照搬 Hydra(SOSP'19)。我把上游源码拉下来逐行核对过,
+结论是**基本忠实,但有一处系统性偏差**:
+
+| | AsterFuzz | Hydra 上游 |
+|---|---|---|
+| 元数据块选取 | `_super_and_bgd_blocks` + inode 扫描 | `find_super_and_bgd` + inode 扫描 |
+| 零前缀过滤(前 64 字节全 0 的块丢弃) | **没有** | **有**(`ext4_fuzzer.cc:266-273`) |
+| 元数据字节数(8 MiB 种子) | 708608 | 172032 |
+| 有效目标占比 | 2.6% | 10.9% |
+
+AsterFuzz 的元数据集是上游的**严格超集**(`in U but not A = 0`),
+多出来的 3.6 倍预算全花在空闲 inode 槽和全零块上。
+详见第四节。
+
+**关键更正**:上游**确实**把 superblock 放进了集合(`ext4_fuzzer.cc:66`),
+排除它的是上游自己的零前缀过滤器(4 KiB 块文件系统上 block 0 的前 64 字节是 0)。
+所以"AsterFuzz 不变异 superblock"是**与上游一致的行为**,不是移植 bug——
+但 `mutate.py` 的 docstring 和 `docs/DESIGN_AND_ROADMAP.md:12` 都声称覆盖了
+superblock,**文档与实现不符**。
 ## 一、syzkaller 实际怎么做镜像变异
 
 ### 1.1 镜像就是普通参数
@@ -201,39 +223,81 @@ inode 表、目录项、块位图都是密集的结构。所以 heatmap 的收�
 
 ## 四、发现的两个真实缺陷
 
-### 缺陷 A:superblock 从来没被变异过
+> **修订说明**:本节初稿写的是"superblock 从未被变异,是 porting bug"。
+> 拉取 Hydra 上游源码核对后,这个结论**需要下调**:上游同样不会变异
+> 4 KiB 文件系统的 superblock,原因不同(见下)。最终结论是**文档与实现不符**,
+> 而非行为缺陷。已实测核对。
+
+### 缺陷 A:superblock 从未被变异(但与上游一致,非 porting bug)
 
 `mutate.py:22-26` 的 docstring 明确声称:
 
 > What Hydra reaches that `metadata_ranges()` did not: **the superblock** (old guard
 > excluded it), every inode-table slot including free ones...
 
-**这是错的。** 实测 300 轮,superblock 字节**0 次**被改。
+实测 300 轮,superblock 字节**0 次**被改。这与 docstring 的声称矛盾,
+也与 `docs/DESIGN_AND_ROADMAP.md:12` 的"文件系统元数据(**Superblock**、Inode、目录项等)"矛盾。
 
-根因:`hydra.py:63-64`
+**但这是与 Hydra 上游一致的行为,不是移植缺陷。** 上游 `ext4_fuzzer.cc:66`:
 
-```python
-def _in_range(L, blk):
-    return 0 < blk < L.total_blocks and (blk + 1) * L.bs <= len(L.img)
+```c
+if (super_blk || (group == 0))
+    fb->block_indexes.insert(super_blk);
 ```
 
-`0 < blk` 排除了 block 0。而 4 KiB 块的 ext2 里 `first_data_block == 0`,
-superblock 就在 block 0 的 byte 1024。实测:
+上游**确实**把 superblock 插进了集合。真正排除它的是上游 `ext4_fuzzer.cc:266-273`
+的零前缀过滤器:
+
+```c
+char zeros[64];
+memset(zeros, 0, sizeof(zeros));
+for (auto it = fb.block_indexes.begin(); it != fb.block_indexes.end(); ) {
+    char buf[64];
+    memcpy(buf, ((char *)image_buffer_ + (*it) * block_size_), 64);
+    if (!memcmp(zeros, buf, 64))
+        fb.block_indexes.erase(it++);   // <-- 前 64 字节全 0 的块被丢弃
+    else
+        it++;
+}
+```
+
+4 KiB 块的 ext2 里 superblock 在 block 0 的 byte 1024,而 block 0 的**前 64 字节全是 0**
+(实测确认),所以上游的过滤器把它擦掉了。
+
+1 KiB 块的文件系统则相反:superblock 在 block 1,前 64 字节不是 0,上游会保留它。
+实测(`/tmp/fs1k.img`):
 
 ```
-first_data_block = 0
-_in_range(L, first_data_block) = False
-metadata buffer 起始于 disk offset 4096  (即 block 1)
-superblock 字节偏移 1024 完全不在 metadata buffer 内
+bs=1024 first_data_block=1
+  superblock block 1 in AsterFuzz set?        True
+  superblock block 1 survives upstream filter? True
 ```
 
-这与仓库自己的 `docs/DESIGN_AND_ROADMAP.md:12` 声称的
-"文件系统元数据(**Superblock**、Inode、目录项等)" 相矛盾。
+**AsterFuzz 与上游的实际差异:**
 
-**注意**:这不一定是 bug——GDT(block 1)**在**元数据集里,实测确认。
-所以被排除的只是 superblock 本身(1024 字节里的 256 字节有效字段)。
-superblock 里的 `s_inode_count` / `s_block_count` / `s_free_blocks_count` 等
-计数字段,是块分配账目检查(`docs/ORACLE.md`)的输入——**这些字段永远不变**。
+| | AsterFuzz | 上游(含零前缀过滤) |
+|---|---|---|
+| 元数据块数(8 MiB 种子) | 173 | 42 |
+| 元数据字节数 | 708608 | 172032 |
+| 有效目标占比 | 2.6% | 10.9% |
+
+即 **AsterFuzz 的变异预算是上游的 4.1 倍**,多出来的 3.6 倍全部花在
+上游用零前缀过滤掉的块上。那 131 个被上游丢弃的块里:
+
+```
+  fully-zero blocks (真的空):     124
+  blocks with content past byte 64: 7
+```
+
+那 7 个有内容的块是**每个 group 的第 2 个 inode 表块**(group 1/2/3/4/5/6/7),
+其前 64 字节恰好落在空闲 inode 槽里。
+
+**反向差集为空**:AsterFuzz 没有漏掉上游会保留的任何块
+(`in U but not A = 0`)。即 **AsterFuzz 的元数据集是上游的超集**。
+
+**结论**:缺陷 A 是**文档缺陷**,不是代码缺陷。要么改 docstring 与
+`DESIGN_AND_ROADMAP.md`,要么引入上游的零前缀过滤(但那会砍掉 4 倍的变异面,
+需要先用覆盖率数据证明收益)。
 
 ### 缺陷 B:splice 分支在所有当前调用者里是死代码
 
@@ -247,13 +311,13 @@ superblock 里的 `s_inode_count` / `s_block_count` / `s_free_blocks_count` 等
 HYDRA_CORPUS 里的 donor(`runner/main.py:283-295`)是整张镜像进 `out` 列表,
 不经过 `mutate()`,所以也不会走到这个分支。
 
-### 缺陷 C(较轻):元数据 buffer 里不含数据块
+### 缺陷 C(较轻):元数据 buffer 里不含目录的数据块
 
 `_inode_blocks`(`hydra.py:85-107`)对目录只取前 12 个直接块指针,不递归进
 目录的数据块。而目录的数据块**才是 `readdir` 实际遍历的内容**。
-Hydra 上游的规则是 `S_ISDIR(...) || blockcnt < 0`:目录取迭代器报告的所有块。
+Hydra 上游的规则是 `S_ISDIR(...) || blockcnt < 0`(`ext4_fuzzer.cc:40`):
+目录取迭代器报告的所有块,包括间接指针后面的数据块。
 这个我在 `hydra-metadata` 分支的 stash 里已经修了(`_dir_blocks`),不在本分支。
-
 ## 五、别抄的东西
 
 | syzkaller 的做法 | 为什么不能抄 |
@@ -271,18 +335,27 @@ Hydra 上游的规则是 `S_ISDIR(...) || blockcnt < 0`:目录取迭代器报告
 1. **在 `afl_havoc` 之前加 heatmap 选点。**
    在 `oracle/fs/ext2/mutate.py` 里实现 syzkaller 的 `calculateLengthAndSegments`
    (64 字节粒度、跳过常量块),把选点权重从均匀改为按"有趣段"长度加权。
-   约 30 行,直接针对上面 97.4% 的死区。
+   约 30 行,直接针对上面 97.4% 的死区。**这是本调查唯一推荐动手的项。**
 
-2. **修 superblock 排除。**
-   `hydra.py:63` 的 `_in_range` 要允许 `blk == L.first_data_block`。
-   但**要同时**给 `fix_checksum` 加 superblock checksum 重算,否则 4KiB 块的
-   ext2 会因 checksum 不匹配直接拒绝挂载。这个需要实测验证 Asterinas 的行为。
+2. **修文档,不要修代码(superblock)。**
+   实测证明当前行为与 Hydra 上游一致(上游的零前缀过滤同样排除 4 KiB 文件系统的
+   superblock)。要改的是 `mutate.py:22-26` 的 docstring 和
+   `docs/DESIGN_AND_ROADMAP.md:12` 的措辞,让它们不再声称覆盖 superblock。
+   若真要覆盖,需要的是上游零前缀过滤的**反面**——即让 4 KiB 文件系统的
+   superblock 进入元数据集,同时给 `fix_checksum` 加 superblock checksum 重算,
+   并先验证 Asterinas 在 checksum 不符时的行为。这条收益未经验证,优先级低。
 
 3. **让 splice 真的能跑。**
    修 `fixtures.py:57` / `runner/main.py:280`,从 fixture 池里选一个**不同**的
    donor 传进去。前提是 donor 与 base 的 extent 表形状相同(`mutate.py:102` 已检查)。
 
-4. **不要**引入 syzkaller 的 `syz-imagegen` 式离线 mkfs 种子。
+4. **考虑引入上游的零前缀过滤。**
+   当前元数据 buffer 是上游的 4.1 倍,其中 97.4% 是常量区。
+   上游的过滤器能把有效目标占比从 2.6% 提到 10.9%。但**这会同时缩小覆盖面**,
+   属于"更准 vs 更全"的取舍,必须先用覆盖率数据(A/B)证明哪边收益大,
+   不能拍脑袋。
+
+5. **不要**引入 syzkaller 的 `syz-imagegen` 式离线 mkfs 种子。
    AsterFuzz 已有 fixture 池;而且 mkfs 生成的镜像会让元数据区更稀疏,
    反而放大上面 97.4% 的问题。
 
@@ -311,10 +384,30 @@ print('superblock changed in', h, 'of 300 rounds')"
 # 3. 确认 splice 是死代码(缺陷 B)
 grep -n 'mut(base, base' oracle/fixtures.py
 grep -n 'image_mut(seed_image, seed_image' runner/main.py
+
+# 4. 与上游核对零前缀过滤器
+git clone --depth 1 https://github.com/sslab-gatech/hydra.git /tmp/hydra-upstream
+grep -n 'memcmp(zeros, buf, 64)' -B 6 /tmp/hydra-upstream/src/fs/ext4/ext4_fuzzer.cc
+grep -n 'block_indexes.insert(super_blk)' -B 2 /tmp/hydra-upstream/src/fs/ext4/ext4_fuzzer.cc
+
+# 5. 量化上游过滤后的有效目标占比,并确认超集关系
+python3 -c "
+import sys; sys.path.insert(0,'.')
+from oracle.fs.ext2 import hydra
+from oracle import ext2fmt
+img=open('/tmp/seed1h.img','rb').read()
+L=ext2fmt.parse(img)
+bl=hydra.metadata_blocks(img)
+up=[b for b in bl if img[b*L.bs:b*L.bs+64]!=b'\x00'*64]
+print('AsterFuzz blocks:',len(bl),' upstream blocks:',len(up))
+print('upstream - asterfuzz (should be empty):', sorted(set(up)-set(bl)))"
 ```
 
 ## 附:本次调查未做的事
 
 - 未运行引擎或 guest,所有镜像层结论来自静态读取 + 离线 Python 复算。
-- 未实现 heatmap,未改任何生产代码(本分支工作区干净)。
+- 未实现 heatmap,未改任何生产代码(本分支工作区只有本文档)。
+- 未验证 Asterinas 在 superblock checksum 不符时的行为,所以"要不要让 4 KiB
+  文件系统的 superblock 进入元数据集"这条没有结论。
+- 未做覆盖率 A/B,所以"要不要引入上游零前缀过滤"这条没有结论。
 - `hydra-metadata` 分支上此前的 review 修复仍在 `stash@{0}`,未动。
