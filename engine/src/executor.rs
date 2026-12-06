@@ -680,7 +680,12 @@ impl QemuExec {
         ];
         args.extend([
             "-smp".into(), "1".into(),
-            "-m".into(), "1G".into(),
+            // 1G wedged ext2's baseline phase intermittently: the guest's
+            // `ls -laR` over the full tree plus the minicov dump exhausted
+            // the heap and the boot hung with no console progress (measured
+            // twice on the same seed; the identical boot with 2G completes
+            // in 48 s). ext2 with a populated tree is the largest tenant.
+            "-m".into(), "2G".into(),
             "--no-reboot".into(),
             "-accel".into(), self.cfg.accel.clone(),
             "-serial".into(), format!("file:{}", console.display()),

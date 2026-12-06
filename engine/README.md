@@ -131,7 +131,7 @@ Instrumentation is a build-time choice: `build-kernel.sh` has it on by default,
 
 ## Options
 
-16 run options. `-kernel` and `-initrd` are required, the rest are optional.
+19 run options. `-kernel` and `-initrd` are required, the rest are optional.
 `asterafl --help` is the authoritative list.
 
 | Option | Meaning |

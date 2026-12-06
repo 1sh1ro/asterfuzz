@@ -107,7 +107,7 @@ asterafl -workdir ~/af-run -fs ramfs -kernel engine/target/asterinas.elf \
 
 ## 参数
 
-16 个运行参数。`-kernel` 和 `-initrd` 必填，其余可选。`asterafl --help` 是最权威的列表。
+19 个运行参数。`-kernel` 和 `-initrd` 必填，其余可选。`asterafl --help` 是最权威的列表。
 
 | 参数 | 用途 |
 |---|---|

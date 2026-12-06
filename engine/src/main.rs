@@ -35,7 +35,7 @@ mod stop;
 mod syscalls;
 mod tuner;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
@@ -1223,6 +1223,10 @@ fn run_round(
     // loop. A death is not a hang: the guest is gone rather than stuck, and
     // the engine recovers it.
     let mut keys: HashSet<u64> = HashSet::new();
+    // The frozen fixtures' content hashes, computed once: the key of a
+    // (program, image) pair needs the image's identity, and re-hashing an
+    // 8 MB volume on every round that draws fix3 is waste.
+    let mut fixture_key_cache: HashMap<usize, u64> = HashMap::new();
     // Every seed's key, not just the first: a mutation that rebuilds a byte
     // identical copy of seed #3 passes a one-element prelude and costs a full
     // boot to be told nothing. The seed pass already ran all of them, so all
@@ -1366,23 +1370,63 @@ fn run_round(
         let mut derived_key: Option<u64> = None;
         let fx = if let Some(pinned) = force_fixture {
             pinned
-        } else if options.fs == "exfat" && rng.random_bool(P_DIRTY) {
-            let src = base
-                .fixture
-                .clone()
-                .unwrap_or_else(|| exec.cfg.seed_image.clone());
-            match derive_fixture(&mut fixtures, &imgdir, &src, &seed_bytes, i, &mut rng) {
-                Some((ix, path, key)) => {
-                    derived = Some(path);
-                    derived_key = Some(key);
-                    ix
+        } else if options.fs == "ramfs" {
+            // ramfs has no image dimension: one entry, the blank disk.
+            0
+        } else if rng.random_bool(P_DIRTY)
+            && (options.fs == "exfat" || fixtures.len() > 1)
+        {
+            if options.fs == "exfat" {
+                // The pool grows: derive one step further from the parent's
+                // image (the seed when the parent has none).
+                let src = base
+                    .fixture
+                    .clone()
+                    .unwrap_or_else(|| exec.cfg.seed_image.clone());
+                match derive_fixture(&mut fixtures, &imgdir, &src, &seed_bytes, i, &mut rng) {
+                    Some((ix, path, key)) => {
+                        derived = Some(path);
+                        derived_key = Some(key);
+                        ix
+                    }
+                    None => fixture_index_of(&fixtures, base.fixture.as_deref()),
                 }
-                None => fixture_index_of(&fixtures, base.fixture.as_deref()),
+            } else {
+                // ext2's pool is frozen: a random perturbed fixture. This
+                // used to be gated on exFAT, which left fix1..4 executed
+                // only by the baseline phase -- every mutation round ran
+                // the seed, and the pool was built for nothing.
+                1 + rng.random_range(0..(fixtures.len() - 1) as u64) as usize
             }
         } else {
             fixture_index_of(&fixtures, base.fixture.as_deref())
         };
         let mut inp = base.clone();
+        // Bind this round's image to the program *before* the dedup check:
+        // the key names the pair, so the same program on a different image
+        // is a different test case, and a kept entry remembers which image
+        // it reached new code on. The derived image's hash is already in
+        // hand; the frozen fixtures' hashes are memoised.
+        if fx != 0 {
+            if let Some(path) = fixtures.get(fx).cloned() {
+                let key = match (&derived, derived_key) {
+                    (Some(d), Some(k)) if d == &path => k,
+                    _ => match fixture_key_cache.get(&fx) {
+                        Some(k) => *k,
+                        None => {
+                            let k = input::image_hash(&path).unwrap_or(0);
+                            fixture_key_cache.insert(fx, k);
+                            k
+                        }
+                    },
+                };
+                inp.fixture = Some(path);
+                inp.image_key = Some(key);
+            }
+        } else {
+            inp.fixture = None;
+            inp.image_key = None;
+        }
         let nsteps = 1 + rng.random_range(0..3);
         let mut changed = false;
         for _ in 0..nsteps {
@@ -2457,11 +2501,10 @@ fn settle_round(
     );
     if verdict.keep {
         *corpus += 1;
-        pool.push(SysInput::on_image_with_key(
-            p.input.prog.clone(),
-            p.derived.clone(),
-            p.derived_key,
-        ));
+        // `p.input` carries this round's image binding (set right after the
+        // draw, before the dedup check), so the pool entry, the queue file
+        // and the shared-corpus publish all name the same pair.
+        pool.push(p.input.clone());
         // A kept input goes into the corpus queue with the feature set it
         // reached, so `tools/cmin.py` can distil the queue.
         write_queue_entry(queue_dir, &format!("{tag}-{}", p.index), &p.input, &ids);
