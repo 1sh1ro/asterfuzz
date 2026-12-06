@@ -169,7 +169,7 @@ runner 上内核 ISO + OVMF 是现成的；CI 层面以内核源码树 hash 为�
 - [x] `tools/canary.py`：三向判定，退出码 0/1/2（干净 / 有新增 /
       harness 跑不起来）。harness 错误与语义回归分开报——判定链瞎了
       比任何单点回归都更紧急。
-- [x] **35 个用例服务端实跑校准**：`--jobs 4` 共 **201 s**，观察���
+- [x] **35 个用例服务端实跑校准**：`--jobs 4` 共 **201 s**，观察到
       **6 个签名，与预期逐条一致**。过程中修掉 6 个假阳性：4 个来自
       `can()` 对 root 的执行位豁免过宽（Linux 的豁免只适用于普通
       文件，目录 mode 0000 对 root 仍可搜索），2 个来自 `fallocate`
@@ -178,8 +178,9 @@ runner 上内核 ISO + OVMF 是现成的；CI 层面以内核源码树 hash 为�
 **这一轮暴露出的最重要的一件事**：那 6 个假阳性不是模型的小 bug，而是
 **判定链自己的参照物错了**。`fallocate` 的参数顺序整个整轮测试都是错的
 （`mode` 从第四个槽位读），所以"mode N 返回 X"其实都是"别的参数里恰好
-是 N"。已 filed 的那份缺陷报告因此重写了——详见
-`docs/github_issue_fallocate_returns_success_on_ext2.md` 的更正段落。
+是 N"。那份缺陷报告因此重写了；更正后的两侧预期记录在
+[发现记录](FINDINGS_LEDGER.md) 的 `fallocate` 两行里
+（`fallocate:0:95` 与 `fallocate:95:0`）。
 差分判定的参照物如果是另一个模型，就必须再有一个不依赖任何模型的对照
 （这里是在服务器自己的 Linux 上编译运行的 C 程序）。
 
@@ -301,7 +302,8 @@ invalid×12、errno×8、reject×5、incorrect×4、wrong×3。
 
 **第一步（种子条目闭环，无需任何新基建）**：手写两条知识库条目
 （`parse_gpt` ↔ GPT 头字段域；`fallocate` ↔ mode×fd 域——素材即
-`docs/github_issue_*.md` 两份报告），据此构造一次定向夜间运行的
+[GPT 报告](github_issue_gpt_partition_parse_panics.md) 与
+[发现记录](FINDINGS_LEDGER.md) 的 `fallocate` 两行），据此构造一次定向夜间运行的
 ops 集，与同预算的随机运行对照改动区域产出。
 
 ### 5.5 已落地：算子知识库（2026-10-03）

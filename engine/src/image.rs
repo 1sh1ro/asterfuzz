@@ -359,3 +359,100 @@ pub fn pool_from_image(img: &[u8]) -> Option<PathPool> {
     }
     Some(pool)
 }
+
+/// The path pool for a filesystem that mounts empty: just the root.
+///
+/// ramfs starts with nothing on it, so every "existing" path the seed tree
+/// would name is a lie -- `openat("/mnt/d1/a_rw")` answers ENOENT, and the
+/// model (correctly) agrees, so the round judges cleanly but reaches no
+/// code. With only the root in the pool, every path a call names is a
+/// fresh one under it (`fresh_path`), and a program builds the filesystem
+/// it then exercises: mkdirat, openat O_CREAT, write, readdir over what it
+/// made. That is the only corpus shape an empty filesystem can be tested
+/// with.
+pub fn pool_for_empty_fs() -> PathPool {
+    PathPool {
+        objs: vec![Obj { path: String::new(), kind: Kind::Dir }],
+        dirs: vec![0],
+        non_dirs: Vec::new(),
+    }
+}
+
+/// The path pool for a filesystem without an image dimension (ramfs) or one
+/// the engine cannot parse (exfat): the shared seed tree `oracle/fs/base.py`
+/// stages on every mountable filesystem. The engine's ext2 reader cannot
+/// walk an exFAT cluster heap, and ramfs mounts empty, so in both cases the
+/// vocabulary comes from the tree both filesystems are built to hold rather
+/// than from the image bytes. Paths the filesystem cannot represent are not
+/// here (base.py documents why the shared tree carries none).
+///
+/// `upper` names every entry in uppercase, which exFAT needs: Asterinas'
+/// exFAT driver hashes the stream name from the case it sees while the
+/// on-disk hash covers the uppercased name (FINDINGS_LEDGER §3,
+/// dentry.rs:402), so a lowercase entry fails the hash and the listing
+/// truncates to an empty root. The exFAT seed is built uppercase for the
+/// same reason (`tools/build-exfat-seed.sh`); ramfs has no such rule and
+/// takes the tree as written.
+pub fn pool_from_seed_tree(upper: bool) -> PathPool {
+    // The shared seed tree (`oracle/fs/base.py` SEED_TREE) plus the paths
+    // `tools/mkseed2.sh` lays down, minus FIFOs, sockets and symlinks, which
+    // exFAT cannot express. The committed canary corpus names the mkseed2
+    // paths, so a pool without them would hand every seed an ENOENT on its
+    // first path call. Both sources are kept in sync by hand: the list is
+    // short and changes rarely.
+    const TREE: &[(&str, Kind)] = &[
+        ("d1", Kind::Dir),
+        ("d1/x", Kind::File),
+        ("d1/sub", Kind::Dir),
+        ("d1/sub/deep", Kind::File),
+        ("d1/empty", Kind::Dir),
+        ("f1", Kind::File),
+        ("f2", Kind::File),
+        ("top", Kind::File),
+        ("d1/a_exec", Kind::File),
+        ("d1/a_none", Kind::File),
+        ("d1/a_other", Kind::File),
+        ("d1/a_priv", Kind::File),
+        ("d1/a_ro", Kind::File),
+        ("d1/a_rw", Kind::File),
+        ("d1/a_setgid", Kind::File),
+        ("d1/a_setuid", Kind::File),
+        ("d1/big1", Kind::File),
+        ("d1/hl", Kind::Dir),
+        ("d1/hub", Kind::File),
+        ("d1/xattr_f", Kind::File),
+        ("d2", Kind::Dir),
+        ("d2/sub", Kind::Dir),
+        ("d2/sub/big2", Kind::File),
+        ("d2/sub/sub2", Kind::Dir),
+        ("d2/sub/sub2/sub3", Kind::Dir),
+        ("d2/sub/sub2/sub3/deep1", Kind::File),
+        ("d2/sub/sub2/sub3/deep2", Kind::File),
+        ("d3", Kind::Dir),
+        ("d3/s1", Kind::File),
+        ("d3/s2", Kind::File),
+        ("d3/s3", Kind::File),
+        ("d3/s4", Kind::File),
+        ("empty", Kind::Dir),
+        ("lost+found", Kind::Dir),
+        ("many", Kind::Dir),
+        ("many/n1", Kind::Dir),
+        ("many/n2", Kind::Dir),
+        ("ro", Kind::Dir),
+        ("ro/big3", Kind::File),
+        ("ro/none", Kind::File),
+        ("ro/priv", Kind::File),
+        ("ro/secret", Kind::File),
+    ];
+    let mut pool = PathPool { objs: Vec::new(), dirs: Vec::new(), non_dirs: Vec::new() };
+    for (path, kind) in TREE {
+        let path = if upper { path.to_uppercase() } else { (*path).to_string() };
+        let i = pool.objs.len() as u32;
+        pool.objs.push(Obj { path, kind: *kind });
+        match kind {
+            Kind::Dir => pool.dirs.push(i),
+            _ => pool.non_dirs.push(i),
+        }
+    }
+    pool
+}

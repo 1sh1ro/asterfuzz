@@ -116,6 +116,11 @@ NR = {
     "getresuid": 118, "getresgid": 120,
     # whole-filesystem
     "sync": 162, "syncfs": 306, "renameat2": 316,
+    # `mount` is deliberately NOT in NR: it is the engine's entry call, not
+    # a call the runner's programs make -- the runner's init script mounts
+    # the image before the program runs. NR is the registry of calls a
+    # program may contain, and every name in it must have a model handler
+    # and a number on both Linux and LKL.
 }
 
 # --- flag vocabularies -------------------------------------------------------
@@ -201,6 +206,17 @@ FLOCK_TYPE = [("F_RDLCK", 1), ("F_WRLCK", 2), ("F_UNLCK", 3)]
 
 # The lock commands the struct-flock template draws its cmd from.
 FCNTL_LOCK_CMDS = [("F_GETLK", 5), ("F_SETLK", 6), ("F_SETLKW", 7)]
+
+# mount's flags argument: the MS_* switches the kernel accepts for a
+# filesystem mount. The set is the committed engine table's 0x9ff, which
+# includes MS_REMOUNT (0x20) and MS_MANDLOCK (0x40) -- the two bits between
+# MS_SYNCHRONOUS and MS_DIRSYNC.
+MOUNT_FLAGS = [
+    ("MS_RDONLY", 0x1), ("MS_NOSUID", 0x2), ("MS_NODEV", 0x4),
+    ("MS_NOEXEC", 0x8), ("MS_SYNCHRONOUS", 0x10), ("MS_REMOUNT", 0x20),
+    ("MS_MANDLOCK", 0x40), ("MS_DIRSYNC", 0x80), ("MS_NOSYMFOLLOW", 0x100),
+    ("MS_BIND", 0x800),
+]
 
 # fcntl's command word (fcntl.rs: F_GETFD 1, F_SETFD 2, F_GETFL 3, F_SETFL 4,
 # F_GETLK 5, F_SETLK 6, F_SETLKW 7). One syscall, several commands:
@@ -291,6 +307,7 @@ _TABLES = {
     "CLOSE_RANGE_FLAGS": CLOSE_RANGE_FLAGS,
     "FADVISE": FADVISE,
     "INOTIFY_INIT_FLAGS": INOTIFY_INIT_FLAGS,
+    "MOUNT_FLAGS": MOUNT_FLAGS,
 }
 
 # Enum tables: each entry is one complete value. The mutator draws one of
@@ -306,10 +323,11 @@ EXCLUSIVE_TABLES = {"WHENCE", "ACCESS_MODE", "XATTR_FLAGS"}
 
 
 class SyscallSpec:
-    __slots__ = ("name", "nr", "args", "ret", "role", "namespace", "note")
+    __slots__ = ("name", "nr", "args", "ret", "role", "namespace", "note",
+                 "entry", "strs")
 
     def __init__(self, name, args, ret="status", role=True, namespace=False,
-                 note="", nr=None):
+                 note="", nr=None, entry=False, strs=None):
         self.name = name
         # Some templates share a kernel number: the fcntl_* family is one
         # syscall (72) whose second argument picks the command. The alias
@@ -321,6 +339,16 @@ class SyscallSpec:
         self.role = role        # may this op change the acting uid?
         self.namespace = namespace   # creates/removes/renames a name
         self.note = note
+        # The call every program starts with, when there is one. The engine
+        # boots the kernel without mounting anything, so the program's first
+        # call has to be the mount: nothing after it can reach the filesystem
+        # if the mount is moved or dropped.
+        self.entry = entry
+        # Fixed strings, one group per STR argument, in argument order. A
+        # STR argument is a pointer to one of these, not a path the mutator
+        # invents -- the mount's source, target and filesystem type are
+        # fixed by the run, not by the program.
+        self.strs = strs or []
 
 
 def _sc(name, args, **kw):
@@ -568,23 +596,33 @@ _add(_sc("fcntl", [ArgSpec("fd", "FD_ANY"),
 # fourth (fifth for set) register, and a program that omits it hands the
 # kernel whatever happened to be in that register.  Omitting it made every
 # xattr case in the canary store and return zero-length values.
+# The attribute names a program may use. A name is a *string argument*, not
+# a path: `user.foo` is what the kernel stores, and drawing a path from the
+# image pool here named a file instead of an attribute. The four names cover
+# the three classes the kernel treats differently -- a plain user attribute,
+# the two POSIX ACL names (which the model intercepts), and a second plain
+# one so a get/set pair can differ.
+XATTR_NAME_ANY = "user.foo|system.posix_acl_access|system.posix_acl_default|user.bar"
+
 _add(_sc("setxattr", [ArgSpec("path", "PATH"), ArgSpec("name", "XATTR_NAME"),
                       ArgSpec("value", "XATTR_VAL"),
                       ArgSpec("size", "LEN"),
-                      ArgSpec("flags", "TABLE", table="XATTR_FLAGS")]))
+                      ArgSpec("flags", "TABLE", table="XATTR_FLAGS")],
+         strs=[[XATTR_NAME_ANY]]))
 _add(_sc("lsetxattr", [ArgSpec("path", "PATH"), ArgSpec("name", "XATTR_NAME"),
                        ArgSpec("value", "XATTR_VAL"),
                        ArgSpec("size", "LEN"),
-                       ArgSpec("flags", "TABLE", table="XATTR_FLAGS")]))
+                       ArgSpec("flags", "TABLE", table="XATTR_FLAGS")],
+         strs=[[XATTR_NAME_ANY]]))
 _add(_sc("fsetxattr", [ArgSpec("fd", "FD_ANY"), ArgSpec("name", "XATTR_NAME"),
                        ArgSpec("value", "XATTR_VAL"), ArgSpec("size", "LEN"),
                        ArgSpec("flags", "LEN")]))
 _add(_sc("getxattr", [ArgSpec("path", "PATH"), ArgSpec("name", "XATTR_NAME"),
                       ArgSpec("value", "BUF"), ArgSpec("size", "LEN")],
-         ret="count"))
+         ret="count", strs=[[XATTR_NAME_ANY]]))
 _add(_sc("lgetxattr", [ArgSpec("path", "PATH"), ArgSpec("name", "XATTR_NAME"),
                        ArgSpec("value", "BUF"), ArgSpec("size", "LEN")],
-         ret="count"))
+         ret="count", strs=[[XATTR_NAME_ANY]]))
 _add(_sc("fgetxattr", [ArgSpec("fd", "FD_ANY"), ArgSpec("name", "XATTR_NAME"),
                        ArgSpec("value", "BUF"), ArgSpec("size", "LEN")],
          ret="count"))
@@ -595,7 +633,8 @@ _add(_sc("llistxattr", [ArgSpec("path", "PATH"), ArgSpec("list", "BUF"),
 _add(_sc("flistxattr", [ArgSpec("fd", "FD_ANY"), ArgSpec("list", "BUF"),
                         ArgSpec("size", "LEN")], ret="count"))
 _add(_sc("removexattr", [ArgSpec("path", "PATH"),
-                         ArgSpec("name", "XATTR_NAME")]))
+                         ArgSpec("name", "XATTR_NAME")],
+         strs=[[XATTR_NAME_ANY]]))
 _add(_sc("lremovexattr", [ArgSpec("path", "PATH"),
                           ArgSpec("name", "XATTR_NAME")]))
 _add(_sc("fremovexattr", [ArgSpec("fd", "FD_ANY"),
@@ -635,6 +674,28 @@ _add(_sc("setreuid", [ArgSpec("ruid", "UID"), ArgSpec("euid", "UID")],
 _add(_sc("setregid", [ArgSpec("rgid", "UID"), ArgSpec("egid", "UID")],
          role=True))
 _add(_sc("sync", []))
+
+# The mount the engine's programs start with. The engine boots the kernel
+# without mounting anything, so this call is the only way the filesystem
+# becomes reachable -- which is why it is the entry and why no mutation may
+# move or drop it.
+#
+# The three strings are fixed by the run, not by the program: the block
+# device the image is attached to, the directory it is mounted on, and the
+# filesystem type. A STR argument is a pointer to one of a fixed set of
+# strings, so the table carries the candidates in column 7 and the mutator
+# picks one of them rather than inventing a path.
+_add(_sc("mount", [ArgSpec("source", "STR"),
+                   ArgSpec("target", "STR"),
+                   ArgSpec("fstype", "STR"),
+                   ArgSpec("flags", "TABLE", table="MOUNT_FLAGS"),
+                   # NULL: a random pointer here is EFAULT before the mount
+                   # code runs (ramfs strndup_user's it), so the call reaches
+                   # nothing. The kernel's data parameter is only read for
+                   # filesystems with mount options, which none under test has.
+                   ArgSpec("data", "CONST", value=0)],
+         nr=165, entry=True,
+         strs=[["/dev/vda"], ["/mnt"], ["ext2"]]))
 
 # The sampling pool. Hydra keeps a `KnownSyscalls` list separate from the full
 # mutator registry because some generators are broken or produce nothing

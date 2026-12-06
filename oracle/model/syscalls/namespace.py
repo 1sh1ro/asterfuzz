@@ -13,6 +13,15 @@ class _NamespaceOps:
     """SysReplay methods: namespace mutation."""
 
     def sc_mkdirat(self, sc):
+        # A read-only mount answers EROFS for every write. Measured against
+        # the guest on a volume mounted with MS_RDONLY: `unlinkat` of a name
+        # that does not exist is EROFS (30), not ENOENT -- the sandbox check
+        # runs before the lookup. The earlier version of this gate sat after
+        # the parent lookup and got that backwards.
+        e = self._write_errno()
+        if e:
+            return e
+
         path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         mode = self._int(self._a(sc, 2)) & 0o7777
         p = self.t.final_path(path)
@@ -22,6 +31,7 @@ class _NamespaceOps:
         e, parent = self._parent(p, check_perm=False)
         if e:
             return e
+
         # The kernel resolves the name for creation first, so a name that is
         # already taken is EEXIST even when the caller could not have created
         # it anyway. Checking permission first reported EACCES here, which is
@@ -39,6 +49,15 @@ class _NamespaceOps:
         self.crash.touch(self.t.parent_of(p))
         return E_OK
     def sc_unlinkat(self, sc):
+        # A read-only mount answers EROFS for every write. Measured against
+        # the guest on a volume mounted with MS_RDONLY: `unlinkat` of a name
+        # that does not exist is EROFS (30), not ENOENT -- the sandbox check
+        # runs before the lookup. The earlier version of this gate sat after
+        # the parent lookup and got that backwards.
+        e = self._write_errno()
+        if e:
+            return e
+
         path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         flags = self._int(self._a(sc, 2))
         # The kernel validates the flag word before it looks at the path at
@@ -79,7 +98,11 @@ class _NamespaceOps:
             return e
         if rmdir:
             if p == "":
-                return E_INVAL
+                # The mount point itself. Measured on ramfs: rmdir of the
+                # mount point answers EBUSY (16), not EISDIR or EINVAL --
+                # there is a filesystem on it.
+                from oracle.model.errors import E_BUSY
+                return E_BUSY if self.mount_point else E_INVAL
             if node["type"] != "dir":
                 return E_NOTDIR
         elif node["type"] == "dir":
@@ -87,6 +110,16 @@ class _NamespaceOps:
         e, parent = self._parent(p)
         if e:
             return e
+
+        # A volume with no owner model still refuses a delete by a
+        # non-root user: measured on exFAT, uid 1000 gets EPERM for a file
+        # it "owns" as well as for one it does not, while root succeeds.
+        # That is not the POSIX mode check (there are no mode bits); it is
+        # the only rule such a filesystem can enforce. `OWNERS` without
+        # `PERMS` is what distinguishes it from ext2 here.
+        from oracle.caps import PERMS as _PERMS, OWNERS as _OWNERS
+        if not self.caps & _PERMS and self.caps & _OWNERS and self.uid != 0:
+            return E_PERM
         if sticky_blocks(self.uid, parent, node):
             return E_PERM
         if rmdir:
@@ -106,6 +139,12 @@ class _NamespaceOps:
         new = self._abs(self._a(sc, 2), self._str(self._a(sc, 3)))
         flags = self._int(self._a(sc, 4))
         if flags & ~RENAME_ALL_FLAGS:
+            return E_INVAL
+        # RENAME_WHITEOUT asks for a whiteout inode, which only a filesystem
+        # with that concept can store. Measured on ramfs (and ext2): the
+        # guest answers EINVAL, where the model accepted the flag because it
+        # is in the kernel's own accepted word.
+        if flags & 4:  # RENAME_WHITEOUT
             return E_INVAL
         if flags & RENAME_WHITEOUT and flags & RENAME_EXCHANGE:
             # The kernel rejects this combination outright.
@@ -243,6 +282,19 @@ class _NamespaceOps:
         e, dparent = self._parent(new, check_perm=False)
         if e:
             return e
+        # EROFS precedes the "can this volume hold a hard link" question:
+        # measured, a read-only volume answers EROFS where a writable one
+        # answers EINVAL.
+        e = self._write_errno()
+        if e:
+            return e
+        # A volume that cannot hold a second name for one object refuses
+        # here, once both paths would otherwise be linkable: measured, a
+        # missing source answers ENOENT and an existing one answers EINVAL.
+        from oracle import caps as C
+        e = self._no_cap(C.HARDLINK)
+        if e:
+            return e
         if self.t.exists(new):
             return E_EXIST
         if not self._parent_writable(dparent):
@@ -256,6 +308,15 @@ class _NamespaceOps:
         self.crash.touch(canon(old))
         return E_OK
     def sc_symlinkat(self, sc):
+        # A read-only mount answers EROFS for every write. Measured against
+        # the guest on a volume mounted with MS_RDONLY: `unlinkat` of a name
+        # that does not exist is EROFS (30), not ENOENT -- the sandbox check
+        # runs before the lookup. The earlier version of this gate sat after
+        # the parent lookup and got that backwards.
+        e = self._write_errno()
+        if e:
+            return e
+
         # The target is stored verbatim, NOT resolved: `symlink("a/../b", x)`
         # makes a link whose text is "a/../b", and resolving it here would
         # hide exactly the dangling-link case worth finding.
@@ -265,6 +326,15 @@ class _NamespaceOps:
         if e:
             return e
         e = self._check_name(new)
+        if e:
+            return e
+        # A volume with no symlink representation refuses *here*, after the
+        # parent resolved: the guest answers ENOENT for a missing parent and
+        # EINVAL only once the path would otherwise be creatable. The gate
+        # used to run first, so a program naming a missing directory got
+        # ENOENT from the guest against the model's EINVAL.
+        from oracle import caps as C
+        e = self._no_cap(C.SYMLINK)
         if e:
             return e
         # symlink never replaces. Without this the model happily rebound an
@@ -279,9 +349,17 @@ class _NamespaceOps:
         self.crash.touch(self.t.parent_of(new))
         return E_OK
     def sc_mknodat(self, sc):
+        from oracle import caps as C
         path = self._abs(self._a(sc, 0), self._str(self._a(sc, 1)))
         mode = self._int(self._a(sc, 2))
         typ = mode & 0o170000
+        # A volume that cannot hold a FIFO, socket or device node refuses
+        # the creation; S_IFREG and S_IFDIR are representable everywhere and
+        # fall through to the ordinary checks.
+        if typ in (0o010000, 0o140000, 0o020000, 0o060000):
+            e = self._no_cap(C.SPECIAL)
+            if e:
+                return e
         # The S_IFMT field is validated before the name is resolved, because
         # Linux validates it before it looks at anything else. It accepts a
         # regular file, a fifo, a socket or either device type, and treats an
@@ -305,6 +383,7 @@ class _NamespaceOps:
         e, parent = self._parent(p, check_perm=False)
         if e:
             return e
+
         if self.t.exists(p):
             return E_EXIST
         if not self._parent_writable(parent):

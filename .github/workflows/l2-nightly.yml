@@ -5,7 +5,7 @@ name: L2 nightly
 # distills what it found, and drafts an issue for every new finding.
 #
 # It is deliberately built from the same pieces a human uses:
-#   asterafl           the engine (inherit + N rounds)
+#   asterafl           the engine (inherit + a wall-clock budget)
 #   tools/cmin.py      distill the grown corpus back to a minimal one
 #   tools/canary.py    judge the new entries against the baseline
 # A finding only reaches the issue-draft step if the oracle could judge it --
@@ -18,10 +18,10 @@ on:
     - cron: '10 18 * * *'
   workflow_dispatch:
     inputs:
-      rounds:
-        description: 'Engine rounds (0 = seed pass only, like a smoke run)'
+      minutes:
+        description: 'Engine wall-clock budget in minutes (the default is 300)'
         required: false
-        default: '500'
+        default: '300'
         type: string
       inherit:
         description: 'Corpus directory to inherit from'
@@ -90,7 +90,7 @@ jobs:
           # The deployed engine uses assets from this checkout.
           "$ENGINE" \
             -seeds "$SEEDS" \
-            -n "${{ inputs.rounds || '500' }}" \
+            -t "$(( 60 * ${{ inputs.minutes || '300' }} ))" \
             -workdir "$WORKDIR" -repo "$GITHUB_WORKSPACE" \
             -iso "$KERNEL_ISO" -seedimg /home/ubuntu/asterfuzz/seed_ext2.img \
             -coverage -toolchain "$NIGHTLY" \

@@ -16,7 +16,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from oracle import ext2fmt
 from oracle.fs import base
-from oracle.fs.exfat import format as exfat
 from oracle.fs.ext2.metadata import metadata_ranges as ext2_ranges
 
 
@@ -29,9 +28,6 @@ def _load(name, path):
 
 _priv = _load("_tpv", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "test_priv_invariant.py"))
-_fs = _load("_tfs", os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "test_fs_registry.py"))
-
 BS = 4096
 
 
@@ -83,29 +79,6 @@ def test_ext2_splice_stays_inside_one_metadata_range():
     assert base.splice(data, bytes(donor), rng, BS, 0, regions=ranges)
     changed = [i for i, (a, b) in enumerate(zip(img, data)) if a != b]
     assert changed and all(_covers(ranges, i) for i in changed)
-
-
-def test_exfat_map_covers_fat_and_root_but_not_file_clusters():
-    img = bytes(_fs._sealed())
-    ranges = exfat.metadata_ranges(img)
-    L = exfat.parse(img)
-    assert ranges
-    assert _covers(ranges, L.fat_off * L.bps)
-    assert _covers(ranges, L.cluster_off(L.root_cluster))
-    # The fixture's single file lives in cluster 6; it is data, not metadata.
-    assert not _covers(ranges, L.cluster_off(6))
-
-
-def test_exfat_havoc_stays_inside_the_metadata_map():
-    img = bytes(_fs._sealed())
-    ranges = exfat.metadata_ranges(img)
-    rng = random.Random(5)
-    for _ in range(20):
-        data = bytearray(img)
-        base.havoc(data, rng, 0, regions=ranges)
-        for i, (old, new) in enumerate(zip(img, data)):
-            if old != new:
-                assert _covers(ranges, i), i
 
 
 def test_no_metadata_map_falls_back_to_the_whole_tail():

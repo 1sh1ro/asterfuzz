@@ -26,15 +26,17 @@ these directly (`canary.py`, `cmin.py`, `reach.py`, `select_cases.py`,
 
 | Tool | What it does |
 |---|---|
+| `build-kernel.sh` | Clone and build the Asterinas kernel with `cargo osdk` (coverage-instrumented by default), producing the ELF the engine boots with `-kernel`, plus a `<kernel>.elf.toolchain` record the engine reads to pick matching coverage tools |
+| `build-initramfs.sh` | Pack busybox, a static `sysexec` and an init that mounts nothing, leaving the disk mount to the program itself. Second argument is the filesystem (`ext2` default, `exfat`, `ramfs`): the init's before/after snapshot mounts use it, and the ramfs variant has no snapshot at all |
+| `build-exfat-seed.sh` | Build the exFAT seed the engine takes with `-fs exfat`: `mkfs.exfat` plus the mkseed2 path table (minus symlinks/FIFOs/sockets) copied in through a loop mount, every name UPPERCASE because Asterinas' exFAT name hash rejects lowercase entries. Probes for a free loop device; `ASTERFUZZ_EXFAT_SEED=` reuses a prebuilt image; accepts the result with `asterafl -lsseed` |
+| `mkiso.py` | Splice an initramfs into an existing coverage ISO at the ISO9660 level, under the size constraint grub imposes — only the Python runner still boots an ISO |
 | `mkseed2.sh` | Build the 8 MB mutation-tuned ext2 image (permission ladder, sticky dir, xattrs, link sets) |
 | `verify_seed.py` | Check the built image against the modes/types/owners its builder declares — the check that caught a delivered image with three inodes at mode 0 |
 | `mkcanary.py` | (Re)generate the canary case programs |
 | `seedan.py` | Standalone ext2 structural dumper: walk and print any image |
 | `mkgeom.py` | Build geometry-variant seed images (the sweep that showed geometry is not a coverage lever) |
 | `mkbatch.py` | Build the batch workload image (sysexec's `AFBATCH1` TOC) for the single-boot corpus replay |
-| `mkiso.py` | Splice an initramfs into an existing coverage ISO at the ISO9660 level, under the size constraint grub imposes |
 | `dumpsys.py` | Emit the engine's syscall table and operator values from `oracle/syscalls.py` and `ci/operators.json`, and a seed corpus from a directory of `.prog` files |
-| `exfat_poke.py` | Structural exFAT pokes with checksum recompute (the same code the `--fs exfat` mutator uses; the hand-run entry point) |
 
 ## Coverage and blobs
 

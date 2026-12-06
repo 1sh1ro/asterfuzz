@@ -33,6 +33,16 @@ pub enum MutClass {
     Argument,
 }
 pub struct SysMutator {
+    /// A prefix every `ArgKind::Path` value gets, `""` for none.
+    ///
+    /// exFAT resolves relative paths against cwd incorrectly (measured:
+    /// `openat("D1/A_RW")` from /mnt answers ENOENT while
+    /// `openat("/mnt/D1/A_RW")` opens the file), so a corpus written with
+    /// relative paths reaches nothing on that filesystem. Prefixing here
+    /// covers both the pool values and the invented names, and leaves the
+    /// strings a syscall takes (xattr names, the mount type) alone -- those
+    /// are `ArgKind::Str`, not `ArgKind::Path`.
+    path_prefix: String,
     table: SysTable,
     inserts: Vec<usize>,
     /// Paths that really exist in the frozen seed image, partitioned by type.
@@ -58,12 +68,19 @@ pub struct SysMutator {
 }
 
 impl SysMutator {
+    /// Set the prefix `ArgKind::Path` values carry. `""` disables it.
+    pub fn with_path_prefix(mut self, prefix: &str) -> Self {
+        self.path_prefix = prefix.to_string();
+        self
+    }
+
     pub fn new(table: SysTable, max_ops: usize, pool: Option<PathPool>, kb: OpKb) -> Self {
         let inserts = table.path_touching();
         SysMutator {
             table,
             inserts,
             pool,
+            path_prefix: String::new(),
             p_structural: 0.5,
             max_ops,
             kb,
@@ -106,8 +123,10 @@ impl SysMutator {
         }
         let ti = self.inserts[rng.random_range(0..self.inserts.len())];
         let t = self.table.tmpls[ti].clone();
-        let at = rng.random_range(0..=p.syscalls.len());
-        let sc = self.build_call(rng, &t, p);
+        // The entry call, when the table names one, stays at index 0: it is
+        // the mount, and every later call acts on what it mounted.
+        let at = rng.random_range(self.first_mutable()..=p.syscalls.len());
+        let sc = self.build_call(rng, &t, p, at);
         p.syscalls.insert(at, sc);
         MutationResult::Mutated
     }
@@ -126,7 +145,10 @@ impl SysMutator {
         for _ in 0..8 {
             name.push(ALPHA[rng.random_range(0..ALPHA.len())] as char);
         }
-        Arg::var(intern(p, &format!("{}/{}", dir.path, name)))
+        // The root pool entry has an empty path; a "//" there is accepted
+        // by the kernel but is not what a program would spell.
+        let fresh = if dir.path.is_empty() { name } else { format!("{}/{}", dir.path, name) };
+        self.intern_path(p, &fresh)
     }
 
 
@@ -139,13 +161,25 @@ impl SysMutator {
     /// Takes `&mut Prog` because a `Path` position now materialises a variable
     /// holding a real image path rather than pointing at whatever integer or
     /// unrelated variable happened to be lying around.
-    fn build_call(&self, rng: &mut impl Rng, t: &crate::syscalls::SysTmpl, p: &mut Prog) -> Sc {
+    fn build_call(
+        &self,
+        rng: &mut impl Rng,
+        t: &crate::syscalls::SysTmpl,
+        p: &mut Prog,
+        at: usize,
+    ) -> Sc {
+        // `at` is where the call will be inserted. The descriptor table is
+        // the program *up to* that point: a `close` after `at` has not run
+        // when the guest reaches the new call, and an `open` after `at` has
+        // not produced its fd yet. The whole-program table handed the new
+        // call descriptors from both sides of its own position.
         let mut args = Vec::with_capacity(t.kinds.len());
         let mut ci = 0usize;
         let mut gi = 0usize;
+        let mut si = 0usize;
         // Built from the program as it stands *before* this call goes in, so an
         // inserted call can only use descriptors the earlier calls opened.
-        let fds = build_fd_table(&self.table, self.pool.as_ref(), p);
+        let fds = build_fd_table_upto(&self.table, self.pool.as_ref(), p, at);
         for (ai, k) in t.kinds.iter().enumerate() {
             // A reviewed value for this exact position wins over the
             // positional draw. That is the point of the knowledge base: it
@@ -154,6 +188,7 @@ impl SysMutator {
                 match k {
                     ArgKind::Const => ci += 1,
                     ArgKind::Flags => gi += 1,
+                    ArgKind::Str => si += 1,
                     _ => {}
                 }
                 args.push(Arg::lit(v));
@@ -163,6 +198,19 @@ impl SysMutator {
                 ArgKind::Const => {
                     args.push(Arg::lit(*t.consts.get(ci).unwrap_or(&-100)));
                     ci += 1;
+                }
+                ArgKind::Str => {
+                    // The template names the legal values; pick one. The
+                    // string lives in the program's variable table so the
+                    // guest can pass a pointer to it.
+                    let choices = t.strs.get(si).cloned().unwrap_or_default();
+                    si += 1;
+                    if choices.is_empty() {
+                        args.push(Arg::lit(0));
+                    } else {
+                        let s = &choices[rng.random_range(0..choices.len())];
+                        args.push(Arg::var(intern(p, s)));
+                    }
                 }
                 ArgKind::Flags => {
                     let gate = t.gates.get(gi).copied().unwrap_or(0);
@@ -229,16 +277,103 @@ impl SysMutator {
         };
         match want_for(name, rng) {
             Want::Fresh => self.fresh_path(rng, p),
+            // A pool with nothing of the wanted kind (ramfs has only the
+            // root, so no file and no directory below it) used to fall back
+            // to `pick_ref`, which hands the call a literal integer for a
+            // path -- and the guest maps that address, so `mkdirat(0x400000)`
+            // *succeeds* while the model answers EFAULT. A fresh name is
+            // the honest answer: there is nothing to look up, so the call
+            // can only be creating.
             want => match pool.pick(want, rng) {
-                Some(o) => Arg::var(intern(p, &o.path)),
-                None => pick_ref(rng, p),
+                Some(o) => self.intern_path(p, &o.path),
+                None => self.fresh_path(rng, p),
             },
         }
     }
 
+    /// Intern a path with the filesystem's prefix, when it has one.
+    ///
+    /// A path already carrying the prefix is left alone: the pool and the
+    /// corpus agree on the prefixed form, so interning twice would name
+    /// `/mnt/mnt/d1` -- a path the guest answers ENOENT for, which is how
+    /// the first attempt at this produced a finding on every program.
+    fn intern_path(&self, p: &mut Prog, path: &str) -> Arg {
+        if self.path_prefix.is_empty() {
+            return Arg::var(intern(p, path));
+        }
+        let prefixed = format!("{}/{}", self.path_prefix.trim_end_matches('/'), path);
+        Arg::var(intern(p, &prefixed))
+    }
 
+
+    /// Give every path-typed argument of a loaded program the prefix.
+    ///
+    /// A program from the corpus names `d1/a_rw`; on a filesystem whose
+    /// relative resolution does not work (exFAT, measured) the call has to
+    /// name `/mnt/d1/a_rw`. The *positions* come from the table, so an
+    /// xattr name or the mount type in the same program is left alone.
+    pub fn prefix_seed_paths(&self, mut prog: Prog) -> Prog {
+        if self.path_prefix.is_empty() {
+            return prog;
+        }
+        for sc in prog.syscalls.iter_mut() {
+            let Some(t) = self.table.get(sc.nr) else { continue };
+            for (ai, kind) in t.kinds.iter().enumerate() {
+                if *kind != ArgKind::Path {
+                    continue;
+                }
+                let Some(a) = sc.args.get_mut(ai) else { continue };
+                if a.is_variable == 0 {
+                    continue;
+                }
+                let Some(v) = prog.variables.get_mut(a.payload as usize) else { continue };
+                if v.vtype != T_STRING || v.value.is_empty() {
+                    continue;
+                }
+                let cur = String::from_utf8_lossy(&v.value)
+                    .trim_end_matches('\0')
+                    .to_string();
+                if cur.starts_with('/') {
+                    continue;
+                }
+                let mut with = format!("{}/{}", self.path_prefix.trim_end_matches('/'), cur);
+                with.push('\0');
+                v.size = with.len() as u32;
+                v.value = with.into_bytes();
+            }
+        }
+        prog
+    }
+
+    /// Index of the first call a mutation may touch. 1 when the program
+    /// opens with an entry call that must stay first, else 0.
+    fn first_mutable(&self) -> usize {
+        usize::from(self.table.entry.is_some())
+    }
+
+
+    /// Make a program start with the entry call, when the table names one.
+    ///
+    /// Seeds written before the table had an entry call do not open with
+    /// it, and a program that never mounts has nothing for its later calls
+    /// to act on. The call is built fresh -- not copied from another program
+    /// -- so it carries this program's own variable indices.
+    pub fn ensure_entry(&self, rng: &mut impl Rng, p: &mut Prog) -> bool {
+        let Some(nr) = self.table.entry else { return false };
+        if p.syscalls.first().is_some_and(|c| c.nr == nr) {
+            return false;
+        }
+        let Some(t) = self.table.get(nr).cloned() else { return false };
+        let sc = self.build_call(rng, &t, p, 0);
+        p.syscalls.insert(0, sc);
+        true
+    }
     fn delete_call(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
-        let i = rng.random_range(0..p.syscalls.len());
+        let first = self.first_mutable();
+        if p.syscalls.len() <= first {
+            return MutationResult::Skipped;
+        }
+        let i = rng.random_range(first..p.syscalls.len());
         p.syscalls.remove(i);
         MutationResult::Mutated
     }
@@ -251,10 +386,10 @@ impl SysMutator {
     /// nearly every finding this fuzzer produces, and neither call on its own
     /// gets there.
     fn split_call(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
-        if p.syscalls.len() >= self.max_ops || p.syscalls.is_empty() {
+        if p.syscalls.len() >= self.max_ops || p.syscalls.len() <= self.first_mutable() {
             return MutationResult::Skipped;
         }
-        let i = rng.random_range(0..p.syscalls.len());
+        let i = rng.random_range(self.first_mutable()..p.syscalls.len());
         let orig = p.syscalls[i].clone();
         // Does the original actually produce a descriptor? Only then is there
         // anything for the second half to consume -- and only for the calls
@@ -277,7 +412,7 @@ impl SysMutator {
                     None
                 } else {
                     let ti = pool[rng.random_range(0..pool.len())];
-                    self.fd_follow(rng, p, v, ti)
+                    self.fd_follow(rng, p, v, ti, i + 1)
                 }
             }
             None => self
@@ -285,7 +420,7 @@ impl SysMutator {
                 .get(rng.random_range(0..self.inserts.len().max(1)))
                 .map(|i| {
                     let t = self.table.tmpls[*i].clone();
-                    self.build_call(rng, &t, p)
+                    self.build_call(rng, &t, p, i + 1)
                 }),
         };
         match follow {
@@ -340,9 +475,9 @@ impl SysMutator {
     }
 
     fn fd_follow(&self, rng: &mut impl Rng, p: &mut Prog, fd_var: usize,
-                 ti: usize) -> Option<Sc> {
+                 ti: usize, at: usize) -> Option<Sc> {
         let t = self.table.tmpls[ti].clone();
-        let mut sc = self.build_call(rng, &t, p);
+        let mut sc = self.build_call(rng, &t, p, at);
         // Every template in the pool takes the descriptor in its first
         // argument -- plain fd calls there, and fchmodat's dirfd. Driving that
         // position from the first call's return is what connects the two
@@ -355,21 +490,35 @@ impl SysMutator {
     }
 
     fn duplicate_call(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
-        if p.syscalls.len() >= self.max_ops || p.syscalls.is_empty() {
+        if p.syscalls.len() >= self.max_ops || p.syscalls.len() <= self.first_mutable() {
             return MutationResult::Skipped;
         }
-        let i = rng.random_range(0..p.syscalls.len());
+        let i = rng.random_range(self.first_mutable()..p.syscalls.len());
+        // The entry call is never duplicated. A second `mount` of the same
+        // source is not a second filesystem: the guest stacks it over the
+        // first, so every path below the mount point afterwards belongs to
+        // whichever layer the kernel picks, and a rename across the two is
+        // EXDEV. The model cannot predict that split, and a program that
+        // mounts twice is not a shape worth testing -- the engine's entry
+        // call is the same call.
+        if let Some(entry) = self.table.entry {
+            if p.syscalls[i].nr == entry {
+                return MutationResult::Skipped;
+            }
+        }
         let c = p.syscalls[i].clone();
         p.syscalls.insert(i + 1, c);
         MutationResult::Mutated
     }
 
     fn move_call(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
-        if p.syscalls.len() < 2 {
+        if p.syscalls.len() <= self.first_mutable() + 1 {
             return MutationResult::Skipped;
         }
-        let i = rng.random_range(0..p.syscalls.len());
-        let j = rng.random_range(0..p.syscalls.len());
+        // Both indices stay past the entry, so removing one call and
+        // inserting it at the other can never land at or before index 0.
+        let i = rng.random_range(self.first_mutable()..p.syscalls.len());
+        let j = rng.random_range(self.first_mutable()..p.syscalls.len());
         let sc = p.syscalls.remove(i);
         p.syscalls.insert(j, sc);
         MutationResult::Mutated
@@ -409,7 +558,15 @@ impl SysMutator {
         // the call never reaches the syscall body. Measured over a 400-run
         // run, EINVAL was 23% of every operation the guest executed, and
         // this branch was the largest single source of it.
-        let pinned = matches!(kind, Some(ArgKind::Const) | Some(ArgKind::Flags));
+        //
+        // `Str` is pinned for the same reason as `Const`: the template names
+        // the only values the kernel accepts there, and a random integer in
+        // the filesystem-type slot of `mount` is ENODEV before any filesystem
+        // code runs.
+        let pinned = matches!(
+            kind,
+            Some(ArgKind::Const) | Some(ArgKind::Flags) | Some(ArgKind::Str)
+        );
         // A value somebody reviewed for this (syscall, argument) pair is not
         // a randomisation of a pinned position; it is the reason that
         // position is worth touching at all.
@@ -449,7 +606,12 @@ impl SysMutator {
                 let v = if want == ArgKind::Buf {
                     pick_buf_index(rng, p)
                 } else if want.is_fd() {
-                    let fds = build_fd_table(&self.table, self.pool.as_ref(), p);
+                    // The descriptor table as it stands *when call `si`
+                    // runs*: the calls after it have not executed, so a
+                    // descriptor they open is not live here, and one they
+                    // close is not closed yet.
+                    let fds =
+                        build_fd_table_upto(&self.table, self.pool.as_ref(), p, si);
                     match fds.pick(want, rng) {
                         Some(v) => v,
                         // Nothing live to point at. Skipping is the honest
@@ -457,6 +619,32 @@ impl SysMutator {
                         // EBADF and costs a 25-second boot to learn nothing.
                         None => return MutationResult::Skipped,
                     }
+                } else if kind == Some(ArgKind::Path) && self.pool.is_some() {
+                    let name = tmpl.map(|t| t.name).unwrap_or("");
+                    p.syscalls[si].args[ai] = self.path_arg(rng, p, name);
+                    return MutationResult::Mutated;
+                } else if want == ArgKind::Int || want == ArgKind::Const
+                    || want == ArgKind::Flags
+                {
+                    // A scalar position points at a *scalar* variable. It
+                    // used to draw from every variable, string ones included,
+                    // and the guest then read the string's bytes as the
+                    // number: measured, `fchownat(..., uid=<var holding
+                    // "/mnt/many/n1/m13">)` set the inode's uid to 4914107,
+                    // which is that path's first four bytes. The oracle
+                    // reported it as a metadata finding -- a harness artifact
+                    // wearing a kernel finding's clothes.
+                    let scalars: Vec<u32> = p
+                        .variables
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, v)| v.vtype != T_STRING)
+                        .map(|(i, _)| i as u32)
+                        .collect();
+                    if scalars.is_empty() {
+                        return MutationResult::Skipped;
+                    }
+                    scalars[rng.random_range(0..scalars.len())]
                 } else {
                     rng.random_range(0..p.variables.len()) as u32
                 };
@@ -475,6 +663,18 @@ impl SysMutator {
             _ => {
                 if pinned {
                     return MutationResult::Skipped;
+                }
+                // A path position never takes a literal integer. The guest
+                // maps the integer as an address, and sysexec's own buffers
+                // land low -- measured: `mkdirat(0x400000)` *succeeded* on
+                // ramfs because 0x400000 happened to be a mapped buffer, and
+                // the same value ended up as an inode's uid on ext2
+                // (`metadata /d1/a_ro: uid 1000 -> 4194304`). That is a
+                // harness artifact wearing a kernel finding's clothes.
+                if kind == Some(ArgKind::Path) && self.pool.is_some() {
+                    let name = tmpl.map(|t| t.name).unwrap_or("");
+                    p.syscalls[si].args[ai] = self.path_arg(rng, p, name);
+                    return MutationResult::Mutated;
                 }
                 p.syscalls[si].args[ai] = Arg::lit(pick_int(rng));
                 MutationResult::Mutated
@@ -514,12 +714,22 @@ impl SysMutator {
         if donor.syscalls.is_empty() || p.syscalls.len() >= self.max_ops {
             return MutationResult::Skipped;
         }
-        let d = &donor.syscalls[rng.random_range(0..donor.syscalls.len())];
+        // The donor's entry call is not spliced. A program that mounts a
+        // second time mounts a *second filesystem* over the same point, and
+        // every path below it afterwards belongs to whichever layer the
+        // kernel picks (measured: a rename across the two is EXDEV). The
+        // model cannot predict that split, and a second mount is not a
+        // shape worth testing -- the engine's entry call is always the same.
+        let pick = rng.random_range(0..donor.syscalls.len());
+        let d = &donor.syscalls[pick];
+        if Some(d.nr) == self.table.entry {
+            return MutationResult::Skipped;
+        }
         let Some(t) = self.table.get(d.nr).cloned() else {
             return MutationResult::Skipped;
         };
-        let at = rng.random_range(0..=p.syscalls.len());
-        let sc = self.build_call(rng, &t, p);
+        let at = rng.random_range(self.first_mutable()..=p.syscalls.len());
+        let sc = self.build_call(rng, &t, p, at);
         p.syscalls.insert(at, sc);
         MutationResult::Mutated
     }
@@ -791,8 +1001,26 @@ impl FdTable {
 /// is the common case and the one that matters for the file-descriptor
 /// partition.
 fn build_fd_table(table: &SysTable, pool: Option<&PathPool>, p: &Prog) -> FdTable {
+    build_fd_table_upto(table, pool, p, p.syscalls.len())
+}
+
+/// The descriptor table as it stands after the first `upto` calls.
+///
+/// The whole-program version lies to a call that will be *inserted* at
+/// position `at`: it sees the `close` that comes after `at` as if it had
+/// already run, and hands the new call a descriptor that is closed by the
+/// time the guest reaches it -- or misses one opened after `at` that is
+/// still live there. An EBADF from such a call is indistinguishable from
+/// the EBADF the mutation meant to produce, so the generator's own timing
+/// error hid inside the intended error rate.
+fn build_fd_table_upto(
+    table: &SysTable,
+    pool: Option<&PathPool>,
+    p: &Prog,
+    upto: usize,
+) -> FdTable {
     let mut fds = FdTable::default();
-    for sc in &p.syscalls {
+    for sc in &p.syscalls[..upto.min(p.syscalls.len())] {
         let Some(t) = table.get(sc.nr) else { continue };
         match t.name {
             "openat" => {
@@ -930,7 +1158,7 @@ mod tests {
         let mut generic = 0;
         for _ in 0..2000 {
             let mut p = Prog::default();
-            let sc = m.build_call(&mut rng, &t, &mut p);
+            let sc = m.build_call(&mut rng, &t, &mut p, 0);
             let a = &sc.args[1];
             assert_eq!(a.is_variable, 0, "the mode is always a literal");
             let v = a.payload as i64;
@@ -942,5 +1170,119 @@ mod tests {
         }
         assert_eq!(reviewed, [0i64, 2, 3, 4].iter().copied().collect());
         assert!(generic > 0, "the gate must still be drawn sometimes");
+    }
+
+    #[test]
+    fn the_entry_call_is_first_builds_its_strings_and_stays_first() {
+        let table = SysTable::load("syscalls.txt").expect("table");
+        let kb = OpKb::load("operators.txt").expect("knowledge base");
+        let mut m = SysMutator::new(table, 96, None, kb);
+        assert_eq!(m.table.entry, Some(165), "mount is the entry call");
+
+        // Building the entry call yields its three fixed strings as
+        // variables, in the template's order, and a flags word inside the gate.
+        let t = m.table.get(165).cloned().expect("mount template");
+        assert_eq!(t.kinds.len(), 5);
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut seen_types = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let mut p = Prog::default();
+            let sc = m.build_call(&mut rng, &t, &mut p, 0);
+            let strs: Vec<String> = sc.args[..3]
+                .iter()
+                .map(|a| {
+                    assert_eq!(a.is_variable, 1, "source, target and type are variables");
+                    let vi = a.payload as usize;
+                    let v = &p.variables[vi];
+                    assert_eq!(v.vtype, 0x02, "the guest passes a STRING as a pointer");
+                    String::from_utf8_lossy(&v.value[..v.size as usize - 1]).into_owned()
+                })
+                .collect();
+            assert_eq!(strs[0], "/dev/vda");
+            assert_eq!(strs[1], "/mnt");
+            seen_types.insert(strs[2].clone());
+            assert_eq!(sc.args[3].is_variable, 0, "flags is a literal");
+            assert_eq!(sc.args[3].payload as u64 & !0x9ff, 0, "flags inside the gate");
+        }
+        assert_eq!(seen_types, ["ext2"].iter().map(|s| s.to_string()).collect());
+
+        // Whatever the mutation, index 0 is still the entry call.
+        let mut p = Prog::default();
+        let entry = m.build_call(&mut rng, &t, &mut p, 0);
+        p.syscalls.push(entry);
+        for _ in 0..400 {
+            let _ = m.mutate_once(&mut rng, &mut p);
+            assert_eq!(p.syscalls[0].nr, 165, "the mount must stay first");
+            assert!(p.syscalls.len() >= 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod fd_timing_tests {
+    use super::*;
+    use crate::syscalls::SysTable;
+
+    /// The table the tests load: openat/lseek/close cover the fd lifecycle.
+    fn table() -> SysTable {
+        SysTable::load("syscalls.txt").expect("committed table loads")
+    }
+
+    /// openat(dirfd=-100, path, flags=0) -> v0 ; close(v0)
+    fn open_then_close() -> Prog {
+        let mut p = Prog::default();
+        let mut open = Sc::new(257, vec![
+            Arg::lit(-100), // AT_FDCWD
+            Arg::var(0),                    // a path variable the caller adds
+            Arg::lit(0),                    // O_RDONLY
+            Arg::lit(0),
+        ]);
+        open.ret_index = 0;
+        p.syscalls.push(open);
+        p.syscalls.push(Sc::new(3, vec![Arg::var(0)]));
+        p.variables.push(crate::prog::Var {
+            name: "p0".into(),
+            vtype: 2,
+            size: 8,
+            value: b"d1/a_rw\0".to_vec(),
+        });
+        p
+    }
+
+    /// A call inserted *between* the open and the close sees the fd as live;
+    /// one inserted *after* the close does not. The whole-program table used
+    /// to answer "live" for both, so an inserted call after the close carried
+    /// a descriptor the guest had already closed -- an EBADF the generator
+    /// manufactured, indistinguishable from one it meant to produce.
+    #[test]
+    fn an_inserted_call_sees_only_the_descriptors_live_at_its_position() {
+        let t = table();
+        let p = open_then_close();
+        let tmpl = t.get(72).expect("flock is in the table").clone(); // flock(fd, op)
+
+        let mid = build_sc(&t, &p, 1); // inserted at index 1: after open, before close
+        let fd_mid = mid.args[0].clone();
+        assert!(
+            matches!(&fd_mid, crate::prog::Arg { is_variable: 1, .. }),
+            "between open and close the descriptor is live: {:?}",
+            fd_mid
+        );
+        if let crate::prog::Arg { is_variable: 1, payload, .. } = &fd_mid {
+            assert_eq!(*payload, 0, "and it is the fd openat returned");
+        }
+
+        let after = build_sc(&t, &p, 2); // inserted after the close
+        if let crate::prog::Arg { is_variable: 1, payload, .. } = &after.args[0] {
+            assert_ne!(*payload, 0, "after the close that fd is gone");
+        }
+    }
+
+    fn build_sc(t: &SysTable, p: &Prog, at: usize) -> Sc {
+        let mut m = SysMutator::new(t.clone(), 8, None, OpKb::default());
+        let tmpl = t.get(72).unwrap().clone();
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        let mut prog = p.clone();
+        m.build_call(&mut rng, &tmpl, &mut prog, at)
     }
 }

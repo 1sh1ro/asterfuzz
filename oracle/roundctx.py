@@ -46,7 +46,7 @@ ROOT_PATHS = ("/", "/lost+found", "/mnt", "/mnt/lost+found")
 class Round:
     """One boot's worth of parsed evidence, built once and read by every oracle."""
 
-    __slots__ = ("console", "prog", "ops", "trace", "strict_image",
+    __slots__ = ("console", "prog", "ops", "trace", "trace_ambiguous", "strict_image",
                  "base_image", "post_image", "crash_state", "hung", "crashed",
                  "model", "lkl_trace", "stop_at", "dur", "timeout_s",
                  "_pre_ct", "_post_ct", "_fixture", "_owners", "_paths",
@@ -54,7 +54,7 @@ class Round:
 
     def __init__(self, console, prog, model_replay, strict_image, base_image,
                  post_image, crash_state, hung, crashed, stop_at, trace,
-                 dur=None, timeout_s=None, lkl_trace=None):
+                 dur=None, timeout_s=None, lkl_trace=None, trace_ambiguous=False):
         """One round's evidence.
 
         `dur` and `timeout_s` stay optional: the single-check wrappers that
@@ -71,6 +71,10 @@ class Round:
         self.prog = prog
         self.ops = prog.syscalls
         self.trace = trace               # parse_sx output, one row per op
+        # True when two `[SX i]` lines carried the same i: the per-call
+        # comparison has no single observation to line up with call i, and
+        # every oracle that walks the trace by index declines the round.
+        self.trace_ambiguous = trace_ambiguous
         self.strict_image = strict_image
         self.base_image = base_image
         self.post_image = post_image

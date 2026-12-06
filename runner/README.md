@@ -2,13 +2,11 @@
 
 The original Python two-dimension driver, kept as the **reference/control**
 implementation. It is not the product search path: for ext2 that is `engine/`.
-It remains here for two reasons:
-
-* it is the only driver for filesystem types the engine does not handle yet
-  (`python -m runner.main run --fs exfat ...`); the engine's path pool and ISO
-  mount type are still ext2-only;
-* it is an independent search policy over the same oracle, useful as a control
-  arm when measuring the engine.
+It remains here for one reason: it is an independent search policy over the
+same oracle, useful as a control arm when measuring the engine. It is
+ext2-only. (exFAT used to live here; the Rust engine now carries its own
+exFAT reader, mutator and mountability gate in `engine/src/exfat.rs`, and
+the Python driver was removed.)
 
 The runner launches a new QEMU for each case. The Rust engine's `-snapshot`
 flag is documented under [VM execution](../docs/SNAPSHOT.md).

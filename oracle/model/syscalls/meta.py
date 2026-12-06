@@ -3,7 +3,7 @@
 from ...program import PUCHAR, PVOID
 from ..errors import (
     AT_EACCESS, AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT,
-    AT_SYMLINK_NOFOLLOW, E_ACCES, E_BADF, E_FAULT, E_INVAL, E_OK, E_PERM,
+    AT_SYMLINK_NOFOLLOW, E_ACCES, E_BADF, E_FAULT, E_INVAL, E_NOENT, E_OK, E_PERM,
     FCHMODAT2_FLAG_VALUES, FCHOWNAT_FLAG_VALUES, UTIME_NOW, UTIME_OMIT,
 )
 from ..image import Arg_lit
@@ -176,6 +176,27 @@ class _MetaOps:
         else:
             path = self._abs(Arg_lit(AT_FDCWD), self._str(self._a(sc, base)))
             u, g = base + 1, base + 2
+        # A volume with no owner model refuses the change, and the errno
+        # depends on the caller: measured on exFAT, root gets EINVAL for a
+        # missing name (the volume cannot hold an owner) while a non-root
+        # caller gets ENOENT even for a name that exists -- the volume's
+        # answer does not leak whether the file is there, the way the
+        # kernel avoids leaking it through a permission error either.
+        # A volume with no owner model refuses the change, and the errno
+        # depends on both the caller and the name: measured on exFAT, root
+        # gets EINVAL for a missing name (the volume cannot hold an owner),
+        # and a non-root caller gets EPERM for a name that exists and ENOENT
+        # for one that does not -- the same order unlink follows, and for the
+        # same reason: the refusal is a permission answer, so a missing name
+        # is reported as missing first.
+        from oracle.caps import PERMS as _PERMS
+        if not self.caps & _PERMS:
+            if self.uid == 0:
+                return E_INVAL
+            e, node, p = self._lookup(path, follow)
+            if e:
+                return e
+            return E_PERM
         e, node, p = self._lookup(path, follow)
         if e:
             return e
@@ -221,6 +242,15 @@ class _MetaOps:
         # asking. Every legal flag word behaves the same way here.
         if self._arg(self._a(sc, 1)) == ("lit", 0):
             return E_INVAL
+        # AT_EMPTY_PATH means "operate on the file the dirfd names, ignore the
+        # path". With a non-empty path the kernel rejects the combination
+        # before it looks at the times: measured on ramfs,
+        # `utimensat(AT_FDCWD, "/mnt/", ts, AT_SYMLINK_NOFOLLOW|AT_EMPTY_PATH)`
+        # answers EINVAL where the model answered EFAULT for a small buffer.
+        if flags & AT_EMPTY_PATH:
+            name = self._str(self._a(sc, 1))
+            if name:
+                return E_INVAL
         # The kernel copies the timespec pair -- 32 bytes -- before it
         # resolves the pathname, so a variable mapped for fewer bytes faults
         # EFAULT here. The model used to read the pair out of zero-padded
@@ -240,6 +270,11 @@ class _MetaOps:
         e, node, _ = self._lookup(path, not (flags & AT_SYMLINK_NOFOLLOW))
         if e:
             return e
+        # A read-only mount answers EROFS, after the name resolved.
+        e = self._write_errno()
+        if e:
+            return e
+
         # Not the owner and not root: EACCES, not EPERM. The two are
         # different errno classes -- EPERM says "the operation is not
         # permitted to you at all", EACCES says "the permission bits or the

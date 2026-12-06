@@ -253,6 +253,36 @@ impl SharedCorpus {
         } else {
             let _ = std::fs::remove_file(&feats_tmp);
         }
+        // The image the entry is bound to, by content hash, when it is not
+        // the seed. The program file alone names only the program; without
+        // this the taker would replay a dirty-image entry on the seed and
+        // reach none of the code it was kept for. The hash, not the path:
+        // the path is in the publisher's worker directory and means
+        // nothing to a taker. The image bytes themselves are copied beside
+        // it under the same hash, so a taker that has no such image can
+        // add this one to its pool.
+        if let Some(ik) = input.image_key {
+            if let Some(src) = input.fixture.as_deref() {
+                let img_path = self.dir.join(format!("{ik:016x}.img"));
+                if !img_path.exists() {
+                    let img_tmp = self.dir.join(format!(".{ik:016x}.img.tmp{}", self.tag));
+                    if std::fs::copy(src, &img_tmp).is_ok() {
+                        let _ = std::fs::rename(&img_tmp, &img_path);
+                    } else {
+                        let _ = std::fs::remove_file(&img_tmp);
+                    }
+                }
+            }
+            // The sidecar names the image by the *program* key, since that
+            // is what the `.prog` file is called and all the taker knows.
+            let side_tmp = self.dir.join(format!(".{key:016x}.image.tmp{}", self.tag));
+            let side = self.dir.join(format!("{key:016x}.image"));
+            if std::fs::write(&side_tmp, format!("{ik:016x}\n")).is_ok() {
+                let _ = std::fs::rename(&side_tmp, &side);
+            } else {
+                let _ = std::fs::remove_file(&side_tmp);
+            }
+        }
         self.published_count += 1;
         true
     }
@@ -359,7 +389,7 @@ impl SharedCorpus {
             // Someone else claimed it first.
             return None;
         }
-        let input = match SysInput::from_file(&claim) {
+        let mut input = match SysInput::from_file(&claim) {
             Ok(i) => i,
             Err(_) => {
                 // A file that does not parse is not an input; drop it
@@ -368,6 +398,17 @@ impl SharedCorpus {
                 return None;
             }
         };
+        // Rebind the entry to its image. The sidecar is looked up by the
+        // program key the file is named after; the image, if this worker
+        // does not already hold one with that hash, is the `.img` the
+        // publisher copied beside it.
+        let side = self.dir.join(format!("{key:016x}.image"));
+        if let Ok(text) = std::fs::read_to_string(&side) {
+            if let Ok(ik) = u64::from_str_radix(text.trim(), 16) {
+                input.image_key = Some(ik);
+                input.fixture = Some(self.dir.join(format!("{ik:016x}.img")));
+            }
+        }
         // The metrics.
         //
         // A repeat draw is an input somebody had already run: the campaign
@@ -785,6 +826,37 @@ mod tests {
         assert_eq!(got.prog.syscalls.len(), inp.prog.syscalls.len());
         assert_eq!(got.prog.syscalls[0].nr, inp.prog.syscalls[0].nr);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An entry bound to a derived image arrives at the taker still bound
+    /// to it, and the image bytes travel beside it.
+    ///
+    /// The program file names only the program. Without the sidecar the
+    /// taker would replay a dirty-image entry on the seed -- and reach none
+    /// of the code it was kept for, while its key (which names the pair)
+    /// would no longer match the program it is running.
+    #[test]
+    fn a_taken_entry_keeps_its_image() {
+        let dir = tmpdir("image");
+        let img_dir = tmpdir("image-src");
+        let img = img_dir.join("it7.img");
+        std::fs::write(&img, b"perturbed volume").unwrap();
+        let mut pubr = SharedCorpus::open(&dir, true, "pub").unwrap();
+        let mut taker = SharedCorpus::open(&dir, false, "taker").unwrap();
+        let inp = SysInput::on_image(prog_with(3).prog, Some(img.clone()));
+        let want_key = inp.key();
+        assert!(pubr.publish(&inp, &HashSet::new()));
+        let got = taker.take(None).expect("the published input must be takeable");
+        assert_eq!(got.key(), want_key, "the pair's key survives the hand-off");
+        let bound = got.fixture.expect("the entry is still bound to an image");
+        assert!(bound.exists(), "the image bytes travelled: {}", bound.display());
+        assert_eq!(
+            crate::input::image_hash(&bound),
+            inp.image_key,
+            "and they are the publisher's bytes"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&img_dir);
     }
 
     /// The same input published twice is one file, not two.

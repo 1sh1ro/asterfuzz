@@ -20,8 +20,21 @@ use crate::input::SysInput;
 use crate::snapshot::SnapshotExec;
 
 /// Use llvm-profdata and its libraries from the toolchain that wrote the profiles.
-pub(crate) fn profdata_tools(toolchain: Option<&Path>) -> (PathBuf, PathBuf) {
-    let libdir = match toolchain {
+///
+/// The profraw header names the LLVM version, and llvm-profdata refuses any
+/// other. `-toolchain` says which to use; failing that, `tools/build-kernel.sh`
+/// records the toolchain beside the kernel it built, and that is read here.
+/// The last resort is a pinned nightly, kept only so a `-checkcov` on an old
+/// blob still has something to try.
+pub(crate) fn profdata_tools(toolchain: Option<&Path>, kernel: Option<&Path>) -> (PathBuf, PathBuf) {
+    let recorded = kernel.and_then(|k| {
+        let sidecar = k.with_extension("elf.toolchain");
+        std::fs::read_to_string(&sidecar)
+            .ok()
+            .map(|s| PathBuf::from(s.trim()))
+            .filter(|p| !p.as_os_str().is_empty())
+    });
+    let libdir = match toolchain.or(recorded.as_deref()) {
         Some(root) => root.join("lib"),
         None => {
             let rustup = std::env::var_os("RUSTUP_HOME")
@@ -65,7 +78,12 @@ fn parse_minicov_marker(console: &str) -> Option<(String, usize)> {
 
 pub struct QemuCfg {
     runtime_dir: PathBuf,
-    pub iso: PathBuf,
+    /// The kernel ELF, handed to QEMU with `-kernel`. See
+    /// `prepare_direct_kernel` for the one header field that is rewritten.
+    pub kernel: PathBuf,
+    /// The initramfs, handed to QEMU with `-initrd`. Its init mounts nothing
+    /// before the program: the program's first call is the mount.
+    pub initrd: PathBuf,
     pub seed_image: PathBuf,
     pub target_image: PathBuf,
     pub workload_image: PathBuf,
@@ -76,13 +94,16 @@ pub struct QemuCfg {
     /// path this engine started with was removed -- its callbacks never fired
     /// under KVM and the plugin is not installed on the build host).
     pub accel: String,
+    /// The filesystem under test (`-fs`), carried here because the executor
+    /// is what knows which image a round staged and what to tell the oracle
+    /// about it.
+    pub fs: String,
     /// HMP monitor socket, needed only for minicov runs: the coverage blob
     /// is announced as a guest pointer, and the monitor is the only way to
     /// read it back out of a QEMU that is on its way out.
     pub mon_sock: PathBuf,
     /// Directory minicov blobs are dumped into. Unset disables minicov.
     pub minicov: Option<PathBuf>,
-    pub ovmf: PathBuf,
     pub boot_timeout_s: u64,
 }
 
@@ -91,37 +112,31 @@ impl QemuCfg {
     pub(crate) fn for_run(
         workdir: &Path,
         runtime_dir: &Path,
-        iso: Option<&Path>,
+        kernel: PathBuf,
+        initrd: PathBuf,
         seed_image: Option<&Path>,
+        fs: &str,
         accel: &str,
         minicov: Option<PathBuf>,
     ) -> Self {
-        let local_firmware = workdir.join("OVMF.fd");
-        let ovmf = if local_firmware.is_file() {
-            local_firmware
-        } else {
-            [
-                "/usr/share/OVMF/OVMF.fd",
-                "/usr/share/ovmf/OVMF.fd",
-                "/usr/share/edk2/ovmf/OVMF.fd",
-            ]
-            .into_iter()
-            .map(Path::new)
-            .find(|path| path.is_file())
-            .unwrap_or(Path::new("/root/ovmf/release/OVMF.fd"))
-            .to_owned()
-        };
         Self {
             runtime_dir: runtime_dir.to_owned(),
-            iso: iso.map_or_else(|| workdir.join("asterfuzz.iso"), Path::to_owned),
-            seed_image: seed_image.map_or_else(|| workdir.join("seed_ext2.img"), Path::to_owned),
+            kernel,
+            initrd,
+            // The default seed name follows the filesystem: a run mounts
+            // the image it is told to, and `seed_ext2.img` in a `-fs exfat`
+            // run would be an ext2 image the exFAT mount rejects.
+            seed_image: seed_image.map_or_else(
+                || workdir.join(format!("seed_{fs}.img")),
+                Path::to_owned,
+            ),
             target_image: runtime_dir.join("disk.img"),
             workload_image: runtime_dir.join("ops.img"),
             console: runtime_dir.join("console.log"),
             mon_sock: runtime_dir.join("mon.sock"),
             accel: accel.to_owned(),
+            fs: fs.to_string(),
             minicov,
-            ovmf,
             boot_timeout_s: 150,
         }
     }
@@ -189,7 +204,20 @@ pub struct QemuExec {
 }
 
 impl QemuExec {
-    pub(crate) fn new(cfg: QemuCfg, profdata: &Path) -> Self {
+    pub(crate) fn new(mut cfg: QemuCfg, profdata: &Path) -> Self {
+        // QEMU's `-kernel` refuses an ELF64 on x86: its multiboot loader
+        // checks `e_machine` and stops at EM_X86_64. The Asterinas kernel is
+        // built as ELF64. osdk's own direct-boot path rewrites that one field
+        // to EM_386, and QEMU then loads the 64-bit segments correctly. The
+        // rewrite is made on a copy, so the kernel the user pointed at is
+        // never touched.
+        match prepare_direct_kernel(&cfg.kernel, &cfg.runtime_dir) {
+            Ok(patched) => cfg.kernel = patched,
+            Err(e) => {
+                eprintln!("[afl] FATAL: cannot prepare kernel {}: {e}", cfg.kernel.display());
+                std::process::exit(2);
+            }
+        }
         if let Some(dir) = &cfg.minicov {
             eprintln!(
                 "[afl] coverage mode: minicov -> {} (accel={})",
@@ -226,6 +254,32 @@ impl QemuExec {
             last_round_dead: false,
         }
     }
+}
+
+/// Copy `kernel` next to the run's files with `e_machine` set to EM_386.
+///
+/// Returns the copy's path. A kernel that is already EM_386 is copied as is,
+/// so an osdk-patched ELF works too.
+fn prepare_direct_kernel(kernel: &Path, runtime_dir: &Path) -> std::io::Result<PathBuf> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut header = [0u8; 20];
+    std::fs::File::open(kernel)?.read_exact(&mut header)?;
+    if &header[..4] != b"\x7fELF" || header[4] != 2 || header[5] != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a little-endian 64-bit ELF",
+        ));
+    }
+    let out = runtime_dir.join("boot.elf");
+    std::fs::copy(kernel, &out)?;
+    // e_machine sits at offset 18, little endian, two bytes.
+    let mut f = std::fs::OpenOptions::new().write(true).open(&out)?;
+    f.seek(SeekFrom::Start(18))?;
+    f.write_all(&[0x03, 0x00])?;
+    Ok(out)
+}
+
+impl QemuExec {
 
     /// Stage a specific image as the run's filesystem: the pristine seed, one
     /// of the frozen fixtures, or (with -fixture) a pinned one. The
@@ -611,18 +665,32 @@ impl QemuExec {
                 path
             }
         }
-        let mut args = vec![
-            "-drive".into(),
-            format!("file={},format=raw,index=2,media=cdrom", drive_path(&self.cfg.iso)),
-            "-cpu".into(), "Icelake-Server,+x2apic,+vmx".into(),
+        // QEMU is handed the kernel and the initramfs and nothing else: no
+        // firmware, no ISO. What runs at boot is exactly these two files.
+        let mut args: Vec<String> = vec![
+            "-kernel".into(), drive_path(&self.cfg.kernel).into_owned(),
+            "-initrd".into(), drive_path(&self.cfg.initrd).into_owned(),
+            // loglevel and the console are what the kernel prints and where.
+            "-append".into(), "loglevel=error earlycon console=ttyS0".into(),
+            "-cpu".into(), "max".into(),
+            "-machine".into(), "q35".into(),
+            // A coverage dump reads guest memory after the kernel has
+            // halted; the VM must still exist for that.
+            "-no-shutdown".into(),
+        ];
+        args.extend([
             "-smp".into(), "1".into(),
-            "-m".into(), "1G".into(),
+            // 1G wedged ext2's baseline phase intermittently: the guest's
+            // `ls -laR` over the full tree plus the minicov dump exhausted
+            // the heap and the boot hung with no console progress (measured
+            // twice on the same seed; the identical boot with 2G completes
+            // in 48 s). ext2 with a populated tree is the largest tenant.
+            "-m".into(), "2G".into(),
             "--no-reboot".into(),
-            "-machine".into(), "q35,kernel-irqchip=split".into(),
             "-accel".into(), self.cfg.accel.clone(),
             "-serial".into(), format!("file:{}", console.display()),
             "-display".into(), "none".into(),
-        ];
+        ]);
         let (fs_format, workload_options) = if let Some((qmp, monitor)) = snapshot_sockets {
             args.extend([
                 "-no-shutdown".into(),
@@ -651,7 +719,6 @@ impl QemuExec {
             "virtio-blk-pci,bus=pcie.0,addr=0xd,drive=x3,serial=vw2,\
              disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1".into(),
             "-drive".into(), format!("if=none,format=raw,id=x3,file={}{workload_options}", drive_path(workload)),
-            "-bios".into(), self.cfg.ovmf.display().to_string(),
         ]);
         args
     }
@@ -892,6 +959,15 @@ fn wait_with_timeout(
                 }
             }
         }
+        // Ctrl+C: the run is ending, so the guest goes with it. Checked
+        // here because this poll is where the engine spends nearly all of
+        // its time, and a guest mid-execution would otherwise run on for
+        // the rest of the boot timeout.
+        if crate::stop::requested() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return (true, None);
+        }
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
@@ -916,7 +992,8 @@ mod tests {
     #[test]
     fn the_executor_starts_with_no_deaths_and_no_recoveries() {
         let dir = std::env::temp_dir();
-        let cfg = QemuCfg::for_run(&dir, &dir, None, None, "kvm", None);
+        let (kernel, initrd) = fake_boot_files(&dir);
+        let cfg = QemuCfg::for_run(&dir, &dir, kernel, initrd, None, "ext2", "kvm", None);
         let exec = QemuExec::new(cfg, Path::new("unused"));
         assert_eq!(exec.guest_deaths, 0);
         assert_eq!(exec.guest_recoveries, 0);
@@ -927,8 +1004,10 @@ mod tests {
         let workdir = Path::new("/work dir");
         let runtime = workdir.join("w1");
         let coverage = workdir.join("mc/w1");
-        let cfg = QemuCfg::for_run(workdir, &runtime, None, None, "tcg", Some(coverage.clone()));
-        assert_eq!(cfg.iso, workdir.join("asterfuzz.iso"));
+        let (kernel, initrd) = fake_boot_files(&std::env::temp_dir());
+        let cfg = QemuCfg::for_run(workdir, &runtime, kernel.clone(), initrd.clone(), None, "ext2", "tcg", Some(coverage.clone()));
+        assert_eq!(cfg.kernel, kernel);
+        assert_eq!(cfg.initrd, initrd);
         assert_eq!(cfg.seed_image, workdir.join("seed_ext2.img"));
         assert_eq!(cfg.target_image, runtime.join("disk.img"));
         assert_eq!(cfg.workload_image, runtime.join("ops.img"));
@@ -938,32 +1017,76 @@ mod tests {
         assert_eq!(cfg.accel, "tcg");
     }
 
+    /// A kernel ELF and an initramfs that exist but are never booted: the
+    /// header is a valid little-endian ELF64, which is all the executor reads.
+    fn fake_boot_files(dir: &Path) -> (PathBuf, PathBuf) {
+        let dir = dir.join(format!("af-exec-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut elf = vec![0u8; 64];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // 64-bit
+        elf[5] = 1; // little endian
+        let kernel = dir.join("kernel.elf");
+        std::fs::write(&kernel, &elf).unwrap();
+        let initrd = dir.join("initrd.gz");
+        std::fs::write(&initrd, b"initramfs").unwrap();
+        (kernel, initrd)
+    }
+
     #[test]
-    fn explicit_images_and_paths_with_spaces_reach_qemu() {
-        let workdir = Path::new("/work dir");
-        let iso = Path::new("/image dir/custom.iso");
+    fn the_kernel_reaches_qemu_patched_and_the_initrd_verbatim() {
+        let workdir = std::env::temp_dir().join(format!("af-exec-qemu-{}", std::process::id()));
+        std::fs::create_dir_all(&workdir).unwrap();
         let seed = Path::new("/image dir/custom.img");
-        let cfg = QemuCfg::for_run(workdir, workdir, Some(iso), Some(seed), "kvm", None);
+        let (kernel, initrd) = fake_boot_files(&workdir);
+        let cfg = QemuCfg::for_run(&workdir, &workdir, kernel, initrd, Some(seed), "ext2", "kvm", None);
         assert_eq!(cfg.seed_image, seed);
         let exec = QemuExec::new(cfg, Path::new("unused"));
         let args = exec.qemu_args();
-        assert!(args.iter().any(|a| a == "file=/image dir/custom.iso,format=raw,index=2,media=cdrom"));
-        assert!(args.iter().any(|a| a == "file:/work dir/console.log"));
+        // The kernel is served from a patched copy in the runtime directory,
+        // never from the path the user named.
+        let k = args.iter().position(|a| a == "-kernel").unwrap() + 1;
+        assert_eq!(args[k], workdir.join("boot.elf").display().to_string());
+        let patched = std::fs::read(&args[k]).unwrap();
+        assert_eq!(&patched[18..20], &[3, 0], "e_machine is EM_386 in the copy");
+        let i = args.iter().position(|a| a == "-initrd").unwrap() + 1;
+        assert!(args[i].ends_with("initrd.gz"));
+        assert!(args.iter().any(|a| a == "-no-shutdown"));
+        assert!(args.iter().any(|a| *a == format!("file:{}", workdir.join("console.log").display())));
+        assert!(!args.iter().any(|a| a == "-bios"), "no firmware");
 
         let args = exec.snapshot_qemu_args(
             &workdir.join("fs.qcow2"), &workdir.join("qmp.sock"), &workdir.join("mon.sock"),
             &workdir.join("snap.log"), &workdir.join("ops.img"),
         );
-        assert!(args.iter().any(|a| a == "unix:/work dir/qmp.sock,server,nowait"));
-        assert!(args.iter().any(|a| a == "if=none,format=qcow2,id=x0,file=/work dir/fs.qcow2"));
+        let w = workdir.display().to_string();
+        assert!(args.iter().any(|a| *a == format!("unix:{w}/qmp.sock,server,nowait")));
+        assert!(args.iter().any(|a| *a == format!("if=none,format=qcow2,id=x0,file={w}/fs.qcow2")));
     }
 
     #[test]
     fn an_explicit_toolchain_supplies_both_profdata_paths() {
         let root = Path::new("/tool chains/nightly");
-        let (profdata, libdir) = profdata_tools(Some(root));
+        let (profdata, libdir) = profdata_tools(Some(root), None);
         assert_eq!(libdir, root.join("lib"));
         assert_eq!(profdata, root.join("lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata"));
+    }
+
+    #[test]
+    fn the_toolchain_recorded_beside_the_kernel_is_used_when_none_is_named() {
+        let dir = std::env::temp_dir().join(format!("af-tc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let kernel = dir.join("k.elf");
+        std::fs::write(&kernel, b"\x7fELF").unwrap();
+        std::fs::write(dir.join("k.elf.toolchain"), "/recorded/nightly\n").unwrap();
+        let (_, libdir) = profdata_tools(None, Some(&kernel));
+        assert_eq!(libdir, Path::new("/recorded/nightly/lib"));
+        // An explicit -toolchain wins over the recording.
+        let (_, libdir) = profdata_tools(Some(Path::new("/explicit")), Some(&kernel));
+        assert_eq!(libdir, Path::new("/explicit/lib"));
+        // No recording and no flag: the pinned nightly, unchanged.
+        let (_, libdir) = profdata_tools(None, Some(&dir.join("absent.elf")));
+        assert!(libdir.ends_with("nightly-2026-07-21-x86_64-unknown-linux-gnu/lib"));
     }
 
     /// A boot that never happened has to name the reason, and the reason is

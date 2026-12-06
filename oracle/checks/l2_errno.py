@@ -68,6 +68,18 @@ def find_divergence(r):
             break       # the model is no longer describing the kernel
         if not enabled[i]:
             continue    # no model for this syscall, so no claim to judge
+        # The guest's name for the call has to be the model's. `?` is the
+        # executor's "no name for this number" and is accepted: it says the
+        # number was executed, which is all the comparison needs. Any other
+        # mismatch means the trace is not the program -- a stale console, a
+        # second boot in the capture -- and nothing after this line can be
+        # lined up, so the model stops claiming here.
+        row_name = row.get("name")
+        # A row with no name (a hand-built trace in a test) is accepted: the
+        # check is for rows the executor printed, and those always carry one.
+        if row_name is not None and row_name != "?" and row_name != sc.name:
+            stop_at = i
+            break
         if row["errno"] == E_NOSYS:
             # An unimplemented call is a gap, not a wrong answer -- but it is
             # also a call the guest did not perform while the model did, so
@@ -117,6 +129,11 @@ def find_lkl_divergence(r):
         if i >= len(lkl_trace):
             break
         ref_name, want, note = lkl_trace[i]
+        # The guest side is checked the same way the reference side is below:
+        # a row that names another call is not this call's answer.
+        row_name = row.get("name")
+        if row_name is not None and row_name != "?" and row_name != sc.name:
+            break
         if row["errno"] == E_NOSYS:
             if is_mutating(sc.name) or sc.name in ATTRIBUTE_MUTATORS:
                 break
@@ -154,9 +171,15 @@ class ErrnoMatrixOracle(Oracle):
     name = "l2.errno"
     layer = "L2"
     kind = "errno"
-    gate = "strict image + model"
+    gate = "strict image + model + unambiguous trace"
 
     def applies(self, r):
+        # A trace with two lines for one index has no single observation to
+        # line up with that call. Comparing against whichever line came last
+        # (the old behaviour) could report a divergence that neither line
+        # states, or pass a call that one of them contradicts.
+        if getattr(r, "trace_ambiguous", False):
+            return False
         if getattr(r, "lkl_trace", None) is not None:
             return True
         return r.strict_image and r.model is not None
@@ -165,3 +188,51 @@ class ErrnoMatrixOracle(Oracle):
         if getattr(r, "lkl_trace", None) is not None:
             return find_lkl_divergence(r)
         return find_divergence(r)[0]
+
+    def compared(self, r):
+        """How many calls this round lined up with a model expectation.
+
+        An empty reference trace passes the gate and compares zero calls;
+        the round then reads "L2 applied, 0 findings" -- indistinguishable
+        from a round where every call matched. This number makes the
+        difference visible.
+        """
+        if getattr(r, "lkl_trace", None) is not None:
+            return _compared_lkl(r)
+        return _compared_model(r)
+
+
+def _compared_model(r) -> int:
+    """The model comparison's aligned-call count, by the same walk it does."""
+    model = r.model
+    if model is None:
+        return 0
+    enabled = model.enabled
+    n = 0
+    for i, sc in enumerate(r.ops):
+        row = r.trace[i]
+        if row is None:
+            break
+        if not enabled[i]:
+            continue
+        if row["name"] != "?" and row["name"] != sc.name:
+            break
+        n += 1
+    return n
+
+
+def _compared_lkl(r) -> int:
+    """The LKL comparison's aligned-call count, by the same walk it does."""
+    lkl_trace = getattr(r, "lkl_trace", None) or []
+    n = 0
+    for i, sc in enumerate(r.ops):
+        row = r.trace[i] if i < len(r.trace) else None
+        if row is None or i >= len(lkl_trace):
+            break
+        ref_name, want, _note = lkl_trace[i]
+        if row["name"] != "?" and row["name"] != sc.name:
+            break
+        if want is None or (ref_name is not None and ref_name != sc.name):
+            continue
+        n += 1
+    return n

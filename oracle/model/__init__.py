@@ -29,7 +29,7 @@ from .paths import canon, norm
 from .perms import can, sticky_blocks
 from .tree import Fd, Tree
 from .state import CrashState, Replay
-from .image import Arg_lit, _Arg, tree_from_image
+from .image import Arg_lit, _Arg, tree_from_engine_json, tree_from_image
 from .shadow import ShadowReplay, shadow_tree
 from .syscalls import SysReplay, replay
 from ..program import Arg, PUCHAR, PVOID, STRING

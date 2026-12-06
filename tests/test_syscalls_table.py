@@ -34,12 +34,16 @@ def test_every_row_is_well_formed():
     assert lines
     for line in lines:
         cols = line.split("\t")
-        assert len(cols) in (5, 6), line
+        # Six columns for a plain row; eight for one that carries fixed
+        # strings (column 7) or names the entry call (column 8).
+        assert len(cols) in (5, 6, 8), line
         int(cols[0])
         assert cols[1]
-        assert cols[2] == "" or all(c in "ctpbfdaDi" for c in cols[2]), line
+        assert cols[2] == "" or all(c in "ctpbfdaDis" for c in cols[2]), line
         for x in cols[5].split(",") if len(cols) == 6 else []:
             assert x in ("", "E", "L", "0", "V"), line
+        if len(cols) == 8:
+            assert cols[7] in ("", "entry"), line
 
 
 def test_every_table_argument_names_a_table_that_exists():
@@ -55,6 +59,42 @@ def test_every_table_argument_names_a_table_that_exists():
                 assert a.table in S._TABLES, \
                     "%s.%s names table %r, which is not in _TABLES" % (
                         name, a.name, a.table)
+
+
+
+def test_the_entry_call_is_in_the_generated_table():
+    """The engine boots the kernel without mounting anything, so the mount
+    has to be in the table -- and the table has to be generated, or the
+    next change to the syscall set drops it again."""
+    rows = {line.split("\t")[1]: line.split("\t")
+            for line in _committed().splitlines() if line.strip()}
+    assert "mount" in rows, "the table has no mount row"
+    cols = rows["mount"]
+    assert cols[0] == "165", "mount is not syscall 165"
+    # source, target, fstype are STR; flags a TABLE; data a CONST 0 (a
+    # random pointer is EFAULT before the mount code runs).
+    assert cols[2] == "ssstc", cols[2]
+    assert cols[3] == "0", cols[3]
+    assert cols[6] == "/dev/vda;/mnt;ext2", cols[6]
+    assert cols[7] == "entry", cols[7]
+    assert cols[7] == "entry", cols[7]
+
+
+def test_the_entry_call_is_declared_once_in_the_syscall_set():
+    entries = [n for n, s in S.SYSCALLS.items() if s.entry]
+    assert entries == ["mount"], entries
+    # The strings the entry carries are fixed by the run, not by the
+    # program, so there is one group per STR argument.
+    spec = S.SYSCALLS["mount"]
+    str_args = [a for a in spec.args if a.kind == "STR"]
+    assert len(spec.strs) == len(str_args), (spec.strs, str_args)
+
+
+def test_the_entry_call_is_not_in_the_generation_pool():
+    """The runner's init script mounts the image, so the generator must
+    not also emit a mount -- that would be a second mount of the same
+    device."""
+    assert "mount" not in S.KNOWN
 
 
 def test_value_tables_hold_distinct_values():
