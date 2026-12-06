@@ -45,6 +45,11 @@ pub struct OracleStatus {
     pub active: bool,
     pub applied: bool,
     pub findings: u64,
+    /// How many calls an oracle that walks the trace by index lined up this
+    /// round (`None` for oracles that do not). `applied` is the gate;
+    /// `compared` is the work -- an L2 whose reference trace is empty passes
+    /// the gate and compares nothing, which used to read as "applied, clean".
+    pub compared: Option<u64>,
 }
 
 /// FNV-1a over the image bytes.  Not a cryptographic hash and does not need to
@@ -109,6 +114,8 @@ pub struct OracleTally {
     pub applied: bool,
     pub rounds: u64,
     pub findings: u64,
+    /// Sum of `compared` over the applied rounds, for the oracles that report it.
+    pub compared: u64,
 }
 
 
@@ -359,7 +366,7 @@ fn parse_oracle_status(out: &str) -> Vec<OracleStatus> {
                                     s.applied = true;
                                 }
                             }
-                            "findings" => {
+                            "findings" | "compared" => {
                                 if c.is_ascii_digit() {
                                     let mut n: u64 = 0;
                                     n = n * 10 + c.to_digit(10).unwrap() as u64;
@@ -371,7 +378,11 @@ fn parse_oracle_status(out: &str) -> Vec<OracleStatus> {
                                             break;
                                         }
                                     }
-                                    s.findings = n;
+                                    if k == "findings" {
+                                        s.findings = n;
+                                    } else {
+                                        s.compared = Some(n);
+                                    }
                                 }
                             }
                             _ => {}
@@ -584,10 +595,12 @@ impl Oracle {
                                     applied: s.applied,
                                     rounds: 0,
                                     findings: 0,
+                                    compared: 0,
                                 },
                             );
                             e.rounds += 1;
                             e.findings += s.findings;
+                            e.compared += s.compared.unwrap_or(0);
                             e.active = e.active && s.active;
                             e.applied = e.applied || s.applied;
                         }
@@ -714,9 +727,20 @@ pub fn print_oracle_scoreboard(tally: &std::collections::BTreeMap<String, Oracle
         } else {
             "skipped"
         };
+        // `compared` is printed only for the oracles that report it, and
+        // only when some round did line up calls: an L2 with zero aligned
+        // calls across the run says so, because "applied" alone would read
+        // as a clean matrix.
+        let compared = if t.compared > 0 {
+            format!(" compared {}", t.compared)
+        } else if name.starts_with("l2.") {
+            String::from(" compared 0 (no aligned calls)")
+        } else {
+            String::new()
+        };
         println!(
-            "[afl]   {:<20} {:<3} {:<8} rounds {:<4} findings {:<4} gate: {}",
-            name, t.layer, state, t.rounds, t.findings, t.gate
+            "[afl]   {:<20} {:<3} {:<8} rounds {:<4} findings {:<4}{} gate: {}",
+            name, t.layer, state, t.rounds, t.findings, compared, t.gate
         );
     }
 }

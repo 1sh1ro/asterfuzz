@@ -1335,6 +1335,15 @@ fn run_round(
                 if let Some((si, _feats)) = sc.take_rarest(counts.as_ref()) {
                     shared_taken += 1;
                     parent_from_shared = true;
+                    // An entry bound to an image the publisher derived has
+                    // to find that image in *this* worker's pool, or the
+                    // next round resolves it to the seed. The shared
+                    // directory holds a copy under the content hash.
+                    if let Some(img) = si.fixture.as_deref() {
+                        if !fixtures.iter().any(|f| f == img) && img.exists() {
+                            fixtures.push(img.to_path_buf());
+                        }
+                    }
                     pool.push(si.clone());
                 }
             }
@@ -1354,6 +1363,7 @@ fn run_round(
         // fixture its keeper is bound to. A pinned index skips all of this
         // -- the image dimension is then held constant on purpose.
         let mut derived: Option<std::path::PathBuf> = None;
+        let mut derived_key: Option<u64> = None;
         let fx = if let Some(pinned) = force_fixture {
             pinned
         } else if options.fs == "exfat" && rng.random_bool(P_DIRTY) {
@@ -1362,8 +1372,9 @@ fn run_round(
                 .clone()
                 .unwrap_or_else(|| exec.cfg.seed_image.clone());
             match derive_fixture(&mut fixtures, &imgdir, &src, &seed_bytes, i, &mut rng) {
-                Some((ix, path)) => {
+                Some((ix, path, key)) => {
                     derived = Some(path);
+                    derived_key = Some(key);
                     ix
                 }
                 None => fixture_index_of(&fixtures, base.fixture.as_deref()),
@@ -1536,6 +1547,7 @@ fn run_round(
             nsteps,
             fixture: fx,
             derived: derived.clone(),
+            derived_key,
             parent_image: base
                 .fixture
                 .as_ref()
@@ -1994,7 +2006,7 @@ fn derive_fixture(
     donor: &[u8],
     round: u64,
     rng: &mut impl rand::Rng,
-) -> Option<(usize, std::path::PathBuf)> {
+) -> Option<(usize, std::path::PathBuf, u64)> {
     let base = std::fs::read(src).ok()?;
     let cand = exfat::mutate(&base, donor, rng);
     if !exfat::usable(&cand) {
@@ -2002,8 +2014,12 @@ fn derive_fixture(
     }
     let path = imgdir.join(format!("it{round}.img"));
     std::fs::write(&path, &cand).ok()?;
+    // The content hash is taken here, where the bytes are already in hand:
+    // it is what makes a kept entry's key name the *pair* (program, image)
+    // without re-reading 8 MB on every dedup check.
+    let key = input::image_hash(&path)?;
     fixtures.push(path.clone());
-    Some((fixtures.len() - 1, path))
+    Some((fixtures.len() - 1, path, key))
 }
 
 /// Extract the coverage features of one profraw blob.
@@ -2228,6 +2244,8 @@ struct PendingRound {
     /// The image this round derived, when it did: on keep, the corpus entry
     /// is bound to it so later mutations replay against the same bytes.
     derived: Option<std::path::PathBuf>,
+    /// Its content hash, from `derive_fixture`, for the entry's key.
+    derived_key: Option<u64>,
     /// The parent's bound image, by file name, for the log line: it is what
     /// makes the inheritance auditable (`parent=pool[k] on it2.img img=7`
     /// says the round ran on the parent's image or derived from it; `on -
@@ -2439,7 +2457,11 @@ fn settle_round(
     );
     if verdict.keep {
         *corpus += 1;
-        pool.push(SysInput::on_image(p.input.prog.clone(), p.derived.clone()));
+        pool.push(SysInput::on_image_with_key(
+            p.input.prog.clone(),
+            p.derived.clone(),
+            p.derived_key,
+        ));
         // A kept input goes into the corpus queue with the feature set it
         // reached, so `tools/cmin.py` can distil the queue.
         write_queue_entry(queue_dir, &format!("{tag}-{}", p.index), &p.input, &ids);
