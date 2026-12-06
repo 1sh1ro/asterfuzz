@@ -126,7 +126,7 @@ impl SysMutator {
         // The entry call, when the table names one, stays at index 0: it is
         // the mount, and every later call acts on what it mounted.
         let at = rng.random_range(self.first_mutable()..=p.syscalls.len());
-        let sc = self.build_call(rng, &t, p);
+        let sc = self.build_call(rng, &t, p, at);
         p.syscalls.insert(at, sc);
         MutationResult::Mutated
     }
@@ -161,14 +161,25 @@ impl SysMutator {
     /// Takes `&mut Prog` because a `Path` position now materialises a variable
     /// holding a real image path rather than pointing at whatever integer or
     /// unrelated variable happened to be lying around.
-    fn build_call(&self, rng: &mut impl Rng, t: &crate::syscalls::SysTmpl, p: &mut Prog) -> Sc {
+    fn build_call(
+        &self,
+        rng: &mut impl Rng,
+        t: &crate::syscalls::SysTmpl,
+        p: &mut Prog,
+        at: usize,
+    ) -> Sc {
+        // `at` is where the call will be inserted. The descriptor table is
+        // the program *up to* that point: a `close` after `at` has not run
+        // when the guest reaches the new call, and an `open` after `at` has
+        // not produced its fd yet. The whole-program table handed the new
+        // call descriptors from both sides of its own position.
         let mut args = Vec::with_capacity(t.kinds.len());
         let mut ci = 0usize;
         let mut gi = 0usize;
         let mut si = 0usize;
         // Built from the program as it stands *before* this call goes in, so an
         // inserted call can only use descriptors the earlier calls opened.
-        let fds = build_fd_table(&self.table, self.pool.as_ref(), p);
+        let fds = build_fd_table_upto(&self.table, self.pool.as_ref(), p, at);
         for (ai, k) in t.kinds.iter().enumerate() {
             // A reviewed value for this exact position wins over the
             // positional draw. That is the point of the knowledge base: it
@@ -353,7 +364,7 @@ impl SysMutator {
             return false;
         }
         let Some(t) = self.table.get(nr).cloned() else { return false };
-        let sc = self.build_call(rng, &t, p);
+        let sc = self.build_call(rng, &t, p, 0);
         p.syscalls.insert(0, sc);
         true
     }
@@ -401,7 +412,7 @@ impl SysMutator {
                     None
                 } else {
                     let ti = pool[rng.random_range(0..pool.len())];
-                    self.fd_follow(rng, p, v, ti)
+                    self.fd_follow(rng, p, v, ti, i + 1)
                 }
             }
             None => self
@@ -409,7 +420,7 @@ impl SysMutator {
                 .get(rng.random_range(0..self.inserts.len().max(1)))
                 .map(|i| {
                     let t = self.table.tmpls[*i].clone();
-                    self.build_call(rng, &t, p)
+                    self.build_call(rng, &t, p, i + 1)
                 }),
         };
         match follow {
@@ -464,9 +475,9 @@ impl SysMutator {
     }
 
     fn fd_follow(&self, rng: &mut impl Rng, p: &mut Prog, fd_var: usize,
-                 ti: usize) -> Option<Sc> {
+                 ti: usize, at: usize) -> Option<Sc> {
         let t = self.table.tmpls[ti].clone();
-        let mut sc = self.build_call(rng, &t, p);
+        let mut sc = self.build_call(rng, &t, p, at);
         // Every template in the pool takes the descriptor in its first
         // argument -- plain fd calls there, and fchmodat's dirfd. Driving that
         // position from the first call's return is what connects the two
@@ -595,7 +606,12 @@ impl SysMutator {
                 let v = if want == ArgKind::Buf {
                     pick_buf_index(rng, p)
                 } else if want.is_fd() {
-                    let fds = build_fd_table(&self.table, self.pool.as_ref(), p);
+                    // The descriptor table as it stands *when call `si`
+                    // runs*: the calls after it have not executed, so a
+                    // descriptor they open is not live here, and one they
+                    // close is not closed yet.
+                    let fds =
+                        build_fd_table_upto(&self.table, self.pool.as_ref(), p, si);
                     match fds.pick(want, rng) {
                         Some(v) => v,
                         // Nothing live to point at. Skipping is the honest
@@ -713,7 +729,7 @@ impl SysMutator {
             return MutationResult::Skipped;
         };
         let at = rng.random_range(self.first_mutable()..=p.syscalls.len());
-        let sc = self.build_call(rng, &t, p);
+        let sc = self.build_call(rng, &t, p, at);
         p.syscalls.insert(at, sc);
         MutationResult::Mutated
     }
@@ -985,8 +1001,26 @@ impl FdTable {
 /// is the common case and the one that matters for the file-descriptor
 /// partition.
 fn build_fd_table(table: &SysTable, pool: Option<&PathPool>, p: &Prog) -> FdTable {
+    build_fd_table_upto(table, pool, p, p.syscalls.len())
+}
+
+/// The descriptor table as it stands after the first `upto` calls.
+///
+/// The whole-program version lies to a call that will be *inserted* at
+/// position `at`: it sees the `close` that comes after `at` as if it had
+/// already run, and hands the new call a descriptor that is closed by the
+/// time the guest reaches it -- or misses one opened after `at` that is
+/// still live there. An EBADF from such a call is indistinguishable from
+/// the EBADF the mutation meant to produce, so the generator's own timing
+/// error hid inside the intended error rate.
+fn build_fd_table_upto(
+    table: &SysTable,
+    pool: Option<&PathPool>,
+    p: &Prog,
+    upto: usize,
+) -> FdTable {
     let mut fds = FdTable::default();
-    for sc in &p.syscalls {
+    for sc in &p.syscalls[..upto.min(p.syscalls.len())] {
         let Some(t) = table.get(sc.nr) else { continue };
         match t.name {
             "openat" => {
@@ -1124,7 +1158,7 @@ mod tests {
         let mut generic = 0;
         for _ in 0..2000 {
             let mut p = Prog::default();
-            let sc = m.build_call(&mut rng, &t, &mut p);
+            let sc = m.build_call(&mut rng, &t, &mut p, 0);
             let a = &sc.args[1];
             assert_eq!(a.is_variable, 0, "the mode is always a literal");
             let v = a.payload as i64;
@@ -1153,7 +1187,7 @@ mod tests {
         let mut seen_types = std::collections::HashSet::new();
         for _ in 0..200 {
             let mut p = Prog::default();
-            let sc = m.build_call(&mut rng, &t, &mut p);
+            let sc = m.build_call(&mut rng, &t, &mut p, 0);
             let strs: Vec<String> = sc.args[..3]
                 .iter()
                 .map(|a| {
@@ -1174,12 +1208,81 @@ mod tests {
 
         // Whatever the mutation, index 0 is still the entry call.
         let mut p = Prog::default();
-        let entry = m.build_call(&mut rng, &t, &mut p);
+        let entry = m.build_call(&mut rng, &t, &mut p, 0);
         p.syscalls.push(entry);
         for _ in 0..400 {
             let _ = m.mutate_once(&mut rng, &mut p);
             assert_eq!(p.syscalls[0].nr, 165, "the mount must stay first");
             assert!(p.syscalls.len() >= 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod fd_timing_tests {
+    use super::*;
+    use crate::syscalls::SysTable;
+
+    /// The table the tests load: openat/lseek/close cover the fd lifecycle.
+    fn table() -> SysTable {
+        SysTable::load("syscalls.txt").expect("committed table loads")
+    }
+
+    /// openat(dirfd=-100, path, flags=0) -> v0 ; close(v0)
+    fn open_then_close() -> Prog {
+        let mut p = Prog::default();
+        let mut open = Sc::new(257, vec![
+            Arg::lit(-100), // AT_FDCWD
+            Arg::var(0),                    // a path variable the caller adds
+            Arg::lit(0),                    // O_RDONLY
+            Arg::lit(0),
+        ]);
+        open.ret_index = 0;
+        p.syscalls.push(open);
+        p.syscalls.push(Sc::new(3, vec![Arg::var(0)]));
+        p.variables.push(crate::prog::Var {
+            name: "p0".into(),
+            vtype: 2,
+            size: 8,
+            value: b"d1/a_rw\0".to_vec(),
+        });
+        p
+    }
+
+    /// A call inserted *between* the open and the close sees the fd as live;
+    /// one inserted *after* the close does not. The whole-program table used
+    /// to answer "live" for both, so an inserted call after the close carried
+    /// a descriptor the guest had already closed -- an EBADF the generator
+    /// manufactured, indistinguishable from one it meant to produce.
+    #[test]
+    fn an_inserted_call_sees_only_the_descriptors_live_at_its_position() {
+        let t = table();
+        let p = open_then_close();
+        let tmpl = t.get(72).expect("flock is in the table").clone(); // flock(fd, op)
+
+        let mid = build_sc(&t, &p, 1); // inserted at index 1: after open, before close
+        let fd_mid = mid.args[0].clone();
+        assert!(
+            matches!(&fd_mid, crate::prog::Arg { is_variable: 1, .. }),
+            "between open and close the descriptor is live: {:?}",
+            fd_mid
+        );
+        if let crate::prog::Arg { is_variable: 1, payload, .. } = &fd_mid {
+            assert_eq!(*payload, 0, "and it is the fd openat returned");
+        }
+
+        let after = build_sc(&t, &p, 2); // inserted after the close
+        if let crate::prog::Arg { is_variable: 1, payload, .. } = &after.args[0] {
+            assert_ne!(*payload, 0, "after the close that fd is gone");
+        }
+    }
+
+    fn build_sc(t: &SysTable, p: &Prog, at: usize) -> Sc {
+        let mut m = SysMutator::new(t.clone(), 8, None, OpKb::default());
+        let tmpl = t.get(72).unwrap().clone();
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        let mut prog = p.clone();
+        m.build_call(&mut rng, &tmpl, &mut prog, at)
     }
 }
