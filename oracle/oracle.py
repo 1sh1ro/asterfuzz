@@ -79,15 +79,32 @@ _digest = digests
 
 
 def parse_sx(console: str, n_ops: int) -> list:
-    """Per-syscall {name, ret, errno, md5} from the executor's own trace."""
+    """Per-syscall {name, ret, errno, md5} from the executor's own trace.
+
+    A serial log that prints the same index twice is ambiguous: two boots'
+    worth of output in one capture, or a line re-emitted. The row keeps the
+    *first* value and is marked `"ambiguous": True`; the last-write-wins it
+    used to do silently picked one of two contradictory observations and the
+    L2 compared against it as if it were the only one. Callers that compare
+    per call check `ambiguous` and decline to judge such a round.
+    """
     out: list = [None] * n_ops
     for m in SX_RE.finditer(console):
         i = int(m.group(1))
         if 0 <= i < n_ops:
-            out[i] = {"name": m.group(2), "ret": int(m.group(3)),
-                      "errno": int(m.group(4)),
-                      "md5": m.group(5)}
+            row = {"name": m.group(2), "ret": int(m.group(3)),
+                   "errno": int(m.group(4)),
+                   "md5": m.group(5)}
+            if out[i] is None:
+                out[i] = row
+            else:
+                out[i]["ambiguous"] = True
     return out
+
+
+def trace_is_ambiguous(trace) -> bool:
+    """Whether any row of `trace` carried two contradictory observations."""
+    return any(isinstance(r, dict) and r.get("ambiguous") for r in trace)
 
 
 def executor_reached_end(console: str) -> bool:
@@ -293,6 +310,7 @@ def check(console: str, ops, model_replay, strict_image: bool,
     prog = ops
     op_list = ops.syscalls
     trace = parse_sx(console, len(op_list))
+    trace_ambiguous = trace_is_ambiguous(trace)
 
     # Whether the boot finished is a fact about the console, and two oracles
     # need it before anything else can be judged: a hung or crashed boot never
@@ -310,7 +328,7 @@ def check(console: str, ops, model_replay, strict_image: bool,
     _crash_findings = CrashOracle().check(
         Round(console, prog, model_replay, strict_image, base_image,
               post_image, crash_state, False, False, -1, trace, dur,
-              timeout_s))
+              timeout_s, trace_ambiguous=trace_ambiguous))
     crashed = any(f.get("kind") == "crash" for f in _crash_findings)
     from . import config
     hung = bool(timed_out) or (
@@ -326,11 +344,11 @@ def check(console: str, ops, model_replay, strict_image: bool,
         _m, stop_at = find_divergence(
             Round(console, prog, model_replay, strict_image, base_image,
                   post_image, crash_state, hung, crashed, -1, trace, dur,
-                  timeout_s))
+                  timeout_s, trace_ambiguous=trace_ambiguous))
 
     r = Round(console, prog, model_replay, strict_image, base_image,
               post_image, crash_state, hung, crashed, stop_at, trace, dur,
-              timeout_s, lkl_trace=lkl_trace)
+              timeout_s, lkl_trace=lkl_trace, trace_ambiguous=trace_ambiguous)
 
     oracle_status: list[dict] = []
     findings = list(base.run_registry(r, trace=oracle_status))
