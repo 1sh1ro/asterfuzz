@@ -182,9 +182,21 @@ class _MetaOps:
         # caller gets ENOENT even for a name that exists -- the volume's
         # answer does not leak whether the file is there, the way the
         # kernel avoids leaking it through a permission error either.
+        # A volume with no owner model refuses the change, and the errno
+        # depends on both the caller and the name: measured on exFAT, root
+        # gets EINVAL for a missing name (the volume cannot hold an owner),
+        # and a non-root caller gets EPERM for a name that exists and ENOENT
+        # for one that does not -- the same order unlink follows, and for the
+        # same reason: the refusal is a permission answer, so a missing name
+        # is reported as missing first.
         from oracle.caps import PERMS as _PERMS
         if not self.caps & _PERMS:
-            return E_INVAL if self.uid == 0 else E_NOENT
+            if self.uid == 0:
+                return E_INVAL
+            e, node, p = self._lookup(path, follow)
+            if e:
+                return e
+            return E_PERM
         e, node, p = self._lookup(path, follow)
         if e:
             return e

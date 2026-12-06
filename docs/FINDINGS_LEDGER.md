@@ -1219,6 +1219,14 @@ and is out of date; the corrected state is:
   (`tools/build-exfat-seed.sh`, `image::pool_from_seed_tree(true)`,
   main.rs seed pass). It is still unjudged: the engine has no exFAT model,
   and a round whose paths all miss sees no L3 state change to report.
+* **exFAT chown refines to a two-case refusal** (2026-12-06, measured):
+  root `chown` of a missing name is EINVAL; a non-root caller gets EPERM
+  for a name that exists and ENOENT for one that does not. The first model
+  draft answered ENOENT unconditionally for non-root callers and produced
+  a phantom on the very next campaign (`chown:2:1`, a setresuid(1000) +
+  chown of an existing file). The refusal is a permission answer, so a
+  missing name is reported as missing first -- the same order unlink
+  follows.
 * **exFAT has an errno model now** (2026-12-05): the engine dumps the tree
   its reader saw (`exfat::dump_tree_json`), the bridge builds the model's
   tree from that, and `-fs exfat` runs L2 and the model-derived L3 checks.
