@@ -31,9 +31,13 @@
 | `config.py` | 路径、超时等配置 |
 | `status.py` | 只读诊断：跑之前先打印这次会判定什么 |
 
-**exFAT 不在这里。** 它的读取器、结构化 poke、引导区修复和可挂载闸门现在都在
-`engine/src/exfat.rs`（Rust），Python 侧的 `oracle/fs/exfat/` 已经删除。
-`oracle/fs/` 现在只有 ext2 一份实现。
+**exFAT 的磁盘格式不在这里。** 它的读取器、结构化 poke、引导区修复和可挂载闸门
+都在 `engine/src/exfat.rs`（Rust），仓库里只有这一个 exFAT 解析器。Python 侧
+`oracle/fs/exfat/` 只剩模型视图：能力声明（无 symlink、无 mode 位、xattr 是
+EOPNOTSUPP、非 root 不能 unlink）和名字的大写比较规则，树本身来自引擎 dump 的
+JSON（`model.tree_from_engine_json`）。它没有 `make_seed`，所以 runner 驱动不了它
+（`fs.runnable()` 只列 ext2），但引擎的 `-fs exfat` 靠它让 L2 判定。
+`oracle/fs/ext2/` 仍是完整实现：种子、变异器、解析器都在 Python。
 
 ## `base.py` 和 `oracle.py` 的分工
 

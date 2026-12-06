@@ -112,7 +112,10 @@ bash tools/build-exfat-seed.sh engine/target/seed_exfat.img
 asterafl -workdir ~/af-run -fs exfat -kernel engine/target/asterinas.elf \
     -initrd engine/target/initramfs-exfat.cpio.gz -seedimg engine/target/seed_exfat.img -t 600
 
-# ramfs: only the initramfs; there is no seed image
+# ramfs: only the initramfs; there is no seed image. The corpus defaults to
+# engine/ramfs-seeds/ -- ramfs mounts empty, so the canary corpus answers
+# ENOENT on its first path call; its own seeds build first (mkdir, open
+# O_CREAT, write) and then exercise what they built.
 bash tools/build-initramfs.sh engine/target/initramfs-ramfs.cpio.gz ramfs
 asterafl -workdir ~/af-run -fs ramfs -kernel engine/target/asterinas.elf \
     -initrd engine/target/initramfs-ramfs.cpio.gz -t 600
@@ -170,18 +173,33 @@ unknown schema as a bridge failure. `distinct_findings` counts unique
 signatures, including resource observations and unresolved semantic
 differences. [Oracle evidence](../docs/ORACLE.md)
 
-The judging surface follows `-fs`, because the symbolic model is ext2's:
+The judging surface follows `-fs`, because the symbolic model is calibrated
+per filesystem:
 
 | `-fs` | L1 crash/hang | L2 errno matrix | L3 byte facts (content/preserved/metadata/privilege/read-consistency) | L3 model-derived (integrity/inode-accounting) |
 |---|---|---|---|---|
 | `ext2` | judged | judged | judged | judged |
-| `exfat` | judged | off (no exFAT model) | judged | off |
-| `ramfs` | judged | off | judged (no image: content/preserved only) | off |
+| `exfat` | judged | judged (tree from the engine's reader; capability set measured) | judged | judged |
+| `ramfs` | judged | judged (empty tree; full POSIX capability set) | judged | skipped: no post-state snapshot |
 
-An exFAT or ramfs run can only produce a finding from a crash, a hang, or a
-before/after state the kernel itself reports; a round whose paths all answer
-ENOENT leaves nothing to report. For an exFAT round to have content, the seed,
-the path pool and the corpus must all be uppercase (see above).
+A model is only as good as its calibration, and the two non-ext2 ones are
+younger. On exFAT it knows that symlinks, hard links and FIFOs answer
+EINVAL, xattrs EOPNOTSUPP, `chmod`/`chown` succeed with no effect, a
+non-root `unlink` is EPERM, and an `MS_RDONLY` mount answers EROFS for every
+write. On ramfs it knows the mount point cannot be removed (EBUSY), a second
+plain mount is allowed, and `RENAME_WHITEOUT` is EINVAL. A finding on
+either is worth a replay before it is believed; the ledger records which
+signatures reproduced and which did not. L3 `preserved` and `content` need
+no model -- they compare the kernel's own two listings and the bytes it
+wrote -- and that is where the confirmed exFAT readdir finding came from.
+
+Two things an exFAT round needs to reach code at all: every name is
+**uppercase** (the driver hashes the name in its original case while the
+on-disk hash covers the uppercased form, so a lowercase entry fails the hash
+and the listing truncates), and every path is **absolute** -- the init does
+`cd /mnt` before the program mounts over `/mnt`, so a relative path resolves
+against the covered layer and is ENOENT. That second rule holds on every
+filesystem, which is why the engine prefixes path positions for all three.
 
 ### The image dimension
 

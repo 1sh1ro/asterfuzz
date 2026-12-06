@@ -91,7 +91,9 @@ bash tools/build-exfat-seed.sh engine/target/seed_exfat.img
 asterafl -workdir ~/af-run -fs exfat -kernel engine/target/asterinas.elf \
     -initrd engine/target/initramfs-exfat.cpio.gz -seedimg engine/target/seed_exfat.img -t 600
 
-# 测 ramfs：只要 initramfs，没有种子盘
+# 测 ramfs：只要 initramfs，没有种子盘。语料默认用 engine/ramfs-seeds/——
+# ramfs 挂载后是空的，canary 的语料第一个路径调用就会 ENOENT，所以它有一套
+# 先建（mkdir、open O_CREAT、write）再测的种子。
 bash tools/build-initramfs.sh engine/target/initramfs-ramfs.cpio.gz ramfs
 asterafl -workdir ~/af-run -fs ramfs -kernel engine/target/asterinas.elf \
     -initrd engine/target/initramfs-ramfs.cpio.gz -t 600
@@ -141,16 +143,23 @@ asterafl -workdir ~/af-run -fs ramfs -kernel engine/target/asterinas.elf \
 `-fs` 一并传给它。Bridge 返回带版本的 JSON，未知版本记为 bridge 失败。`distinct_findings` 是唯一
 签名数，包含资源观测与待复核的语义差异。[Oracle 的证据要求](../docs/ORACLE.md)
 
-判定面随 `-fs` 变化，原因是模型是 ext2 的：
+判定面随 `-fs` 变化，因为符号模型是按文件系统各自校准的：
 
 | `-fs` | L1 crash/hang | L2 errno 矩阵 | L3 字节事实（content/preserved/metadata/privilege/read-consistency） | L3 模型派生（integrity/inode-accounting） |
 |---|---|---|---|---|
 | `ext2` | 判 | 判 | 判 | 判 |
-| `exfat` | 判 | 关（无 exFAT 模型） | 判 | 关 |
-| `ramfs` | 判 | 关 | 判（无镜像，只有 content/preserved） | 关 |
+| `exfat` | 判 | 判（树来自引擎的读取器；能力集按实测） | 判 | 判 |
+| `ramfs` | 判 | 判（空树；完整 POSIX 能力集） | 判 | 跳过：无后状态快照 |
 
-exFAT 和 ramfs 的运行只有崩溃、挂死和内核自述的前后状态能产生 finding；一个路径全部 ENOENT 的轮次
-不会留下任何可报的东西。要让 exFAT 的轮次有内容，种子盘、路径池和语料三处的路径必须大写（见上面）。
+模型的可信度取决于校准程度，非 ext2 的两个更年轻。exFAT 的模型知道：符号链接、硬链接、FIFO 返回 EINVAL，
+xattr 返回 EOPNOTSUPP，`chmod`/`chown` 成功但无效果，非 root 的 `unlink` 是 EPERM，`MS_RDONLY` 挂载下所有写操作是 EROFS。
+ramfs 的模型知道：挂载点不能删（EBUSY），第二次普通 mount 被允许，`RENAME_WHITEOUT` 是 EINVAL。
+这两个文件系统上的 finding 在相信之前值得重放一遍；ledger 记录了哪些签名复现了、哪些没有。
+L3 的 `preserved` 和 `content` 不需要模型——它们比较的是内核自己的两次列表和它写下的字节——确认的 exFAT readdir 缺陷就是从这里来的。
+
+exFAT 的轮次要能触达代码，有两个前提：所有名字**大写**（驱动按原始大小写算 name hash，而盘上的 hash 覆盖大写形式，
+小写条目过不了 hash、列表会截断），以及所有路径是**绝对路径**——init 在程序 mount 覆盖 `/mnt` 之前 `cd /mnt`，
+相对路径从被覆盖的那一层解析，结果是 ENOENT。第二条在所有文件系统上都成立，所以引擎给三个文件系统的路径位置都加前缀。
 
 ### 镜像维度
 

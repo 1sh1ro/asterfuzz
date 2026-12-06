@@ -68,7 +68,7 @@ QEMU 启动失败时 stderr 第一行往往是加速器的 feature warning（`ho
 
 ## 工作目录
 
-独立运行可共享只读 ISO、种子镜像和 OVMF。为每次运行指定独立的 `-workdir`，结果写入其中的 `out/`。单 worker 的运行磁盘位于工作目录；多 worker 时，第 N 个 worker 的运行文件、结果和原始覆盖率 profile 分别位于 `wN/`、`out/wN/` 和 `mc/wN/`。
+独立运行可共享只读的内核 ELF、initramfs 和种子镜像。为每次运行指定独立的 `-workdir`，结果写入其中的 `out/`。单 worker 的运行磁盘位于工作目录；多 worker 时，第 N 个 worker 的运行文件、结果和原始覆盖率 profile 分别位于 `wN/`、`out/wN/` 和 `mc/wN/`。
 [Rust 配置](../engine/README.zh-CN.md#参数) · [Python 配置](../oracle/config.py)
 
 ## 运行日志

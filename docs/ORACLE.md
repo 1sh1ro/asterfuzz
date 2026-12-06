@@ -76,7 +76,8 @@ L2 的判据全在 `oracle/model/`，按职责分文件，`__init__.py` 只做�
 | `perms.py` | POSIX 权限位与 sticky 判定 |
 | `tree.py` | `Tree`、`Fd` |
 | `state.py` | `Replay`、`CrashState`、dirfd 故障 |
-| `image.py` | ext2 镜像 → `Tree`，以及参数适配 |
+| `image.py` | ext2 镜像 → `Tree`（`tree_from_image`）；exFAT 的树来自引擎 dump 的 JSON（`tree_from_engine_json`，读 `engine/src/exfat.rs` 的输出——仓库里只有这一个 exFAT 解析器）；以及参数适配 |
+| `caps.py`（`oracle/caps.py`） | 文件系统能力集：symlink / mode 位 / owner / xattr / 硬链接 / 特殊文件。ext2 全有；exFAT 只有 owner 语义（非 root 不能 unlink）；ramfs 全有。处理器在假设某个能力前先问它，顺序按 guest 实测（symlink/link/mknod/xattr 在路径解析**之后**拒绝，`chown` 在**之前**） |
 | `shadow.py` | 分歧后用内核自己的回答重建树 |
 | `syscalls/` | 按系统调用族拆分的处理器（namespace / fd / io / meta / xattr / watch / mount / cred / sync / legacy），`SysReplay` 由这些 mixin 组装 |
 | `syscalls/base.py` | 描述符表、参数强制、路径解析、回放驱动 |
@@ -182,9 +183,9 @@ init 脚本在列目录前会 `sync`、`umount`、重新 `mount`。umount 失败
 
 ### O_DIRECT 与普通读一致（`l3.read-consistency`，键 `readdirect:…`）
 
-同一文件、同一偏移、同一字节数，经 O_DIRECT 打开的描述符和普通描述符读回来的字节必须一样。两边都是 guest 自己的 digest（执行器对每次读的前 `min(ret,256)` 字节做 md5），所以这个检查**不需要知道"正确字节是什么"**，也就不需要模型——它是 exFAT（`MODEL=False`）下唯一能说话的内容检查。
+同一文件、同一偏移、同一字节数，经 O_DIRECT 打开的描述符和普通描述符读回来的字节必须一样。两边都是 guest 自己的 digest（执行器对每次读的前 `min(ret,256)` 字节做 md5），所以这个检查**不需要知道"正确字节是什么"**，也就不需要模型——exFAT 还没有模型时它是唯一能说话的内容检查；现在 exFAT 有了模型，它仍然是唯一一个不依赖模型的。
 
-来源是上游 `f540f1254` 的实测：exFAT 驱动把 O_DIRECT 块的物理地址算成 `cluster_id * cluster_size` 而不是 `cluster_to_off(cluster_id)`，同一文件的第一页普通读是 `b04b206b..`、O_DIRECT 读是 `348a9791..`，后者精确等于按错误磁盘偏移读出的内容。没有 exFAT 模型时，没有任何 oracle 能报这条。
+来源是上游 `f540f1254` 的实测：exFAT 驱动把 O_DIRECT 块的物理地址算成 `cluster_id * cluster_size` 而不是 `cluster_to_off(cluster_id)`，同一文件的第一页普通读是 `b04b206b..`、O_DIRECT 读是 `348a9791..`，后者精确等于按错误磁盘偏移读出的内容。这条不靠模型报出来，所以 exFAT 有没有模型都不影响它。
 
 只比较**覆盖窗口完全相同**的读：digest 是对整个窗口做的，不能截短，所以一次短读和一次长读不是同一个声明，不比。只有 `read`/`pread64` 参与（执行器只给它们做 digest）。打开方式（是否带 `O_DIRECT`）从产生该描述符的 `openat` 的 flags 参数还原，trace 不记录 flags。
 
