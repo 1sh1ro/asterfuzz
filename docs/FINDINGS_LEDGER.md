@@ -1226,7 +1226,11 @@ and is out of date; the corrected state is:
   a phantom on the very next campaign (`chown:2:1`, a setresuid(1000) +
   chown of an existing file). The refusal is a permission answer, so a
   missing name is reported as missing first -- the same order unlink
-  follows.
+  follows. Verified end to end on the next campaign: the scoreboard now
+  reads `l2.errno ... rounds 18 findings 1 compared 50` (the compared
+  counter is new), the only L2 finding is this chown case, and the
+  exFAT `preserved` readdir finding reproduces alongside it for the
+  fifth consecutive campaign.
 * **exFAT has an errno model now** (2026-12-05): the engine dumps the tree
   its reader saw (`exfat::dump_tree_json`), the bridge builds the model's
   tree from that, and `-fs exfat` runs L2 and the model-derived L3 checks.
