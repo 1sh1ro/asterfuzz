@@ -21,6 +21,7 @@
 
 mod cli;
 mod exfat;
+mod ext2;
 mod executor;
 mod image;
 mod input;
@@ -29,6 +30,8 @@ mod operators;
 mod oracle;
 mod pool;
 mod prog;
+mod ramcov;
+mod resident;
 mod shared;
 mod snapshot;
 mod stop;
@@ -129,6 +132,7 @@ fn main() {
     let lkl_replay_script = repo_root.join("tools/lkl_replay.py");
     let lkl_lib = &options.lkl;
     let snapshot_mode = options.snapshot;
+    let resident_mode = options.resident;
     let (profdata_bin, profdata_ld) =
         executor::profdata_tools(options.toolchain.as_deref(), options.kernel.as_deref());
     let cov_filter = options.coverage.as_deref().filter(|s| !s.is_empty());
@@ -223,6 +227,7 @@ fn main() {
         std::process::exit(run_scheduler(&args, options.workers, &output_root));
     }
     let worker_id = options.worker_id.unwrap_or(0);
+    let worker_seed = worker_rng_seed(seed, worker_id);
     let queue_tag = format!("{worker_id}-{}", std::process::id());
     let shared_dir = options.worker_id.map(|_| output_root.join("shared").display().to_string()).unwrap_or_default();
     let out_dir = options.worker_dir(output_root).display().to_string();
@@ -269,10 +274,11 @@ fn main() {
     // The option parser required the pair for a run, and `-checkcov` has
     // already returned above, so both are present here.
     let kernel = options.kernel.expect("options: -kernel");
+    let kernel_orig = kernel.clone();
     let initrd = options.initrd.expect("options: -initrd");
     let cfg = QemuCfg::for_run(&options.workdir, &runtime_dir, kernel, initrd,
         options.seed_image.as_deref(), &options.fs, &options.accel, minicov);
-    let mut exec = QemuExec::new(cfg, &profdata_bin);
+    let mut exec = QemuExec::new(cfg, &profdata_bin, !resident_mode);
     eprintln!("[afl] seed image: {}", exec.cfg.seed_image.display());
     eprintln!(
         "[afl] kernel: {}  initrd: {}",
@@ -292,12 +298,14 @@ fn main() {
         }
     }
     let mut oracle = Oracle::new(&manifest_dir.join("oracle_bridge.py").to_string_lossy(), &out_dir)
-        .with_fs(&options.fs);
+        .with_fs(&options.fs)
+        .with_daemon(true);
     oracle.set_post_image(Some(exec.cfg.target_image.clone()));
     if let Some(lib) = lkl_lib {
         eprintln!("[afl] L2 reference: parallel LKL ({})", lib.display());
     }
     let mut dedup = Dedup::default();
+    let mut saved_crashes: HashSet<String> = HashSet::new();
     let mut all_findings: Vec<Finding> = Vec::new();
 
     // The divergences already on record. `canary/known-divergences.json`
@@ -440,6 +448,57 @@ fn main() {
             }
         }
     }
+    let mut resident_exec: Option<resident::ResidentExec> = None;
+    if resident_mode {
+        let cov_index = if options.coverage.is_some() {
+            match ramcov::RamCovIndex::from_elf(&kernel_orig, cov_filter) {
+                Ok(idx) => {
+                    eprintln!(
+                        "[afl] resident RAM coverage: {} entries / {} distinct functions at phys {:#x}",
+                        idx.entry_count(),
+                        idx.matching_names,
+                        idx.cnts_paddr
+                    );
+                    Some(std::sync::Arc::new(idx))
+                }
+                Err(e) => {
+                    eprintln!("[afl] FATAL: resident RAM coverage index: {e}");
+                    std::process::exit(2);
+                }
+            }
+        } else {
+            None
+        };
+        let initial_disk_bytes = std::fs::metadata(&exec.cfg.seed_image)
+            .map(|m| m.len())
+            .unwrap_or(8 * 1024 * 1024);
+        let rcfg = resident::ResidentCfg {
+            dir: runtime_dir.join("resident"),
+            kernel: exec.cfg.kernel.clone(),
+            initrd: exec.cfg.initrd.clone(),
+            accel: exec.cfg.accel.clone(),
+            fs: exec.cfg.fs.clone(),
+            initial_disk_bytes,
+            round_timeout: std::time::Duration::from_secs(exec.cfg.boot_timeout_s.min(10)),
+            boot_timeout: std::time::Duration::from_secs(exec.cfg.boot_timeout_s),
+            fast_scan: options.fast_scan,
+            reset_every: options.resident_reset,
+            cov_index,
+        };
+        match resident::ResidentExec::start(rcfg) {
+            Ok(r) => {
+                eprintln!(
+                    "[afl] resident mode: guest up (fast_scan={}, reset_every={})",
+                    options.fast_scan, options.resident_reset
+                );
+                resident_exec = Some(r);
+            }
+            Err(e) => {
+                eprintln!("[afl] FATAL: resident executor: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
 
     // Optional: pin every boot -- the seed pass included -- to one fixture
     // image.
@@ -465,7 +524,7 @@ fn main() {
         );
     }
 
-    let mut rng = StdRng::seed_from_u64(seed);
+    let mut rng = StdRng::seed_from_u64(worker_seed);
     // The path pool, built from the same frozen seed the fixtures derive from.
     //
     // Hydra's `istat` step, done once at startup. It is deliberately built from
@@ -516,8 +575,11 @@ fn main() {
     let imgdir = runtime_dir.join("images");
     std::fs::create_dir_all(&imgdir).unwrap_or_else(|e| startup_error(format!("{}: {e}", imgdir.display())));
     let seed_bytes = std::fs::read(&exec.cfg.seed_image).unwrap_or_default();
-    if options.fs == "exfat" {
-        eprintln!("[afl] image dimension: derives from the seed at P_DIRTY, kept images join the pool");
+    if options.fs == "exfat" || options.fs == "ext2" {
+        eprintln!(
+            "[afl] image dimension: online {} derivation (crash_hunt={})",
+            options.fs, options.crash_hunt
+        );
     }
     let mut mutator = SysMutator::new(table, 48, pool, kb)
         // Relative-path resolution is broken on exFAT (measured: from /mnt,
@@ -531,8 +593,8 @@ fn main() {
         // answers ENOENT (measured on ext2 and exFAT alike:
         // `openat("d1/a_rw")` -> ENOENT, `openat("/mnt/d1/a_rw")` -> 3).
         // Every filesystem gets the prefix for that reason, not just exFAT.
-        .with_path_prefix("/mnt");
-
+        .with_path_prefix("/mnt")
+        .with_crash_hunt(options.crash_hunt);
     // The queue of inputs the run kept. This used to be libAFL's `StdState` +
     // `InMemoryCorpus`; with the plugin feedback gone there is nothing for the
     // state to hold that a `Vec` does not, and a `Vec` is what the AFL queue
@@ -713,8 +775,13 @@ fn main() {
                         );
                         break;
                     }
-                    let empty = SysInput::new(prog::Prog::default());
-                    let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &empty, &fixtures, *fx, None) {
+                    let mut base_prog = prog::Prog::default();
+                    if resident_exec.as_ref().is_some_and(|res| res.fast_scan()) {
+                        let mut base_rng = StdRng::seed_from_u64(seed);
+                        mutator.ensure_entry(&mut base_rng, &mut base_prog);
+                    }
+                    let empty = SysInput::new(base_prog);
+                    let r = match run_round(&mut exec, &mut snap_pool, &mut resident_exec, &mut oracle, &empty, &fixtures, *fx, None) {
                         Ok(r) => r,
                         Err(e) => {
                             fails += 1;
@@ -740,7 +807,18 @@ fn main() {
                         hangs += 1;
                         eprintln!("[afl] baseline boot for fixture {fx}: the guest hung");
                     }
-                    if let Some(blob) = &r.minicov_blob {
+                    if r.dead {
+                        // Do not absorb panic/crash coverage into the healthy baseline.
+                        continue;
+                    }
+                    if let Some(delta) = r.ram_cov {
+                        if delta.matching_names > 0 {
+                            fs_total = delta.matching_names;
+                        }
+                        fn_union.extend(delta.functions);
+                        feat_union.extend(delta.features);
+                        n_blobs += 1;
+                    } else if let Some(blob) = &r.minicov_blob {
                         let (fns, feats, t, _) = parse_profraw_features(
                             &profdata_bin,
                             &profdata_ld,
@@ -814,6 +892,7 @@ fn main() {
 fn run_round(
     exec: &mut QemuExec,
     pool: &mut Option<SnapshotPool>,
+    resident: &mut Option<resident::ResidentExec>,
     oracle: &mut Oracle,
     input: &SysInput,
     fixtures: &[std::path::PathBuf],
@@ -870,6 +949,34 @@ fn run_round(
             }
         }
     });
+    if let Some(res) = resident.as_mut() {
+        let r = res.run_round(&round_image, &input.prog.serialize())?;
+        exec.boots += 1;
+        if r.dead {
+            exec.guest_deaths += 1;
+        }
+        exec.guest_recoveries = res.restarts;
+        if exec.cfg.minicov.is_some() {
+            if r.ram_cov.is_some() {
+                exec.minicov_dumps += 1;
+            } else {
+                exec.minicov_misses += 1;
+            }
+        }
+        let post = if !r.dead && !r.timed_out && !res.fast_scan() && exec.cfg.fs != "ramfs" {
+            Some(res.fs_disk().to_path_buf())
+        } else {
+            None
+        };
+        oracle.set_post_image(post);
+        if let Some(job) = lkl_job {
+            match job.finish() {
+                Ok(p) => oracle.set_lkl_trace(Some(p)),
+                Err(e) => eprintln!("[afl] WARN: {e}"),
+            }
+        }
+        return Ok(r);
+    }
     if let Some(p) = pool.as_mut() {
         if let Some(snap) = p.get(fixture) {
             let r = exec.run_snapshot(snap, input)?;
@@ -915,6 +1022,8 @@ fn run_round(
     // coverage the fuzzer has never seen, and running them through the loop
     // means the feedback starts with a real novelty history instead of zeros.
     let mut pool: Vec<SysInput> = Vec::new();
+    let mut pool_feats: Vec<HashSet<u64>> = Vec::new();
+    let mut feature_hits: HashMap<u64, u32> = HashMap::new();
     let mut launch_failures = 0u32;
     let mut oracle_failures = 0u32;
     // The background coverage parser. One blob is in flight at a time: the
@@ -923,7 +1032,7 @@ fn run_round(
     // The seed whose coverage is still being parsed. The parse runs on a
     // background thread while the next seed's guest works, so the seed's
     // own verdict lands one seed later.
-    let mut pending_seed: Option<(usize, usize, SysInput)> = None;
+    let mut pending_seed: Option<(usize, usize, usize, SysInput)> = None;
     // The mix of mutations, settled from what the run has measured. The
     // weight it starts from is the old hardcoded 0.5; from there it moves
     // towards whichever class of mutation is actually gaining coverage.
@@ -957,7 +1066,7 @@ fn run_round(
     // same feature set. The shared map is the union of what every worker
     // has seen, so an input that reached nothing new *to the campaign* is
     // not kept again.
-    let shared_map = false;
+    let shared_map = coverage;
     let mut shared_features: Option<shared::SharedFeatures> = if shared_map && !shared_dir.is_empty() {
         let tag = format!("{worker_id}-{}", std::process::id());
         Some(shared::SharedFeatures::open(
@@ -974,6 +1083,12 @@ fn run_round(
     if let Some(sf) = shared_features.as_mut() {
         sf.seed(&seen_features);
     }
+    let mut shared_crashes: Option<shared::SharedCrashes> = if !shared_dir.is_empty() {
+        Some(shared::SharedCrashes::open(std::path::Path::new(&shared_dir)))
+    } else {
+        None
+    };
+    let mut region_bandit = ext2::RegionBandit::new();
     let mut shared_published: u64 = 0;
     let mut shared_taken: u64 = 0;
     // The publication policy: what is worth handing to the other workers.
@@ -1026,7 +1141,7 @@ fn run_round(
                 seed_tag.as_str(),
             )
         });
-        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &s, &fixtures, seed_fixture, lkl_ctx) {
+        let r = match run_round(&mut exec, &mut snap_pool, &mut resident_exec, &mut oracle, &s, &fixtures, seed_fixture, lkl_ctx) {
             Ok(r) => r,
             Err(e) => {
                 // Consecutive launch failures mean the environment is broken
@@ -1060,7 +1175,7 @@ fn run_round(
         // The seed's own verdict lands one seed later, which is the same
         // arrangement the mutation loop uses: the input is judged, then it
         // is kept, and the judging happens as soon as the parse is done.
-        if let Some((psi, pops, pseed)) = pending_seed.take() {
+        if let Some((psi, pool_idx, pops, pseed)) = pending_seed.take() {
             let (fns, feats, total, ids) = if coverage {
                 cov_parser
                     .take()
@@ -1075,10 +1190,14 @@ fn run_round(
             // functions: a branch taken for the first time inside a function
             // the run already knew is a new feature and was invisible before.
             let mut gained = 0;
-            for f in feats {
+            for &f in &feats {
                 if seen_features.insert(f) {
                     gained += 1;
                 }
+                *feature_hits.entry(f).or_insert(0) += 1;
+            }
+            if let Some(slot) = pool_feats.get_mut(pool_idx) {
+                *slot = feats;
             }
             for h in fns {
                 seen_functions.insert(h);
@@ -1126,10 +1245,44 @@ fn run_round(
             Some(&fixtures[seed_fixture]),
             seed_fixture != 0,
         ) {
-            Ok(fs) => {
+            Ok(mut fs) => {
                 oracle_failures = 0;
+                if r.dead && !fs.iter().any(|f| f.kind == "crash") {
+                    let tail = r
+                        .console
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("no console output")
+                        .chars()
+                        .take(160)
+                        .collect::<String>();
+                    let h = input::image_hash(&fixtures[seed_fixture]).unwrap_or(0);
+                    fs.push(Finding {
+                        kind: "crash".into(),
+                        layer: "L1".into(),
+                        dedup: format!("crash:guest-death:{:012x}", h & 0xffff_ffff_ffff),
+                        detail: format!("guest died during seed round (tail: {tail})"),
+                        fixture: fixtures[seed_fixture].display().to_string(),
+                        image_id: format!("{h:016x}"),
+                        input: format!("{tag}.prog"),
+                        dirty: seed_fixture != 0,
+                    });
+                }
                 record_findings(&mut dedup, &mut all_findings, &mut known_findings,
                                 &baseline, &out_dir, &fs, &s, &tag);
+                if r.dead || fs.iter().any(|f| f.kind == "crash") {
+                    save_crash_reproducer(
+                        std::path::Path::new(&out_dir),
+                        &tag,
+                        &fixtures[seed_fixture],
+                        &s,
+                        &r.console,
+                        &fs,
+                        &mut saved_crashes,
+                        &mut shared_crashes,
+                    );
+                }
             }
             Err(e) => {
                 oracle_failures += 1;
@@ -1144,19 +1297,23 @@ fn run_round(
                 }
             }
         }
-        pending_seed = Some((si, s.prog.syscalls.len(), s.clone()));
+        let pool_idx = pool.len();
+        pending_seed = Some((si, pool_idx, s.prog.syscalls.len(), s.clone()));
         pool.push(s);
+        pool_feats.push(HashSet::new());
         // Hand this seed's coverage blob to the background parser. It is
         // parsed while the next seed's guest runs.
         if coverage {
-            if let Some(blob) = &r.minicov_blob {
+            if let Some(delta) = r.ram_cov {
+                cov_parser.submit_ready(delta);
+            } else if let Some(blob) = &r.minicov_blob {
                 cov_parser.start(&profdata_bin, &profdata_ld, blob, cov_filter.as_deref());
             }
         }
     }
     // The last seed's coverage was handed to the parser but no seed
     // follows to collect it, so it is collected here.
-    if let Some((psi, pops, pseed)) = pending_seed.take() {
+    if let Some((psi, pool_idx, pops, pseed)) = pending_seed.take() {
         let (fns, feats, total, ids) = if coverage {
             cov_parser
                 .take()
@@ -1168,10 +1325,14 @@ fn run_round(
             fs_total = total;
         }
         let mut gained = 0;
-        for f in feats {
+        for &f in &feats {
             if seen_features.insert(f) {
                 gained += 1;
             }
+            *feature_hits.entry(f).or_insert(0) += 1;
+        }
+        if let Some(slot) = pool_feats.get_mut(pool_idx) {
+            *slot = feats;
         }
         for h in fns {
             seen_functions.insert(h);
@@ -1191,6 +1352,10 @@ fn run_round(
             corpus += 1;
             write_queue_entry(&queue_dir, &format!("{queue_tag}-seed{psi}"), &pseed, &ids);
         }
+    }
+    if let Some(sf) = shared_features.as_mut() {
+        sf.seed(&seen_features);
+        sf.flush();
     }
     if pool.is_empty() {
         if run_should_stop(deadline) {
@@ -1282,8 +1447,11 @@ fn run_round(
             diversity_percent,
             &mut diversity_counter,
             &mut yield_stats,
+            &mut fixtures,
+            &mut pool_feats,
+            &mut feature_hits,
+            &mut region_bandit,
         );
-        // The mix of mutations is settled from the run's own yield.  The
         // tuner only moves once its window is full, and then it moves a
         // little.  It is consulted here, once per round, because a weight
         // that is only settled at the end of the run settles nothing: the
@@ -1332,7 +1500,7 @@ fn run_round(
                 // candidate is taken, which is the queue walk the engine
                 // has always done.
                 let counts = shared_features.as_mut().map(|sf| sf.counts().clone());
-                if let Some((si, _feats)) = sc.take_rarest(counts.as_ref()) {
+                if let Some((si, taken_feats)) = sc.take_rarest(counts.as_ref()) {
                     shared_taken += 1;
                     parent_from_shared = true;
                     // An entry bound to an image the publisher derived has
@@ -1344,7 +1512,11 @@ fn run_round(
                             fixtures.push(img.to_path_buf());
                         }
                     }
+                    for &f in &taken_feats {
+                        *feature_hits.entry(f).or_insert(0) += 1;
+                    }
                     pool.push(si.clone());
+                    pool_feats.push(taken_feats);
                 }
             }
         }
@@ -1353,7 +1525,15 @@ fn run_round(
         // before the parent was known; a corpus entry now remembers the
         // image it reached new code on, and the image dimension derives
         // from that, so the parent has to be picked first.
-        let (parent_idx, base) = pick_queue(&pool, &mut pool_cursor);
+        region_bandit.tick();
+        let (parent_idx, base) = pick_parent(
+            &pool,
+            &pool_feats,
+            &mut pool_cursor,
+            &feature_hits,
+            shared_features.as_mut().map(|sf| sf.counts()),
+            &mut rng,
+        );
         // The image this round runs against: the parent's, by default, so a
         // program kept from a dirty round is replayed and mutated against
         // the image it was found on. At P_DIRTY the image is *derived* one
@@ -1364,35 +1544,40 @@ fn run_round(
         // -- the image dimension is then held constant on purpose.
         let mut derived: Option<std::path::PathBuf> = None;
         let mut derived_key: Option<u64> = None;
+        let mut touched_regions: Vec<ext2::Ext2Region> = Vec::new();
         let fx = if let Some(pinned) = force_fixture {
             pinned
         } else if options.fs == "ramfs" {
             // ramfs has no image dimension: one entry, the blank disk.
             0
-        } else if rng.random_bool(P_DIRTY)
-            && (options.fs == "exfat" || fixtures.len() > 1)
+        } else if rng.random_bool(if options.crash_hunt { 0.65 } else { P_DIRTY })
+            && (options.fs == "exfat" || options.fs == "ext2")
         {
-            if options.fs == "exfat" {
-                // The pool grows: derive one step further from the parent's
-                // image (the seed when the parent has none).
-                let src = base
-                    .fixture
-                    .clone()
-                    .unwrap_or_else(|| exec.cfg.seed_image.clone());
-                match derive_fixture(&mut fixtures, &imgdir, &src, &seed_bytes, i, &mut rng) {
-                    Some((ix, path, key)) => {
-                        derived = Some(path);
-                        derived_key = Some(key);
-                        ix
-                    }
-                    None => fixture_index_of(&fixtures, base.fixture.as_deref()),
+            // Both exFAT and ext2 now evolve images online from the parent's
+            // fixture (or seed when none); in `-crash-hunt` mode ext2 uses the
+            // adaptive RegionBandit to avoid regions stuck on repeated crashes.
+            let src = base
+                .fixture
+                .clone()
+                .unwrap_or_else(|| exec.cfg.seed_image.clone());
+            match derive_fixture(
+                &options.fs,
+                options.crash_hunt,
+                &mut fixtures,
+                &imgdir,
+                &src,
+                &seed_bytes,
+                i,
+                &region_bandit,
+                &mut rng,
+            ) {
+                Some((ix, path, key, regions)) => {
+                    derived = Some(path);
+                    derived_key = Some(key);
+                    touched_regions = regions;
+                    ix
                 }
-            } else {
-                // ext2's pool is frozen: a random perturbed fixture. This
-                // used to be gated on exFAT, which left fix1..4 executed
-                // only by the baseline phase -- every mutation round ran
-                // the seed, and the pool was built for nothing.
-                1 + rng.random_range(0..(fixtures.len() - 1) as u64) as usize
+                None => fixture_index_of(&fixtures, base.fixture.as_deref()),
             }
         } else {
             fixture_index_of(&fixtures, base.fixture.as_deref())
@@ -1469,7 +1654,7 @@ fn run_round(
                 tuner.gained().1,
             );
         }
-        if !changed {
+        if !changed && derived.is_none() {
             continue;
         }
         // A program identical to one already in the pool costs a 25-second
@@ -1487,7 +1672,7 @@ fn run_round(
                 iter_tag.as_str(),
             )
         });
-        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &inp, &fixtures, fx, lkl_ctx) {
+        let r = match run_round(&mut exec, &mut snap_pool, &mut resident_exec, &mut oracle, &inp, &fixtures, fx, lkl_ctx) {
             Ok(r) => r,
             Err(e) => {
                 launch_failures += 1;
@@ -1535,7 +1720,7 @@ fn run_round(
         // It also runs *before* the keep decision now, not after it: the
         // verdict it returns is half of what "interesting" means below, so
         // the order is load-bearing rather than cosmetic.
-        let fs = match oracle.check(
+        let mut fs = match oracle.check(
             &inp,
             &r.console,
             &tag,
@@ -1560,6 +1745,32 @@ fn run_round(
                 Vec::new()
             }
         };
+        // If the guest died (QEMU exit, CPU fault, or kernel panic) and the
+        // Python oracle did not emit an L1 crash finding (e.g. a triple fault
+        // or silent reboot before a full panic header), synthesize one so
+        // every Linux-crash-equivalent guest death is recorded and saved.
+        if r.dead && !fs.iter().any(|f| f.kind == "crash") {
+            let tail: String = r
+                .console
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("guest died without console output")
+                .chars()
+                .take(160)
+                .collect();
+            let h = input::image_hash(&fixtures[fx]).unwrap_or(0);
+            fs.push(Finding {
+                kind: "crash".into(),
+                layer: "L1".into(),
+                dedup: format!("crash:guest-death:{:012x}", h & 0xffff_ffff_ffff),
+                detail: format!("guest died during round (tail: {tail})"),
+                fixture: fixtures[fx].display().to_string(),
+                image_id: format!("{h:016x}"),
+                input: format!("{tag}.prog"),
+                dirty: fx != 0,
+            });
+        }
         // Which image this round ran against, so the image dimension is
         // auditable after the fact: a run that drew dirty fixtures but
         // staged the pristine seed every time (the old cold-boot bug) looks
@@ -1569,7 +1780,21 @@ fn run_round(
         }
         let novel = record_findings(&mut dedup, &mut all_findings, &mut known_findings,
                                    &baseline, &out_dir, &fs, &inp, &tag);
-
+        let is_crash = r.dead || fs.iter().any(|f| f.kind == "crash");
+        let crash_novel = if is_crash {
+            save_crash_reproducer(
+                std::path::Path::new(&out_dir),
+                &tag,
+                &fixtures[fx],
+                &inp,
+                &r.console,
+                &fs,
+                &mut saved_crashes,
+                &mut shared_crashes,
+            )
+        } else {
+            false
+        };
         // The keep rule is applied one round later, when this round's
         // coverage has been parsed. What is decided here is only the
         // finding half -- the oracle's verdict is not gated on coverage,
@@ -1600,13 +1825,18 @@ fn run_round(
             novel,
             parent_from_shared,
             mut_class: last_class,
+            crashed: is_crash,
+            crash_novel,
+            touched_regions,
         });
 
         // Hand this round's coverage blob to the background parser. It is
         // parsed while the next round's guest runs, and collected at the
         // top of that round.
         if coverage {
-            if let Some(blob) = &r.minicov_blob {
+            if let Some(delta) = r.ram_cov {
+                cov_parser.submit_ready(delta);
+            } else if let Some(blob) = &r.minicov_blob {
                 cov_parser.start(&profdata_bin, &profdata_ld, blob, cov_filter.as_deref());
             }
         }
@@ -1686,8 +1916,11 @@ fn run_round(
         diversity_percent,
         &mut diversity_counter,
         &mut yield_stats,
+        &mut fixtures,
+        &mut pool_feats,
+        &mut feature_hits,
+        &mut region_bandit,
     );
-    // The last flush: the worker has to publish the features it found in
     // its final rounds, or the other workers never learn about them.
     if let Some(sf) = shared_features.as_ref() {
         sf.flush();
@@ -1826,11 +2059,17 @@ fn run_round(
             yield_stats.local_yield() * 100.0,
         );
     }
+    if options.fs == "ext2" {
+        eprintln!("[afl] ext2 region bandit: {}", region_bandit.summary());
+    }
 
     // The snapshot guests are still running; stop them before the process
     // goes away, so the next run does not find their disks locked.
     if let Some(p) = snap_pool.as_mut() {
         p.shutdown();
+    }
+    if let Some(r) = resident_exec.as_mut() {
+        r.shutdown();
     }
     for (k, v) in dedup.counts() {
         eprintln!("      {k}  x{v}");
@@ -2020,10 +2259,87 @@ fn run_scheduler(args: &[String], workers: usize, out_dir: &std::path::Path) -> 
 /// growth kept spending budget on diversity the search had stopped using.
 /// Cycling the queue keeps the seeds in rotation forever while still giving
 /// each kept input its turn.
+/// Derive a worker-specific RNG seed so parallel workers explore distinct
+/// mutation streams instead of replaying the exact same sequence. Worker 0
+/// keeps `base` unchanged to preserve single-worker reproducibility.
+fn worker_rng_seed(base: u64, worker_id: usize) -> u64 {
+    if worker_id == 0 {
+        return base;
+    }
+    // SplitMix64 finalizer over worker_id mixed into base.
+    let mut z = (worker_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    base ^ (z ^ (z >> 31))
+}
+
 fn pick_queue(pool: &[SysInput], cursor: &mut usize) -> (usize, SysInput) {
     let i = *cursor % pool.len();
     *cursor += 1;
     (i, pool[i].clone())
+}
+
+/// Coverage-guided parent selection: half of rounds walk the queue in order
+/// (preventing starvation of seeds and newly kept entries), and half run a
+/// lightweight 6-way tournament favoring entries that cover rare features.
+fn pick_parent(
+    pool: &[SysInput],
+    pool_feats: &[HashSet<u64>],
+    cursor: &mut usize,
+    local_hits: &HashMap<u64, u32>,
+    shared_counts: Option<&HashMap<u64, u32>>,
+    rng: &mut impl rand::Rng,
+) -> (usize, SysInput) {
+    if pool.len() <= 1 || rng.random_bool(0.5) {
+        return pick_queue(pool, cursor);
+    }
+    let k = pool.len().min(6);
+    let mut best_idx = rng.random_range(0..pool.len());
+    let mut best_score = parent_rarity_score(
+        pool_feats.get(best_idx),
+        pool[best_idx].prog.syscalls.len(),
+        local_hits,
+        shared_counts,
+    );
+    for _ in 1..k {
+        let idx = rng.random_range(0..pool.len());
+        let sc = parent_rarity_score(
+            pool_feats.get(idx),
+            pool[idx].prog.syscalls.len(),
+            local_hits,
+            shared_counts,
+        );
+        if sc > best_score {
+            best_score = sc;
+            best_idx = idx;
+        }
+    }
+    (best_idx, pool[best_idx].clone())
+}
+
+fn parent_rarity_score(
+    feats: Option<&HashSet<u64>>,
+    n_syscalls: usize,
+    local_hits: &HashMap<u64, u32>,
+    shared_counts: Option<&HashMap<u64, u32>>,
+) -> f64 {
+    let Some(fs) = feats else {
+        return 0.0;
+    };
+    if fs.is_empty() {
+        return 0.0;
+    }
+    let mut score = 0.0f64;
+    for &f in fs {
+        let local = local_hits.get(&f).copied().unwrap_or(1).max(1) as f64;
+        let shared = shared_counts
+            .and_then(|c| c.get(&f).copied())
+            .unwrap_or(1)
+            .max(1) as f64;
+        score += 1.0 / (local * shared);
+    }
+    // Mild preference for compact programs that achieve high rarity.
+    score / (1.0 + 0.04 * n_syscalls as f64)
 }
 
 /// The pool index of `image`, or 0 when it is none or not in the pool. A
@@ -2043,18 +2359,32 @@ fn fixture_index_of(fixtures: &[std::path::PathBuf], image: Option<&std::path::P
 /// tail, so the snapshot pool's indices (built at startup for the frozen
 /// fixtures) stay aligned with it.
 fn derive_fixture(
+    fs: &str,
+    crash_hunt: bool,
     fixtures: &mut Vec<std::path::PathBuf>,
     imgdir: &std::path::Path,
     src: &std::path::Path,
     donor: &[u8],
     round: u64,
+    bandit: &ext2::RegionBandit,
     rng: &mut impl rand::Rng,
-) -> Option<(usize, std::path::PathBuf, u64)> {
+) -> Option<(usize, std::path::PathBuf, u64, Vec<ext2::Ext2Region>)> {
     let base = std::fs::read(src).ok()?;
-    let cand = exfat::mutate(&base, donor, rng);
-    if !exfat::usable(&cand) {
+    let (cand, regions) = if fs == "exfat" {
+        let c = exfat::mutate(&base, donor, rng);
+        if !crash_hunt && !exfat::usable(&c) {
+            return None;
+        }
+        (c, Vec::new())
+    } else if fs == "ext2" {
+        let (c, regs) = ext2::mutate_with_bandit(&base, donor, rng, crash_hunt, bandit);
+        if !crash_hunt && !ext2::usable(&c) {
+            return None;
+        }
+        (c, regs)
+    } else {
         return None;
-    }
+    };
     let path = imgdir.join(format!("it{round}.img"));
     std::fs::write(&path, &cand).ok()?;
     // The content hash is taken here, where the bytes are already in hand:
@@ -2062,7 +2392,57 @@ fn derive_fixture(
     // without re-reading 8 MB on every dedup check.
     let key = input::image_hash(&path)?;
     fixtures.push(path.clone());
-    Some((fixtures.len() - 1, path, key))
+    Some((fixtures.len() - 1, path, key, regions))
+}
+
+/// Persist a self-contained crash reproducer (disk image + program + console)
+/// under `<out_dir>/crashes/` so every kernel panic / fault / guest death can
+/// be replayed standalone.
+fn save_crash_reproducer(
+    out_dir: &std::path::Path,
+    tag: &str,
+    image: &std::path::Path,
+    input: &SysInput,
+    console: &str,
+    findings: &[Finding],
+    saved_crashes: &mut HashSet<String>,
+    shared_crashes: &mut Option<shared::SharedCrashes>,
+) -> bool {
+    let sig = findings
+        .iter()
+        .find(|f| f.kind == "crash")
+        .map(|f| f.dedup.as_str())
+        .unwrap_or("crash:guest-death");
+    let novel = match shared_crashes.as_mut() {
+        Some(sc) => sc.record_and_check_novel(sig),
+        None => !saved_crashes.contains(sig),
+    };
+    saved_crashes.insert(sig.to_string());
+    if !novel {
+        return false;
+    }
+    let crash_dir = out_dir.join("crashes");
+    let _ = std::fs::create_dir_all(&crash_dir);
+    let safe_sig: String = sig
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(64)
+        .collect();
+    let stem = format!("{tag}_{safe_sig}");
+    let img_dst = crash_dir.join(format!("{stem}.img"));
+    let prog_dst = crash_dir.join(format!("{stem}.prog"));
+    let cons_dst = crash_dir.join(format!("{stem}.console"));
+    let _ = std::fs::copy(image, &img_dst);
+    let _ = input.to_file(&prog_dst);
+    let _ = std::fs::write(&cons_dst, console);
+    eprintln!(
+        "[afl] CRASH saved: {} (img={}, prog={}, console={})",
+        sig,
+        img_dst.display(),
+        prog_dst.display(),
+        cons_dst.display()
+    );
+    true
 }
 
 /// Extract the coverage features of one profraw blob.
@@ -2226,12 +2606,28 @@ fn parse_profraw_features_cutoff(
 /// exactly one round later -- so the overlap is a full round.
 pub struct CoverageParser {
     handle: Option<std::thread::JoinHandle<(HashSet<u64>, HashSet<u64>, usize, HashSet<String>)>>,
+    ready: Option<(HashSet<u64>, HashSet<u64>, usize, HashSet<String>)>,
 }
 
 impl CoverageParser {
     /// A parser with nothing in flight.
     pub fn new() -> Self {
-        CoverageParser { handle: None }
+        CoverageParser {
+            handle: None,
+            ready: None,
+        }
+    }
+
+    /// Hand over a coverage delta already extracted in host RAM (zero-copy
+    /// resident mode), bypassing background `llvm-profdata` parsing.
+    pub fn submit_ready(&mut self, delta: ramcov::RamCovDelta) {
+        self.handle = None;
+        self.ready = Some((
+            delta.functions,
+            delta.features,
+            delta.matching_names,
+            delta.feature_ids,
+        ));
     }
 
     /// Start parsing a blob in the background.
@@ -2249,6 +2645,7 @@ impl CoverageParser {
         // Drop the in-flight parse without joining it: the thread owns
         // its own copy of the blob path and finishes on its own.
         self.handle = None;
+        self.ready = None;
         let llvm_profdata = llvm_profdata.to_path_buf();
         let ld_path = ld_path.to_path_buf();
         let blob_path = blob.to_path_buf();
@@ -2263,6 +2660,9 @@ impl CoverageParser {
     ///
     /// Returns `None` when there was nothing in flight.
     pub fn take(&mut self) -> Option<(HashSet<u64>, HashSet<u64>, usize, HashSet<String>)> {
+        if let Some(r) = self.ready.take() {
+            return Some(r);
+        }
         let h = self.handle.take()?;
         let r = h.join().unwrap_or_default();
         Some(r)
@@ -2306,6 +2706,12 @@ struct PendingRound {
     parent_from_shared: bool,
     /// The last mutation class that changed this round's program, for the tuner.
     mut_class: Option<mutator::MutClass>,
+    /// Whether the guest died or the oracle emitted an L1 crash on this round.
+    crashed: bool,
+    /// Whether that crash signature was brand-new across the whole campaign.
+    crash_novel: bool,
+    /// On-disk ext2 metadata regions touched when deriving this round's image.
+    touched_regions: Vec<ext2::Ext2Region>,
 }
 
 /// Settle one round: apply its coverage and decide whether to keep it.
@@ -2384,6 +2790,10 @@ fn settle_round(
     diversity_percent: u64,
     diversity_counter: &mut u64,
     yield_stats: &mut YieldStats,
+    fixtures: &mut Vec<std::path::PathBuf>,
+    pool_feats: &mut Vec<HashSet<u64>>,
+    feature_hits: &mut HashMap<u64, u32>,
+    region_bandit: &mut ext2::RegionBandit,
 ) {
     let Some(p) = pending.take() else {
         return;
@@ -2397,6 +2807,36 @@ fn settle_round(
     };
     if total > 0 {
         *fs_total = total;
+    }
+    // Never feed crashing inputs back into the mutation queue or shared
+    // corpus: an image that crashes immediately on mount would otherwise be
+    // re-selected as a parent and burn future boots on the exact same panic.
+    // Instead, update the ext2 region bandit so repeated-crash regions decay
+    // and enter cooldown while novel-crash regions are rewarded.
+    if p.crashed {
+        for &reg in &p.touched_regions {
+            if p.crash_novel {
+                region_bandit.reward_novel_crash(reg);
+            } else {
+                region_bandit.penalize_repeated_crash(reg);
+            }
+        }
+        eprintln!(
+            "[afl] it{} parent=pool[{}] on {} steps={} img={} CRASH({}) kept=false",
+            p.index,
+            p.parent_idx,
+            p.parent_image,
+            p.nsteps,
+            p.fixture,
+            if p.crash_novel { "novel" } else { "repeat" },
+        );
+        if let Some(path) = p.derived {
+            let _ = std::fs::remove_file(&path);
+            if fixtures.last() == Some(&path) {
+                fixtures.pop();
+            }
+        }
+        return;
     }
     // Novelty is counted in features (bucketed counters), not in
     // functions: a branch taken for the first time inside a function the
@@ -2456,6 +2896,11 @@ fn settle_round(
     if let Some(class) = p.mut_class {
         tuner.note_result(class, worker_new > 0);
     }
+    if worker_new > 0 {
+        for &reg in &p.touched_regions {
+            region_bandit.reward_coverage(reg);
+        }
+    }
     // The keep rule is the worker's own novelty, so a worker keeps what it
     // found even when another worker got there first -- otherwise it would
     // have nothing to mutate and nothing to publish, and the shared corpus
@@ -2508,7 +2953,10 @@ fn settle_round(
         // draw, before the dedup check), so the pool entry, the queue file
         // and the shared-corpus publish all name the same pair.
         pool.push(p.input.clone());
-        // A kept input goes into the corpus queue with the feature set it
+        for &f in &feats {
+            *feature_hits.entry(f).or_insert(0) += 1;
+        }
+        pool_feats.push(feats.clone());
         // reached, so `tools/cmin.py` can distil the queue.
         write_queue_entry(queue_dir, &format!("{tag}-{}", p.index), &p.input, &ids);
         // Publish it to the other workers. A mutation this worker found
@@ -2524,6 +2972,15 @@ fn settle_round(
                 if sc.publish(&p.input, &feats) {
                     *shared_published += 1;
                 }
+            }
+        }
+    } else if p.novel == 0 {
+        // Drop unkept derived images immediately so high-throughput online
+        // image mutation does not accumulate gigabytes of dead 8 MiB files.
+        if let Some(path) = p.derived {
+            let _ = std::fs::remove_file(&path);
+            if fixtures.last() == Some(&path) {
+                fixtures.pop();
             }
         }
     }
@@ -3064,6 +3521,51 @@ mod tests {
         assert_eq!(written, 1, "the file on disk grew with rounds: {text}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_rng_seed_preserves_worker0_and_diversifies_peers() {
+        assert_eq!(worker_rng_seed(42, 0), 42);
+        let mut seen = HashSet::new();
+        for id in 0..16 {
+            assert!(seen.insert(worker_rng_seed(0, id)));
+        }
+    }
+
+    #[test]
+    fn pick_parent_prefers_rare_feature_entries() {
+        let mut pool = Vec::new();
+        let mut pool_feats = Vec::new();
+        let mut hits = HashMap::new();
+        hits.insert(1, 500);
+        hits.insert(2, 500);
+        hits.insert(3, 500);
+        hits.insert(99, 1);
+        for _ in 0..7 {
+            pool.push(SysInput::new(prog::Prog::default()));
+            pool_feats.push([1u64, 2, 3].into_iter().collect::<HashSet<_>>());
+        }
+        pool.push(SysInput::new(prog::Prog::default()));
+        pool_feats.push([99u64].into_iter().collect::<HashSet<_>>());
+        let rare_idx = 7;
+        assert!(
+            parent_rarity_score(Some(&pool_feats[rare_idx]), 1, &hits, None)
+                > parent_rarity_score(Some(&pool_feats[0]), 1, &hits, None)
+        );
+        let mut cursor = 0;
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut picked_rare = 0usize;
+        for _ in 0..200 {
+            let (idx, _) = pick_parent(&pool, &pool_feats, &mut cursor, &hits, None, &mut rng);
+            if idx == rare_idx {
+                picked_rare += 1;
+            }
+        }
+        // Uniform/round-robin over 8 entries would pick rare_idx ~25/200 times.
+        assert!(
+            picked_rare > 55,
+            "expected rare parent to be favored over uniform 25/200 (got {picked_rare}/200)"
+        );
     }
 }
 

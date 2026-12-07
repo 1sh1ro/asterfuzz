@@ -23,6 +23,7 @@ call runs with strict_image=False -- L1 and the kernel-view preservation
 check still fire, the per-op errno matrix does not.
 """
 import json
+import os
 import pathlib
 import sys
 
@@ -57,106 +58,90 @@ def envelope(findings, oracles=None):
             "oracles": list(oracles or [])}
 
 
-def main(argv):
-    if len(argv) not in (3, 4, 5, 6, 7, 8, 9, 10, 11):
-        sys.stderr.write(
-            "usage: oracle_bridge.py <prog> <console> [timed_out] [dur]"
-            " [image] [dirty] [post_image] [lkl_trace] [fs] [fs_tree]\n")
-        return 2
+def _load_image_and_tree(path_str, need_ext2_tree, image_cache):
+    """Read raw image bytes (and optionally parse ext2 Tree) with mtime caching."""
+    if image_cache is None:
+        raw = open(path_str, "rb").read()
+        tree = M.tree_from_image(raw) if need_ext2_tree else None
+        return raw, tree
+    st = os.stat(path_str)
+    key = (path_str, st.st_mtime_ns, st.st_size, need_ext2_tree)
+    hit = image_cache.get(key)
+    if hit is not None:
+        raw, cached_tree = hit
+        return raw, (cached_tree.copy() if cached_tree is not None else None)
+    if len(image_cache) >= 32:
+        image_cache.clear()
+    raw = open(path_str, "rb").read()
+    cached_tree = M.tree_from_image(raw) if need_ext2_tree else None
+    image_cache[key] = (raw, cached_tree)
+    return raw, (cached_tree.copy() if cached_tree is not None else None)
 
-    timed_out = len(argv) >= 4 and argv[3] == "1"
-    dur = float(argv[4]) if len(argv) >= 5 and argv[4] not in ("", "-") else None
-    image = None
-    image_named = False
-    if len(argv) >= 6 and argv[5] not in ("", "-"):
-        image_named = True
-        try:
-            image = open(argv[5], "rb").read()
-        except OSError as e:
-            sys.stderr.write("unreadable image %s: %s\n" % (argv[5], e))
-    dirty = len(argv) >= 7 and argv[6] == "1"
-    post_image = None
-    if len(argv) >= 8 and argv[7] not in ("", "-"):
-        try:
-            post_image = open(argv[7], "rb").read()
-        except OSError as e:
-            sys.stderr.write("unreadable post image %s: %s\n" % (argv[7], e))
-    lkl_trace = None
-    if len(argv) >= 9 and argv[8] not in ("", "-"):
-        try:
-            lkl_trace = json.loads(open(argv[8], "r").read())
-        except (OSError, ValueError) as e:
-            sys.stderr.write("unreadable lkl trace %s: %s\n" % (argv[8], e))
-    # argv[9]: the filesystem under test (engine -fs). Older callers that
-    # stop at argv[8] get the ext2 default, which is what every pre-multi-fs
-    # run tested.
-    fs = argv[9] if len(argv) >= 10 else "ext2"
+
+def evaluate_round(
+    prog_path,
+    console_path,
+    timed_out=False,
+    dur=None,
+    image_path=None,
+    dirty=False,
+    post_image_path=None,
+    lkl_trace_path=None,
+    fs="ext2",
+    fs_tree=None,
+    *,
+    image_cache=None,
+):
     if fs not in ("ext2", "exfat", "ramfs"):
-        sys.stderr.write("unknown fs %r\n" % fs)
-        return 2
-    # argv[10]: the tree the engine's reader saw in this round's image, as
-    # JSON. Only filesystems whose reader lives in Rust send one; ext2 is
-    # parsed here.
-    fs_tree = argv[10] if len(argv) >= 11 and argv[10] not in ("", "-") else None
-    blob = open(argv[1], "rb").read()
-    console = open(argv[2], "r", errors="replace").read()
+        raise ValueError("unknown fs %r" % fs)
+
+    image = None
+    seed = None
+    image_named = bool(image_path)
+    if image_named:
+        try:
+            image, seed = _load_image_and_tree(
+                image_path, fs == "ext2", image_cache
+            )
+        except OSError as e:
+            sys.stderr.write("unreadable image %s: %s\n" % (image_path, e))
+    post_image = None
+    if post_image_path:
+        try:
+            post_image = open(post_image_path, "rb").read()
+        except OSError as e:
+            sys.stderr.write("unreadable post image %s: %s\n" % (post_image_path, e))
+    lkl_trace = None
+    if lkl_trace_path:
+        try:
+            lkl_trace = json.loads(open(lkl_trace_path, "r").read())
+        except (OSError, ValueError) as e:
+            sys.stderr.write("unreadable lkl trace %s: %s\n" % (lkl_trace_path, e))
+
+    blob = open(prog_path, "rb").read()
+    console = open(console_path, "r", errors="replace").read()
 
     try:
         prog = P.deserialize(blob)
     except Exception as e:                       # noqa: BLE001
         # An unparseable program is not a kernel finding, it is a dead input.
         sys.stderr.write("unparseable program: %s\n" % e)
-        return 0
+        return None
 
-    # Judge against the bytes the guest actually mounted. A dirty image still
-    # gets a model tree -- parser declines are a model limitation, not a
-    # crash -- but the errno matrix is skipped for that round.
-    # The image the guest actually ran against. When the engine named one
-    # and it could not be read, there is no image to reason about: the
-    # fallback below would be the *seed*, which is a different filesystem,
-    # and the model's expectations would be about a tree the guest never
-    # mounted. So an unreadable named image disables the strict comparison
-    # instead of substituting another one.
-    #
-    # The fallback is a development-host convenience, not a requirement: on a
-    # machine without that seed (CI, a fresh checkout) there is no tree to
-    # replay against, and `check` already treats `model_replay=None` as "the
-    # model-derived comparisons are off for this round". Crashing here failed
-    # the whole bridge call, and the engine records that as a bridge failure
-    # rather than as a round judged without the model.
-    #
-    # Per -fs, where the tree comes from. ext2 is parsed here (`ext2fmt` is
-    # the repository's ext2 reader); exFAT's reader is the engine's, so the
-    # tree arrives as JSON and is built from that -- one parser per format,
-    # and the model sees exactly what the guest mounted. ramfs mounts empty
-    # by definition, so there is no image and no pre/post state to compare.
-    seed = None
     strict = (image is not None) and not dirty
     if fs == "ext2":
-        if image is not None:
-            seed = M.tree_from_image(image)
-        elif not image_named and config.SEED_IMAGE.is_file():
-            seed = M.tree_from_image(config.SEED_IMAGE.read_bytes())
+        if image is None and not image_named and config.SEED_IMAGE.is_file():
+            _, seed = _load_image_and_tree(
+                str(config.SEED_IMAGE), True, image_cache
+            )
     elif fs == "exfat":
         if fs_tree is not None:
             seed = M.tree_from_engine_json(fs_tree, str.upper)
     else:  # ramfs
-        # ramfs mounts empty and supports the full POSIX surface (measured:
-        # mkdir/open/symlink/setxattr/getxattr all succeed, a cross-user
-        # unlink is EACCES). Its model is an empty tree with ext2's
-        # capabilities: the program builds the filesystem as it goes, and L2
-        # judges every call against what the earlier calls created.
         seed = M.Tree()
         image = None
         post_image = None
-        # `strict_image` asks whether the model's starting tree is exactly
-        # what the guest mounted. For ramfs that is trivially true -- both
-        # are empty -- so the errno matrix is sound without an image.
         strict = not dirty
-    # The mount gate applies to every filesystem whose model assumes a mount
-    # happened: a failed first mount means every later call runs against
-    # nothing. exFAT's `flags` can carry MS_REMOUNT (EINVAL) and a corrupted
-    # volume can answer anything; ramfs refuses a bad flag word too.
     if fs in ("exfat", "ramfs"):
         mounted = True
         ops = prog.syscalls
@@ -166,14 +151,7 @@ def main(argv):
             mounted = first is not None and first["ret"] == 0
         if not mounted:
             seed = None
-        # No tree (or no mount) means no model for this round, which `check`
-        # already handles (model_replay=None); the strict comparison needs
-        # one, so it stays off in that case.
         strict = strict and seed is not None
-    # What the filesystem can represent. The handlers encode POSIX-on-ext2;
-    # on exFAT a symlink, a FIFO or an xattr is refused by the guest, and a
-    # model that assumed otherwise would read every such program as a
-    # divergence. `caps` is the driver's declaration, not a guess.
     caps = None
     if fs == "exfat":
         from oracle import caps as C
@@ -185,22 +163,8 @@ def main(argv):
 
     out = OR.check(
         console,
-        # `check` takes the whole program and pulls `.syscalls` off it itself
-        # (it reuses `prog` later to recompute what the model expected), so
-        # passing the list here fails with `'list' object has no attribute
-        # 'syscalls'`.
         prog,
         replay,
-        # The engine re-stages the pristine seed image before every clean
-        # round, so L2 and the model-derived half of L3 are sound there; on
-        # a dirty fixture they are not, and the Python run makes the same
-        # call (strict_image = not dirty).
-        #
-        # An image the engine named but that could not be read is a third
-        # case: there is no image to reason about, so the strict comparison
-        # is off. The seed fallback below parses a *different* filesystem,
-        # and judging the round against it would be judging it against a
-        # tree the guest never mounted.
         strict_image=strict,
         dur=dur,
         timeout_s=config.BOOT_TIMEOUT_S,
@@ -209,7 +173,83 @@ def main(argv):
         post_image=post_image,
         lkl_trace=lkl_trace,
     )
-    print(json.dumps(envelope(out.get("findings", []), out.get("oracles", []))))
+    return envelope(out.get("findings", []), out.get("oracles", []))
+
+
+def run_daemon():
+    """Persistent NDJSON bridge: one JSON request per stdin line, one envelope
+    JSON line on stdout. Keeps Python imports and parsed base ext2 trees warm
+    across rounds."""
+    image_cache = {}
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            env = evaluate_round(
+                prog_path=req["prog"],
+                console_path=req["console"],
+                timed_out=bool(req.get("timed_out", False)),
+                dur=req.get("dur"),
+                image_path=req.get("image") or None,
+                dirty=bool(req.get("dirty", False)),
+                post_image_path=req.get("post_image") or None,
+                lkl_trace_path=req.get("lkl_trace") or None,
+                fs=req.get("fs", "ext2"),
+                fs_tree=req.get("fs_tree") or None,
+                image_cache=image_cache,
+            )
+            if env is None:
+                env = envelope([], [])
+            sys.stdout.write(json.dumps(env, separators=(",", ":")) + "\n")
+            sys.stdout.flush()
+        except Exception as e:                   # noqa: BLE001
+            sys.stdout.write(
+                json.dumps({"version": BRIDGE_SCHEMA, "error": str(e)},
+                           separators=(",", ":")) + "\n"
+            )
+            sys.stdout.flush()
+    return 0
+
+
+def main(argv):
+    if len(argv) == 2 and argv[1] == "--daemon":
+        return run_daemon()
+    if len(argv) not in (3, 4, 5, 6, 7, 8, 9, 10, 11):
+        sys.stderr.write(
+            "usage: oracle_bridge.py <prog> <console> [timed_out] [dur]"
+            " [image] [dirty] [post_image] [lkl_trace] [fs] [fs_tree]\n"
+            "       oracle_bridge.py --daemon\n")
+        return 2
+
+    timed_out = len(argv) >= 4 and argv[3] == "1"
+    dur = float(argv[4]) if len(argv) >= 5 and argv[4] not in ("", "-") else None
+    image_path = argv[5] if len(argv) >= 6 and argv[5] not in ("", "-") else None
+    dirty = len(argv) >= 7 and argv[6] == "1"
+    post_image_path = argv[7] if len(argv) >= 8 and argv[7] not in ("", "-") else None
+    lkl_trace_path = argv[8] if len(argv) >= 9 and argv[8] not in ("", "-") else None
+    fs = argv[9] if len(argv) >= 10 else "ext2"
+    if fs not in ("ext2", "exfat", "ramfs"):
+        sys.stderr.write("unknown fs %r\n" % fs)
+        return 2
+    fs_tree = argv[10] if len(argv) >= 11 and argv[10] not in ("", "-") else None
+
+    env = evaluate_round(
+        prog_path=argv[1],
+        console_path=argv[2],
+        timed_out=timed_out,
+        dur=dur,
+        image_path=image_path,
+        dirty=dirty,
+        post_image_path=post_image_path,
+        lkl_trace_path=lkl_trace_path,
+        fs=fs,
+        fs_tree=fs_tree,
+    )
+    if env is None:
+        return 0
+    print(json.dumps(env))
     return 0
 
 

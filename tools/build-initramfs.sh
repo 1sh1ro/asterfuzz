@@ -14,10 +14,27 @@
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FS="${2:-ext2}"
+MODE="${3:-oneshot}"
+case "$MODE" in
+  oneshot|resident) ;;
+  *) echo "usage: build-initramfs.sh [OUT] [ext2|exfat|ramfs] [oneshot|resident]" >&2; exit 2 ;;
+esac
 case "$FS" in
-  ext2|exfat) OUT="${1:-$ROOT/engine/target/initramfs-$FS.cpio.gz}" ;;
-  ramfs)      OUT="${1:-$ROOT/engine/target/initramfs-ramfs.cpio.gz}" ;;
-  *) echo "usage: build-initramfs.sh [OUT] [ext2|exfat|ramfs]" >&2; exit 2 ;;
+  ext2|exfat)
+    if [ "$MODE" = resident ]; then
+      OUT="${1:-$ROOT/engine/target/initramfs-$FS-resident.cpio.gz}"
+    else
+      OUT="${1:-$ROOT/engine/target/initramfs-$FS.cpio.gz}"
+    fi
+    ;;
+  ramfs)
+    if [ "$MODE" = resident ]; then
+      OUT="${1:-$ROOT/engine/target/initramfs-ramfs-resident.cpio.gz}"
+    else
+      OUT="${1:-$ROOT/engine/target/initramfs-ramfs.cpio.gz}"
+    fi
+    ;;
+  *) echo "usage: build-initramfs.sh [OUT] [ext2|exfat|ramfs] [oneshot|resident]" >&2; exit 2 ;;
 esac
 mkdir -p "$(dirname "$OUT")" && OUT="$(cd "$(dirname "$OUT")" && pwd)/$(basename "$OUT")"
 WORK="$(mktemp -d /tmp/af-initramfs.XXXXXX)"
@@ -47,7 +64,16 @@ for i in \$(/bin/busybox seq 1 50); do [ -e /dev/vdb ] && break; /bin/busybox sl
 [ -e /dev/vdb ] || echo "[X0] WARN: /dev/vdb still absent"
 EOF
 
-if [ "$FS" = ramfs ]; then
+if [ "$MODE" = resident ]; then
+cat >> "$WORK/root/init" <<EOF
+
+# Resident supervisor mode: keep one VM alive across rounds and accept
+# RUN commands over /dev/hvc0 (virtio-console).
+for i in \$(/bin/busybox seq 1 50); do [ -e /dev/hvc0 ] && break; /bin/busybox sleep 0.1; done
+[ -e /dev/hvc0 ] || echo "[X0] WARN: /dev/hvc0 still absent"
+exec /bin/sysexec --resident $FS /dev/hvc0
+EOF
+elif [ "$FS" = ramfs ]; then
 cat >> "$WORK/root/init" <<'EOF'
 
 # ramfs is a memory filesystem: there is no seed image to read a before-state

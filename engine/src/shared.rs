@@ -113,6 +113,9 @@ pub struct SharedCorpus {
     /// worker holds it. The map is what lets a worker tell "nobody has this
     /// one" from "worker 2 is running this one right now".
     claims: HashMap<u64, String>,
+    /// In-memory cache of immutable `<key>.feats` files parsed by `take_rarest`,
+    /// avoiding re-reading hundreds of megabytes from disk every 5 rounds.
+    feats_cache: HashMap<u64, HashSet<u64>>,
 }
 
 /// What the run measured about the shared corpus.
@@ -173,6 +176,7 @@ impl SharedCorpus {
             retaken_count: 0,
             contended_count: 0,
             claims: HashMap::new(),
+            feats_cache: HashMap::new(),
         })
     }
 
@@ -364,31 +368,55 @@ impl SharedCorpus {
         // share of the input's features that only one worker has reached:
         // the rarer the code it reached, the more it is worth another
         // worker's boot. Ties go to the oldest, which is the queue walk.
-        let mut best: Option<(f64, SystemTime, PathBuf, HashSet<u64>)> = None;
-        for (mtime, path) in entries {
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let feats = read_features(&self.dir.join(format!("{stem}.feats")));
-            let score = match counts {
-                Some(c) => rarity_score(&feats, c),
-                None => 0.0,
-            };
-            let better = match &best {
-                None => true,
-                Some((bs, bm, _, _)) => score > *bs || (score == *bs && mtime < *bm),
-            };
-            if better {
-                best = Some((score, mtime, path, feats));
+        const MAX_FEATS_CACHE: usize = 8192;
+        let mut best: Option<(f64, SystemTime, PathBuf, u64)> = None;
+        if counts.is_none() {
+            // Without a feature histogram all scores tie at 0.0, so the oldest
+            // entry wins directly without reading every sidecar on disk.
+            for (mtime, path) in entries {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let Ok(key) = u64::from_str_radix(stem, 16) else {
+                    continue;
+                };
+                best = Some((0.0, mtime, path, key));
+                break;
+            }
+        } else {
+            let c = counts.unwrap();
+            for (mtime, path) in entries {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let Ok(key) = u64::from_str_radix(stem, 16) else {
+                    continue;
+                };
+                if !self.feats_cache.contains_key(&key) {
+                    if self.feats_cache.len() >= MAX_FEATS_CACHE {
+                        self.feats_cache.clear();
+                    }
+                    let parsed = read_features(&self.dir.join(format!("{stem}.feats")));
+                    self.feats_cache.insert(key, parsed);
+                }
+                let score = rarity_score(&self.feats_cache[&key], c);
+                let better = match &best {
+                    None => true,
+                    Some((bs, bm, _, _)) => score > *bs || (score == *bs && mtime < *bm),
+                };
+                if better {
+                    best = Some((score, mtime, path, key));
+                }
             }
         }
-        let (_score, _mtime, path, feats) = best?;
+        let (_score, _mtime, path, key) = best?;
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             return None;
         };
-        let Ok(key) = u64::from_str_radix(stem, 16) else {
-            return None;
-        };
+        let feats = self
+            .feats_cache
+            .remove(&key)
+            .unwrap_or_else(|| read_features(&self.dir.join(format!("{stem}.feats"))));
         // Is another worker running this input right now? The check is made
         // before the claim, so the worker's own claim is never counted
         // against it.
@@ -578,6 +606,8 @@ pub struct SharedFeatures {
     /// The other workers' features, and the modification time each shard
     /// was read at. A shard whose time has not moved is not re-read.
     others: HashMap<PathBuf, (HashSet<u64>, SystemTime)>,
+    /// Cached union of `others` rebuilt only when a peer shard actually changed.
+    others_union: HashSet<u64>,
     /// How many workers have reached each feature.
     ///
     /// The count is what makes the map useful for *scheduling* rather than
@@ -613,12 +643,17 @@ impl SharedFeatures {
         let _ = std::fs::create_dir_all(dir);
         let own_path = dir.join(format!("features.{tag}"));
         let mine = read_features(&own_path);
+        let mut counts = HashMap::with_capacity(mine.len());
+        for f in &mine {
+            *counts.entry(*f).or_insert(0) += 1;
+        }
         SharedFeatures {
             dir: dir.to_path_buf(),
             own_path,
             mine,
             others: HashMap::new(),
-            counts: HashMap::new(),
+            others_union: HashSet::new(),
+            counts,
         }
     }
 
@@ -629,7 +664,11 @@ impl SharedFeatures {
     /// first round of every worker would be told it discovered all of it,
     /// and the input that carried it would be kept once per worker.
     pub fn seed(&mut self, feats: &HashSet<u64>) {
-        self.mine.extend(feats.iter().copied());
+        for &f in feats {
+            if self.mine.insert(f) {
+                *self.counts.entry(f).or_insert(0) += 1;
+            }
+        }
     }
 
     /// The features every worker has seen, this one included.
@@ -650,25 +689,15 @@ impl SharedFeatures {
     /// not kept a second time.
     pub fn insert_all(&mut self, feats: &HashSet<u64>) -> usize {
         self.refresh();
-        // The union of the other workers' features, built once. Asking each
-        // feature whether it is in every shard in turn would be O(features
-        // x shards) per round, and the round carries tens of thousands of
-        // features.
-        let others: HashSet<u64> = self
-            .others
-            .values()
-            .flat_map(|(s, _)| s.iter().copied())
-            .collect();
         let mut gained = 0;
-        for f in feats {
-            if !self.mine.contains(f) && !others.contains(f) {
-                gained += 1;
+        for &f in feats {
+            if self.mine.insert(f) {
+                if !self.others_union.contains(&f) {
+                    gained += 1;
+                }
+                *self.counts.entry(f).or_insert(0) += 1;
             }
         }
-        // The worker's own map absorbs everything it saw, whether or not the
-        // feature was new: a feature is never novel twice to the same
-        // worker.
-        self.mine.extend(feats.iter().copied());
         gained
     }
 
@@ -736,14 +765,17 @@ impl SharedFeatures {
     /// the rebuild is a pass over a set the map already holds.
     fn rebuild_counts(&mut self) {
         let mut counts: HashMap<u64, u32> = HashMap::new();
-        for f in self.mine.iter() {
-            *counts.entry(*f).or_insert(0) += 1;
+        let mut others_union: HashSet<u64> = HashSet::new();
+        for &f in self.mine.iter() {
+            *counts.entry(f).or_insert(0) += 1;
         }
         for (set, _) in self.others.values() {
-            for f in set.iter() {
-                *counts.entry(*f).or_insert(0) += 1;
+            for &f in set.iter() {
+                others_union.insert(f);
+                *counts.entry(f).or_insert(0) += 1;
             }
         }
+        self.others_union = others_union;
         self.counts = counts;
     }
 
@@ -757,6 +789,79 @@ impl SharedFeatures {
         self.refresh();
         &self.counts
     }
+}
+
+/// Campaign-wide crash signature registry shared across workers via atomic
+/// file creation (`O_CREAT | O_EXCL`) under `<shared_dir>/crashes/`.
+///
+/// Exactly one worker across the entire campaign observes `true` for a given
+/// crash signature; every subsequent hit on any worker observes `false` so it
+/// avoids saving duplicate crash reproducers and immediately penalizes the
+/// mutation region that produced the repeat crash.
+pub struct SharedCrashes {
+    dir: PathBuf,
+    seen: HashSet<String>,
+}
+
+impl SharedCrashes {
+    pub fn open(shared_dir: &Path) -> Self {
+        let dir = shared_dir.join("crashes");
+        let _ = std::fs::create_dir_all(&dir);
+        let mut seen = HashSet::new();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("sig") {
+                    if let Ok(sig) = std::fs::read_to_string(&p) {
+                        let sig = sig.trim();
+                        if !sig.is_empty() {
+                            seen.insert(sig.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        SharedCrashes { dir, seen }
+    }
+
+    /// Atomically register `sig`. Returns `true` iff this call is the first
+    /// across the whole campaign to record `sig`.
+    pub fn record_and_check_novel(&mut self, sig: &str) -> bool {
+        if self.seen.contains(sig) {
+            return false;
+        }
+        let h = fnv1a_str(sig);
+        let path = self.dir.join(format!("{h:016x}.sig"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                let _ = f.write_all(sig.as_bytes());
+                self.seen.insert(sig.to_string());
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.seen.insert(sig.to_string());
+                false
+            }
+            Err(_) => {
+                self.seen.insert(sig.to_string());
+                true
+            }
+        }
+    }
+}
+
+fn fnv1a_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 /// Read a feature shard. A missing or unreadable file is an empty set.
@@ -1235,5 +1340,19 @@ mod tests {
         assert_eq!(taken, 16);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&img_dir);
+    }
+
+    #[test]
+    fn shared_crashes_deduplicates_atomically_across_workers() {
+        let dir = tmpdir("crashes");
+        let mut w0 = SharedCrashes::open(&dir);
+        let mut w1 = SharedCrashes::open(&dir);
+        assert!(w0.record_and_check_novel("crash:fs.rs:unwrap-none:Error:ESTALE"));
+        assert!(!w0.record_and_check_novel("crash:fs.rs:unwrap-none:Error:ESTALE"));
+        assert!(!w1.record_and_check_novel("crash:fs.rs:unwrap-none:Error:ESTALE"));
+        assert!(w1.record_and_check_novel("crash:fs.rs:unwrap-none:Error:EIO"));
+        let mut w2 = SharedCrashes::open(&dir);
+        assert!(!w2.record_and_check_novel("crash:fs.rs:unwrap-none:Error:EIO"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

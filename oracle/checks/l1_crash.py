@@ -62,6 +62,7 @@ PANIC_KINDS = (
 _UNWRAP_ERROR = re.compile(
     r"(?:unwrap|expect)\(\)[^\n]*?value:\s*(?P<err>[A-Z][A-Za-z0-9]*)"
 )
+_ERROR_ERRNO = re.compile(r"\berrno:\s*(?P<errno>[A-Z][A-Za-z0-9_]*)")
 
 
 def panic_kind(message: str) -> str:
@@ -80,7 +81,12 @@ def panic_kind(message: str) -> str:
     if kind in ("unwrap-none", "expect-none"):
         err = _UNWRAP_ERROR.search(message)
         if err:
-            kind = "%s:%s" % (kind, err.group("err"))
+            err_name = err.group("err")
+            if err_name == "Error":
+                em = _ERROR_ERRNO.search(message, err.end())
+                if em:
+                    err_name = f"Error:{em.group('errno')}"
+            kind = "%s:%s" % (kind, err_name)
     return kind
 
 # The allocator emits this diagnostic immediately before aborting. It is the

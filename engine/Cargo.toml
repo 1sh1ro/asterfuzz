@@ -26,6 +26,9 @@ serde_json = "1"
 # SIGINT handling for a run with no time budget (`src/stop.rs`). Only the
 # `signal`/`raise` calls are used. Already in the dependency tree.
 libc = "0.2"
+# Decompressing LLVM __llvm_prf_names directly from the kernel ELF for zero-copy
+# live RAM coverage (`src/ramcov.rs`). Already in the dependency tree.
+miniz_oxide = "0.9"
 
 [profile.release]
 opt-level = 1

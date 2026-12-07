@@ -127,3 +127,21 @@ def test_program_hash_distinguishes_argument_values():
     p2.syscalls = [Syscall(257, "openat", [Arg(value=1), Arg(value=3)])]
     assert Corpus._hash(p1) != Corpus._hash(p2)
     assert Corpus._hash(p1) == Corpus._hash(p1.clone())
+
+
+def test_panic_signature_distinguishes_asterinas_error_errno():
+    p_estale = (
+        "ERROR: Uncaught panic:\n"
+        "\tcalled `Result::unwrap()` on an `Err` value: Error { errno: ESTALE, location: Location { file: \"inode/mod.rs\", line: 295 } }\n"
+        "\tat /root/asterinas/kernel/core/src/fs/fs_impls/ext2/impl_for_vfs/fs.rs:36\n"
+    )
+    p_eio = (
+        "ERROR: Uncaught panic:\n"
+        "\tcalled `Result::unwrap()` on an `Err` value: Error { errno: EIO, location: Location { file: \"inode/mod.rs\", line: 321 } }\n"
+        "\tat /root/asterinas/kernel/core/src/fs/fs_impls/ext2/impl_for_vfs/fs.rs:36\n"
+    )
+    k1, _ = panic_signature(p_estale, "Uncaught panic")
+    k2, _ = panic_signature(p_eio, "Uncaught panic")
+    assert k1 == "crash:kernel/core/src/fs/fs_impls/ext2/impl_for_vfs/fs.rs:unwrap-none:Error:ESTALE"
+    assert k2 == "crash:kernel/core/src/fs/fs_impls/ext2/impl_for_vfs/fs.rs:unwrap-none:Error:EIO"
+    assert k1 != k2

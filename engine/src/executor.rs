@@ -165,6 +165,9 @@ pub struct RunResult {
     /// guest gone. The oracle wants to tell them apart -- a hang is an
     /// L1 finding, a panic is an L0 one -- and so does the log.
     pub dead: bool,
+    /// Zero-copy direct-RAM coverage delta captured by `ResidentExec` when
+    /// running in `-resident` mode with `-coverage` enabled.
+    pub ram_cov: Option<crate::ramcov::RamCovDelta>,
 }
 
 pub struct QemuExec {
@@ -204,7 +207,7 @@ pub struct QemuExec {
 }
 
 impl QemuExec {
-    pub(crate) fn new(mut cfg: QemuCfg, profdata: &Path) -> Self {
+    pub(crate) fn new(mut cfg: QemuCfg, profdata: &Path, require_profdata: bool) -> Self {
         // QEMU's `-kernel` refuses an ELF64 on x86: its multiboot loader
         // checks `e_machine` and stops at EM_X86_64. The Asterinas kernel is
         // built as ELF64. osdk's own direct-boot path rewrites that one field
@@ -236,7 +239,7 @@ impl QemuExec {
                     "[afl] WARNING: -accel kvm requires /dev/kvm. Use -accel tcg on this host."
                 );
             }
-            if !profdata.is_file() {
+            if require_profdata && !profdata.is_file() {
                 eprintln!(
                     "[afl] FATAL: -coverage requires llvm-profdata at {}. Use -toolchain DIR to select its toolchain.",
                     profdata.display()
@@ -463,6 +466,7 @@ impl QemuExec {
             timed_out,
             dur,
             dead,
+            ram_cov: None,
         })
     }
 
@@ -533,6 +537,7 @@ impl QemuExec {
             timed_out: r.timed_out,
             dur: r.dur,
             dead: r.dead,
+            ram_cov: None,
         })
     }
 
@@ -994,7 +999,7 @@ mod tests {
         let dir = std::env::temp_dir();
         let (kernel, initrd) = fake_boot_files(&dir);
         let cfg = QemuCfg::for_run(&dir, &dir, kernel, initrd, None, "ext2", "kvm", None);
-        let exec = QemuExec::new(cfg, Path::new("unused"));
+        let exec = QemuExec::new(cfg, Path::new("unused"), true);
         assert_eq!(exec.guest_deaths, 0);
         assert_eq!(exec.guest_recoveries, 0);
     }
@@ -1041,7 +1046,7 @@ mod tests {
         let (kernel, initrd) = fake_boot_files(&workdir);
         let cfg = QemuCfg::for_run(&workdir, &workdir, kernel, initrd, Some(seed), "ext2", "kvm", None);
         assert_eq!(cfg.seed_image, seed);
-        let exec = QemuExec::new(cfg, Path::new("unused"));
+        let exec = QemuExec::new(cfg, Path::new("unused"), true);
         let args = exec.qemu_args();
         // The kernel is served from a patched copy in the runtime directory,
         // never from the path the user named.

@@ -75,34 +75,57 @@ static long sc6(long n, long a, long b, long c, long d, long e, long f)
  * marker is written with write(64) too, and the process exits 1 having
  * emitted nothing. Every number in this file is therefore checked at startup
  * by probe_abi() below, which reports a mismatch instead of hiding one. */
-#define NR_read      0
-#define NR_write     1
-#define NR_close     3
-#define NR_lseek     8
-#define NR_mmap      9
-#define NR_getpid    39
-#define NR_fsync     74
-#define NR_ftruncate 77
-#define NR_openat    257
-#define NR_mkdirat   258
-#define NR_unlinkat  263
-#define NR_readlinkat 267
+#define NR_read       0
+#define NR_write      1
+#define NR_close      3
+#define NR_lseek      8
+#define NR_mmap       9
+#define NR_ioctl      16
+#define NR_dup2       33
+#define NR_getpid     39
+#define NR_fork       57
+#define NR_wait4      61
+#define NR_fsync      74
+#define NR_ftruncate  77
+#define NR_chdir      80
+#define NR_sync       162
+#define NR_mount      165
+#define NR_umount2    166
+#define NR_getdents64 217
 #define NR_exit_group 231
-#define AT_FDCWD     (-100)
-#define PROT_RW      0x3
+#define NR_openat     257
+#define NR_mkdirat    258
+#define NR_newfstatat 262
+#define NR_unlinkat   263
+#define NR_readlinkat 267
+#define AT_FDCWD      (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
+#define PROT_RW       0x3
 #define MAP_PRIVATE_ANON 0x22
-#define O_RDONLY     0
+#define O_RDONLY      0
+#define O_RDWR        2
+#define O_DIRECTORY   0x10000
+#define MNT_DETACH    2
+#define TCGETS        0x5401
+#define TCSETS        0x5402
 
 /* ---- console ------------------------------------------------------------ */
-static char obuf[1024];
+static int out_fd = 1;
+static char obuf[4096];
 static int olen;
 
 static void oflush(void)
 {
-	if (olen > 0) {
-		sc6(NR_write, 1, (long)obuf, olen, 0, 0, 0);
-		olen = 0;
+	int off = 0;
+	while (off < olen) {
+		long n = sc6(NR_write, out_fd, (long)(obuf + off), olen - off, 0, 0, 0);
+		if (n == -4) /* EINTR */
+			continue;
+		if (n <= 0)
+			break;
+		off += (int)n;
 	}
+	olen = 0;
 }
 
 static void oput(const char *s)
@@ -645,6 +668,7 @@ static int parse(struct prog *p, const uint8_t *b, uint32_t len)
 /* ---- execute ------------------------------------------------------------ */
 static long read_full(int fd, uint8_t *buf, uint32_t cap);
 static void run_batch(long total, int verbose);
+static int run_resident(const char *fs, const char *chan_path);
 
 /* The vdb image as read off the device. File scope so both main (single /
  * dispatch) and run_batch (TOC walks) see the same bytes. */
@@ -750,6 +774,16 @@ int main(int argc, char **argv)
 {
 	long want = 0, fd, got = 0;
 	int verbose = 0;
+	if (argc >= 3 && argv[1][0] == '-' && argv[1][1] == '-'
+	    && argv[1][2] == 'r' && argv[1][3] == 'e' && argv[1][4] == 's'
+	    && argv[1][5] == 'i' && argv[1][6] == 'd' && argv[1][7] == 'e'
+	    && argv[1][8] == 'n' && argv[1][9] == 't' && argv[1][10] == '\0') {
+		const char *chan = (argc >= 4) ? argv[3] : "/dev/hvc0";
+		int rc = run_resident(argv[2], chan);
+		sc6(NR_exit_group, rc, 0, 0, 0, 0, 0);
+		return rc;
+	}
+
 
 	/* Emitted before anything can fail, so a boot that dies inside the
 	 * program reader still says it got this far. */
@@ -897,4 +931,538 @@ static void run_batch(long total, int verbose)
 	onum((long)n);
 	oput("\n");
 	oflush();
+}
+
+/* ---- resident supervisor mode ------------------------------------------- */
+/* Runs inside a persistent guest VM, reading newline-delimited commands from
+ * `/dev/hvc0` (virtio-console) and emitting each round's exact console stream
+ * (`[LS0_*]`, `[CT0_*]`, `[SX*]`, `[LS_*]`, `[CT_*]`, `[FDONE]`) back over
+ * the same channel, bracketed by `[RES_DONE <id>]`.
+ *
+ * Each test program runs in a fresh `fork()`ed child so leaked descriptors,
+ * changed credentials/cwd/umask, or child crashes cannot contaminate the
+ * supervisor. Directory listing and MD5 checksums are done in-process via raw
+ * `getdents64`/`newfstatat`/`md5_*` instead of spawning busybox `ls`, `find`,
+ * and dozens of `md5sum` processes per round. */
+
+#define RES_FLAG_PRE_SCAN  1
+#define RES_FLAG_POST_SCAN 2
+
+struct kstat {
+	uint64_t st_dev;
+	uint64_t st_ino;
+	uint64_t st_nlink;
+	uint32_t st_mode;
+	uint32_t st_uid;
+	uint32_t st_gid;
+	uint32_t __pad0;
+	uint64_t st_rdev;
+	int64_t  st_size;
+	int64_t  st_blksize;
+	int64_t  st_blocks;
+	uint64_t st_atime;
+	uint64_t st_atime_ns;
+	uint64_t st_mtime;
+	uint64_t st_mtime_ns;
+	uint64_t st_ctime;
+	uint64_t st_ctime_ns;
+	int64_t  __unused[3];
+};
+
+struct kdirent64 {
+	uint64_t d_ino;
+	int64_t  d_off;
+	uint16_t d_reclen;
+	uint8_t  d_type;
+	char     d_name[];
+};
+
+struct ktermios {
+	uint32_t c_iflag;
+	uint32_t c_oflag;
+	uint32_t c_cflag;
+	uint32_t c_lflag;
+	uint8_t  c_line;
+	uint8_t  c_cc[19];
+};
+
+static int streq(const char *a, const char *b)
+{
+	while (*a && *b) {
+		if (*a != *b)
+			return 0;
+		a++;
+		b++;
+	}
+	return *a == *b;
+}
+
+static size_t slen(const char *s)
+{
+	size_t n = 0;
+	while (s[n])
+		n++;
+	return n;
+}
+
+static void oput_char(char c)
+{
+	if (olen >= (int)sizeof(obuf) - 1)
+		oflush();
+	obuf[olen++] = c;
+}
+
+/* Flat path queues for iterative BFS directory scan (zero heap/recursion). */
+#define SCAN_QUEUE_CAP (256 * 1024)
+#define SCAN_MAX_ENTRIES 8192
+static char scan_dir_buf[SCAN_QUEUE_CAP];
+static uint32_t scan_dir_off[SCAN_MAX_ENTRIES];
+static char scan_reg_buf[SCAN_QUEUE_CAP];
+static uint32_t scan_reg_off[SCAN_MAX_ENTRIES];
+static uint8_t scan_dent_buf[8192];
+static uint8_t scan_io_buf[16384];
+static uint64_t scan_seen_dev[SCAN_MAX_ENTRIES];
+static uint64_t scan_seen_ino[SCAN_MAX_ENTRIES];
+
+static int scan_mark_dir_seen(uint64_t dev, uint64_t ino, uint32_t *seen_cnt)
+{
+	uint32_t i;
+	for (i = 0; i < *seen_cnt; i++) {
+		if (scan_seen_ino[i] == ino && scan_seen_dev[i] == dev)
+			return 0;
+	}
+	if (*seen_cnt >= SCAN_MAX_ENTRIES)
+		return 0;
+	scan_seen_dev[*seen_cnt] = dev;
+	scan_seen_ino[*seen_cnt] = ino;
+	(*seen_cnt)++;
+	return 1;
+}
+
+static int queue_push_path(char *buf, uint32_t *offs, uint32_t *count,
+                           uint32_t *used, const char *dir, const char *name)
+{
+	size_t dl = slen(dir);
+	size_t nl = slen(name);
+	int need_slash = (dl > 0 && dir[dl - 1] != '/');
+	size_t total = dl + (size_t)need_slash + nl + 1;
+	size_t i;
+	char *dst;
+
+	if (*count >= SCAN_MAX_ENTRIES || total > SCAN_QUEUE_CAP - *used)
+		return -1;
+	offs[*count] = *used;
+	dst = buf + *used;
+	for (i = 0; i < dl; i++)
+		dst[i] = dir[i];
+	if (need_slash)
+		dst[dl++] = '/';
+	for (i = 0; i < nl; i++)
+		dst[dl + i] = name[i];
+	dst[dl + nl] = '\0';
+	*used += (uint32_t)total;
+	(*count)++;
+	return 0;
+}
+
+static void emit_mode_str(uint32_t mode)
+{
+	uint32_t ft = mode & 0170000U;
+	char t = '-';
+	if      (ft == 0040000U) t = 'd';
+	else if (ft == 0120000U) t = 'l';
+	else if (ft == 0010000U) t = 'p';
+	else if (ft == 0020000U) t = 'c';
+	else if (ft == 0060000U) t = 'b';
+	else if (ft == 0140000U) t = 's';
+	oput_char(t);
+	oput_char((mode & 0400U) ? 'r' : '-');
+	oput_char((mode & 0200U) ? 'w' : '-');
+	if (mode & 04000U)
+		oput_char((mode & 0100U) ? 's' : 'S');
+	else
+		oput_char((mode & 0100U) ? 'x' : '-');
+	oput_char((mode & 0040U) ? 'r' : '-');
+	oput_char((mode & 0020U) ? 'w' : '-');
+	if (mode & 02000U)
+		oput_char((mode & 0010U) ? 's' : 'S');
+	else
+		oput_char((mode & 0010U) ? 'x' : '-');
+	oput_char((mode & 0004U) ? 'r' : '-');
+	oput_char((mode & 0002U) ? 'w' : '-');
+	if (mode & 01000U)
+		oput_char((mode & 0001U) ? 't' : 'T');
+	else
+		oput_char((mode & 0001U) ? 'x' : '-');
+}
+
+static void scan_tree(const char *root,
+                      const char *ls_begin, const char *ls_end,
+                      const char *ct_begin, const char *ct_end)
+{
+	uint32_t d_count = 0, d_used = 0, d_head = 0;
+	uint32_t r_count = 0, r_used = 0, ri;
+	uint32_t seen_cnt = 0;
+	struct kstat rst;
+
+	if (sc6(NR_newfstatat, AT_FDCWD, (long)root, (long)&rst,
+	        AT_SYMLINK_NOFOLLOW, 0, 0) == 0) {
+		scan_mark_dir_seen(rst.st_dev, rst.st_ino, &seen_cnt);
+	}
+
+	/* Push root directory. */
+	size_t rl = slen(root);
+	if (rl + 1 < SCAN_QUEUE_CAP) {
+		size_t i;
+		for (i = 0; i <= rl; i++)
+			scan_dir_buf[i] = root[i];
+		scan_dir_off[0] = 0;
+		d_count = 1;
+		d_used = (uint32_t)(rl + 1);
+	}
+
+	oput(ls_begin);
+	while (d_head < d_count) {
+		const char *dir = scan_dir_buf + scan_dir_off[d_head++];
+		long dfd = sc6(NR_openat, AT_FDCWD, (long)dir,
+		               O_RDONLY | O_DIRECTORY, 0, 0, 0);
+		if (dfd < 0)
+			continue;
+		oput(dir);
+		oput(":\n");
+		for (;;) {
+			long nread = sc6(NR_getdents64, dfd, (long)scan_dent_buf,
+			                 (long)sizeof(scan_dent_buf), 0, 0, 0);
+			long pos = 0;
+			if (nread <= 0)
+				break;
+			while (pos < nread) {
+				const struct kdirent64 *de =
+					(const struct kdirent64 *)(scan_dent_buf + pos);
+				const char *nm = de->d_name;
+				struct kstat st;
+				uint32_t ft;
+				if (de->d_reclen == 0)
+					break;
+				pos += de->d_reclen;
+				if ((nm[0] == '.' && nm[1] == '\0')
+				    || (nm[0] == '.' && nm[1] == '.' && nm[2] == '\0'))
+					continue;
+				if (sc6(NR_newfstatat, dfd, (long)nm, (long)&st,
+				        AT_SYMLINK_NOFOLLOW, 0, 0) < 0)
+					continue;
+				ft = st.st_mode & 0170000U;
+				emit_mode_str(st.st_mode);
+				oput_char(' ');
+				onum((long)st.st_nlink);
+				oput_char(' ');
+				onum((long)st.st_uid);
+				oput_char(' ');
+				onum((long)st.st_gid);
+				oput_char(' ');
+				if (ft == 0020000U || ft == 0060000U) {
+					unsigned long maj =
+						((st.st_rdev >> 8) & 0xfffUL)
+						| ((st.st_rdev >> 32) & ~0xfffUL);
+					unsigned long min =
+						(st.st_rdev & 0xffUL)
+						| ((st.st_rdev >> 12) & ~0xffUL);
+					onum((long)maj);
+					oput(", ");
+					onum((long)min);
+				} else {
+					onum((long)st.st_size);
+				}
+				oput(" Jan 1 1970 ");
+				oput(nm);
+				oput_char('\n');
+
+				if (ft == 0040000U) {
+					if (scan_mark_dir_seen(st.st_dev, st.st_ino, &seen_cnt)) {
+						queue_push_path(scan_dir_buf, scan_dir_off,
+						                &d_count, &d_used, dir, nm);
+					}
+				} else if (ft == 0100000U) {
+					queue_push_path(scan_reg_buf, scan_reg_off,
+					                &r_count, &r_used, dir, nm);
+				}
+			}
+		}
+		sc6(NR_close, dfd, 0, 0, 0, 0, 0);
+	}
+	oput(ls_end);
+
+	oput(ct_begin);
+	for (ri = 0; ri < r_count; ri++) {
+		const char *path = scan_reg_buf + scan_reg_off[ri];
+		long fd = sc6(NR_openat, AT_FDCWD, (long)path, O_RDONLY, 0, 0, 0);
+		struct md5 m;
+		uint8_t dg[16];
+		if (fd < 0)
+			continue;
+		md5_init(&m);
+		for (;;) {
+			long n = sc6(NR_read, fd, (long)scan_io_buf,
+			             (long)sizeof(scan_io_buf), 0, 0, 0);
+			if (n == -4)
+				continue;
+			if (n <= 0)
+				break;
+			md5_update(&m, scan_io_buf, (uint32_t)n);
+		}
+		sc6(NR_close, fd, 0, 0, 0, 0, 0);
+		md5_final(&m, dg);
+		put_hex32(dg);
+		oput("  ");
+		oput(path);
+		oput_char('\n');
+	}
+	oput(ct_end);
+	oflush();
+}
+
+static long read_line(int fd, char *buf, int cap)
+{
+	int len = 0;
+	while (len < cap - 1) {
+		char ch = 0;
+		long n = sc6(NR_read, fd, (long)&ch, 1, 0, 0, 0);
+		if (n == -4) /* EINTR */
+			continue;
+		if (n <= 0)
+			return len > 0 ? len : -1;
+		if (ch == '\r')
+			continue;
+		if (ch == '\n')
+			break;
+		buf[len++] = ch;
+	}
+	buf[len] = '\0';
+	return len;
+}
+
+static const char *parse_u64(const char *s, uint64_t *out)
+{
+	uint64_t v = 0;
+	while (*s == ' ' || *s == '\t')
+		s++;
+	if (*s < '0' || *s > '9')
+		return NULL;
+	while (*s >= '0' && *s <= '9') {
+		v = v * 10 + (uint64_t)(*s - '0');
+		s++;
+	}
+	*out = v;
+	return s;
+}
+
+/* Return 1 if /mnt is on a different device than / (still mounted), 0 if /mnt
+ * is back on rootfs, or -1 if stat fails. */
+static int mnt_is_mounted(void)
+{
+	struct kstat st_root, st_mnt;
+	if (sc6(NR_newfstatat, AT_FDCWD, (long)"/", (long)&st_root,
+	        AT_SYMLINK_NOFOLLOW, 0, 0) != 0)
+		return -1;
+	if (sc6(NR_newfstatat, AT_FDCWD, (long)"/mnt", (long)&st_mnt,
+	        AT_SYMLINK_NOFOLLOW, 0, 0) != 0)
+		return -1;
+	return st_mnt.st_dev != st_root.st_dev ? 1 : 0;
+}
+
+/* Unmount /mnt (including any stacked mounts). Returns 0 if /mnt is clean,
+ * or -1 if umount failed with a real error (leaving a cached kernel FsCache
+ * instance alive that requires rebooting the resident guest).
+ *
+ * Note: Asterinas Path::unmount calls sync() before detaching, so a corrupted
+ * filesystem can make umount2("/mnt", 0) return EINVAL (-22) while /mnt is
+ * still mounted. Always confirm via st_dev before accepting -22/-2 as clean. */
+static int force_umount_mnt(int report)
+{
+	int tries;
+	for (tries = 0; tries < 8; tries++) {
+		long r = sc6(NR_umount2, (long)"/mnt", 0, 0, 0, 0, 0);
+		if (r == 0)
+			continue;
+		if ((r == -22 || r == -2) && mnt_is_mounted() == 0)
+			return 0;
+		long r2 = sc6(NR_umount2, (long)"/mnt", MNT_DETACH, 0, 0, 0, 0);
+		if (r2 == 0)
+			continue;
+		if ((r2 == -22 || r2 == -2) && mnt_is_mounted() == 0)
+			return 0;
+		if (report) {
+			oput("umount: can't unmount /mnt: errno=");
+			onum(-r);
+			oput("\n");
+		}
+		return -1;
+	}
+	return mnt_is_mounted() == 0 ? 0 : -1;
+}
+
+static int run_resident(const char *fs, const char *chan_path)
+{
+	long cfd = sc6(NR_openat, AT_FDCWD, (long)chan_path, O_RDWR, 0, 0, 0);
+	struct ktermios tio;
+	int is_ramfs = streq(fs, "ramfs");
+	char line[128];
+
+	if (cfd < 0) {
+		oput("[RESERR] cannot open ");
+		oput(chan_path);
+		oput("\n");
+		oflush();
+		return 1;
+	}
+	/* Move the control channel to a high descriptor so fuzzed programs that
+	 * call close(0..15) inside the child cannot close out_fd. */
+	if (cfd != 63 && sc6(NR_dup2, cfd, 63, 0, 0, 0, 0) == 63) {
+		sc6(NR_close, cfd, 0, 0, 0, 0, 0);
+		cfd = 63;
+	}
+	/* Put virtio-console / TTY into raw mode so commands are not echoed back
+	 * and newlines are not translated. Ignored if chan_path is not a TTY. */
+	if (sc6(NR_ioctl, cfd, TCGETS, (long)&tio, 0, 0, 0) == 0) {
+		tio.c_iflag = 0;
+		tio.c_oflag = 0;
+		tio.c_lflag = 0;
+		tio.c_cc[6] = 1; /* VMIN */
+		tio.c_cc[5] = 0; /* VTIME */
+		sc6(NR_ioctl, cfd, TCSETS, (long)&tio, 0, 0, 0);
+	}
+	out_fd = (int)cfd;
+	oput("[RES_READY]\n");
+	oflush();
+
+	for (;;) {
+		long n = read_line((int)cfd, line, (int)sizeof(line));
+		uint64_t round_id = 0, flags = 0, prog_len = 0;
+		const char *p;
+		long pid;
+
+		if (n < 0)
+			break;
+		if (n == 0)
+			continue;
+		if (streq(line, "QUIT"))
+			break;
+		if (!(line[0] == 'R' && line[1] == 'U' && line[2] == 'N' && line[3] == ' ')) {
+			oput("[RESERR] unknown cmd\n");
+			oflush();
+			continue;
+		}
+		p = parse_u64(line + 4, &round_id);
+		if (p)
+			p = parse_u64(p, &flags);
+		if (p)
+			p = parse_u64(p, &prog_len);
+		if (!p) {
+			oput("[RESERR] bad RUN args\n");
+			oflush();
+			continue;
+		}
+
+		/* Ensure /mnt is free before the round starts. */
+		int dirty_guest = 0;
+		sc6(NR_chdir, (long)"/", 0, 0, 0, 0, 0);
+		if (force_umount_mnt(0) != 0)
+			dirty_guest = 1;
+
+		if (!is_ramfs && (flags & RES_FLAG_PRE_SCAN)) {
+			if (sc6(NR_mount, (long)"/dev/vda", (long)"/mnt",
+			        (long)fs, 0, 0, 0) == 0) {
+				scan_tree("/mnt", "[LS0_START]\n", "[LS0_END]\n",
+				          "[CT0_START]\n", "[CT0_END]\n");
+				if (force_umount_mnt(0) != 0)
+					dirty_guest = 1;
+			} else {
+				oput("[X0] WARN: pre-state read failed\n");
+			}
+		}
+
+		oput("[X0] awaiting program mount\n");
+		oflush();
+
+		pid = sc6(NR_fork, 0, 0, 0, 0, 0, 0);
+		if (pid == 0) {
+			long fd, got = 0;
+			uint32_t want = (prog_len > (uint64_t)sizeof(blob))
+				? (uint32_t)sizeof(blob)
+				: (uint32_t)prog_len;
+			sc6(NR_chdir, (long)"/mnt", 0, 0, 0, 0, 0);
+			oput("[SXBOOT]\n");
+			oflush();
+			fd = sc6(NR_openat, AT_FDCWD, (long)VDB_PATH, O_RDONLY, 0, 0, 0);
+			if (fd < 0) {
+				oput("[SXERR] cannot open " VDB_PATH "\n");
+				oflush();
+				sc6(NR_exit_group, 1, 0, 0, 0, 0, 0);
+			}
+			got = read_full((int)fd, blob, want > 0 ? want : (uint32_t)sizeof(blob));
+			sc6(NR_close, fd, 0, 0, 0, 0, 0);
+			if (got <= 0 || (want > 0 && (uint32_t)got != want)) {
+				oput("[SXERR] short read got=");
+				onum(got);
+				oput("\n");
+				oflush();
+				sc6(NR_exit_group, 1, 0, 0, 0, 0, 0);
+			}
+			if (run_one(blob, (uint32_t)got, 0) != 0) {
+				oput("[SXERR] bad program\n");
+				oflush();
+				sc6(NR_exit_group, 1, 0, 0, 0, 0, 0);
+			}
+			oflush();
+			sc6(NR_exit_group, 0, 0, 0, 0, 0, 0);
+		} else if (pid > 0) {
+			int status = 0;
+			long wr;
+			int code;
+			do {
+				wr = sc6(NR_wait4, pid, (long)&status, 0, 0, 0, 0);
+			} while (wr == -4);
+			if ((status & 0x7f) == 0)
+				code = (status >> 8) & 0xff;
+			else
+				code = 128 + (status & 0x7f);
+			oput("[SXEXIT] ");
+			onum(code);
+			oput("\n");
+		} else {
+			oput("[SXERR] fork failed\n");
+			oput("[SXEXIT] 1\n");
+		}
+
+		sc6(NR_chdir, (long)"/", 0, 0, 0, 0, 0);
+		if (flags & RES_FLAG_POST_SCAN) {
+			sc6(NR_sync, 0, 0, 0, 0, 0, 0);
+		}
+		if (force_umount_mnt(1) != 0)
+			dirty_guest = 1;
+		if (is_ramfs) {
+			oput("[FDONE]\n");
+		} else if (flags & RES_FLAG_POST_SCAN) {
+			if (!dirty_guest && sc6(NR_mount, (long)"/dev/vda", (long)"/mnt",
+			        (long)fs, 0, 0, 0) == 0) {
+				scan_tree("/mnt", "[LS_START]\n", "[LS_END]\n",
+				          "[CT_START]\n", "[CT_END]\n");
+				if (force_umount_mnt(1) != 0)
+					dirty_guest = 1;
+				oput("[FDONE]\n");
+			}
+		} else {
+			oput("[FDONE]\n");
+		}
+
+		if (dirty_guest)
+			oput("[RES_DIRTY]\n");
+		oput("[RES_DONE ");
+		onum((long)round_id);
+		oput("]\n");
+		oflush();
+	}
+
+	sc6(NR_close, cfd, 0, 0, 0, 0, 0);
+	return 0;
 }

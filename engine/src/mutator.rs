@@ -65,12 +65,20 @@ pub struct SysMutator {
     /// Values reviewed for specific (syscall, argument) pairs. Empty when the
     /// run has no `operators.txt`, which is the old behaviour.
     kb: OpKb,
+    /// Higher weight on multi-step indirect-block / ENOSPC / O_DIRECT stress chains.
+    crash_hunt: bool,
 }
 
 impl SysMutator {
     /// Set the prefix `ArgKind::Path` values carry. `""` disables it.
     pub fn with_path_prefix(mut self, prefix: &str) -> Self {
         self.path_prefix = prefix.to_string();
+        self
+    }
+
+    /// Bias structural mutation toward multi-step I/O, ENOSPC, and indirect-block stress chains.
+    pub fn with_crash_hunt(mut self, on: bool) -> Self {
+        self.crash_hunt = on;
         self
     }
 
@@ -84,6 +92,7 @@ impl SysMutator {
             p_structural: 0.5,
             max_ops,
             kb,
+            crash_hunt: false,
         }
     }
 
@@ -103,18 +112,161 @@ impl SysMutator {
     }
 
 
-    /// Structural class: insert, delete, split, duplicate, move.
+    /// Structural class: insert, delete, split, duplicate, move, and I/O stress chains.
     fn structural(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
         if p.syscalls.is_empty() {
             return self.insert_call(rng, p);
         }
-        match rng.random_range(0..100u32) {
-            0..=34 => self.insert_call(rng, p),   // add
-            35..=54 => self.delete_call(rng, p),  // delete
-            55..=74 => self.split_call(rng, p),    // slice
-            75..=89 => self.duplicate_call(rng, p),
-            _ => self.move_call(rng, p),
+        let roll = rng.random_range(0..100u32);
+        if self.crash_hunt {
+            match roll {
+                0..=34 => self.insert_stress_chain(rng, p),
+                35..=57 => self.insert_call(rng, p),
+                58..=72 => self.delete_call(rng, p),
+                73..=87 => self.split_call(rng, p),
+                88..=94 => self.duplicate_call(rng, p),
+                _ => self.move_call(rng, p),
+            }
+        } else {
+            match roll {
+                0..=14 => self.insert_stress_chain(rng, p),
+                15..=44 => self.insert_call(rng, p),   // add
+                45..=61 => self.delete_call(rng, p),   // delete
+                62..=79 => self.split_call(rng, p),    // slice
+                80..=91 => self.duplicate_call(rng, p),
+                _ => self.move_call(rng, p),
+            }
         }
+    }
+
+    /// Insert a compound multi-step filesystem stress sequence targeting
+    /// indirect block pointer trees, ENOSPC rollback, O_DIRECT boundaries,
+    /// and xattr/hardlink/rename-exchange invariants.
+    fn insert_stress_chain(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
+        if p.syscalls.len() + 6 > self.max_ops {
+            return self.insert_call(rng, p);
+        }
+        let at = rng.random_range(self.first_mutable()..=p.syscalls.len());
+        let buf_var = ensure_io_buf(p, 4096);
+        let chain: Vec<Sc> = match rng.random_range(0..4u32) {
+            0 => {
+                // Indirect / double-indirect / triple-indirect sparse pwrite + resize + readback + fsync.
+                let path = if rng.random_bool(0.6) {
+                    self.fresh_path(rng, p)
+                } else {
+                    self.path_arg(rng, p, "openat")
+                };
+                let fd_var = alloc_scalar_var(p);
+                // O_RDWR | O_CREAT | O_NONBLOCK = 2 | 0o100 | 0o4000
+                let mut open = Sc::new(
+                    257,
+                    vec![Arg::lit(AT_FDCWD), path, Arg::lit(0o4102), Arg::lit(0o644)],
+                );
+                open.ret_index = fd_var as i64;
+                const OFFSETS: [i64; 8] = [
+                    0,
+                    4096,
+                    49_152,
+                    4_243_456,
+                    8_388_608,
+                    2_147_483_648,
+                    4_294_967_296,
+                    4_299_210_752,
+                ];
+                let off = OFFSETS[rng.random_range(0..OFFSETS.len())];
+                let trunc_len = *[0i64, 512, 4096, 49_152, 4_243_456, 8_388_608]
+                    .get(rng.random_range(0..6))
+                    .unwrap();
+                let pwrite = Sc::new(
+                    18,
+                    vec![Arg::var(fd_var), Arg::var(buf_var), Arg::lit(4096), Arg::lit(off)],
+                );
+                let ftrunc = Sc::new(77, vec![Arg::var(fd_var), Arg::lit(trunc_len)]);
+                let pread = Sc::new(
+                    17,
+                    vec![Arg::var(fd_var), Arg::var(buf_var), Arg::lit(4096), Arg::lit(off)],
+                );
+                let fsync = Sc::new(74, vec![Arg::var(fd_var)]);
+                let close = Sc::new(3, vec![Arg::var(fd_var)]);
+                vec![open, pwrite, ftrunc, pread, fsync, close]
+            }
+            1 => {
+                // ENOSPC exhaustion + partial-allocation rollback (targets block_group.rs & block_ptr_tree.rs).
+                let path = self.fresh_path(rng, p);
+                let fd_var = alloc_scalar_var(p);
+                let mut open = Sc::new(
+                    257,
+                    vec![Arg::lit(AT_FDCWD), path, Arg::lit(0o4102), Arg::lit(0o644)],
+                );
+                open.ret_index = fd_var as i64;
+                let falloc_mode = *[0i64, 1, 3, 16, 32].get(rng.random_range(0..5)).unwrap();
+                let falloc_len = *[1_048_576i64, 4_194_304, 6_291_456, 8_388_608, 16_777_216]
+                    .get(rng.random_range(0..5))
+                    .unwrap();
+                let falloc = Sc::new(
+                    285,
+                    vec![Arg::var(fd_var), Arg::lit(falloc_mode), Arg::lit(0), Arg::lit(falloc_len)],
+                );
+                let pwrite = Sc::new(
+                    18,
+                    vec![Arg::var(fd_var), Arg::var(buf_var), Arg::lit(4096), Arg::lit(49_152)],
+                );
+                let shrink = Sc::new(77, vec![Arg::var(fd_var), Arg::lit(0)]);
+                let close = Sc::new(3, vec![Arg::var(fd_var)]);
+                let unlink = Sc::new(263, vec![Arg::lit(AT_FDCWD), path, Arg::lit(0)]);
+                vec![open, falloc, pwrite, shrink, close, unlink]
+            }
+            2 => {
+                // O_DIRECT (0o40000) aligned/unaligned pwrite/pread + resize.
+                let path = if rng.random_bool(0.5) {
+                    self.fresh_path(rng, p)
+                } else {
+                    self.path_arg(rng, p, "openat")
+                };
+                let fd_var = alloc_scalar_var(p);
+                let mut open = Sc::new(
+                    257,
+                    vec![Arg::lit(AT_FDCWD), path, Arg::lit(0o44102), Arg::lit(0o644)],
+                );
+                open.ret_index = fd_var as i64;
+                let cnt = *[512i64, 4096, 4097, 0].get(rng.random_range(0..4)).unwrap();
+                let off = *[0i64, 512, 4096, 49_152].get(rng.random_range(0..4)).unwrap();
+                let pwrite = Sc::new(
+                    18,
+                    vec![Arg::var(fd_var), Arg::var(buf_var), Arg::lit(cnt), Arg::lit(off)],
+                );
+                let pread = Sc::new(
+                    17,
+                    vec![Arg::var(fd_var), Arg::var(buf_var), Arg::lit(cnt), Arg::lit(off)],
+                );
+                let ftrunc = Sc::new(77, vec![Arg::var(fd_var), Arg::lit(off + 4096)]);
+                let close = Sc::new(3, vec![Arg::var(fd_var)]);
+                vec![open, pwrite, pread, ftrunc, close]
+            }
+            _ => {
+                // Xattr boundary + hardlink + renameat2(EXCHANGE/NOREPLACE) + unlink.
+                let p1 = self.path_arg(rng, p, "setxattr");
+                let p2 = self.fresh_path(rng, p);
+                let xname = Arg::var(intern(
+                    p,
+                    *["user.foo", "user.bar", "system.posix_acl_access"]
+                        .get(rng.random_range(0..3))
+                        .unwrap(),
+                ));
+                let xsz = *[0i64, 64, 4096, 65536].get(rng.random_range(0..4)).unwrap();
+                let setx = Sc::new(188, vec![p1, xname, Arg::var(buf_var), Arg::lit(xsz), Arg::lit(0)]);
+                let link = Sc::new(265, vec![Arg::lit(AT_FDCWD), p1, Arg::lit(AT_FDCWD), p2, Arg::lit(0)]);
+                let rflags = *[0i64, 1, 2].get(rng.random_range(0..3)).unwrap();
+                let ren = Sc::new(316, vec![Arg::lit(AT_FDCWD), p2, Arg::lit(AT_FDCWD), p1, Arg::lit(rflags)]);
+                let getx = Sc::new(191, vec![p1, xname, Arg::var(buf_var), Arg::lit(4096)]);
+                let unl = Sc::new(263, vec![Arg::lit(AT_FDCWD), p2, Arg::lit(0)]);
+                vec![setx, link, ren, getx, unl]
+            }
+        };
+        for (offset, sc) in chain.into_iter().enumerate() {
+            p.syscalls.insert(at + offset, sc);
+        }
+        MutationResult::Mutated
     }
 
     fn insert_call(&mut self, rng: &mut impl Rng, p: &mut Prog) -> MutationResult {
@@ -447,7 +599,7 @@ impl SysMutator {
     /// had been unreachable in the entire loop. One op in this list is what
     /// lets `openat -> lseek` ever be assembled.
     const FD_CONSUMERS: &[&str] = &[
-        "write", "read", "readv", "writev", "sendfile", "ftruncate",
+        "write", "read", "pwrite64", "pread64", "readv", "writev", "sendfile", "ftruncate",
         "fchmod", "fchown", "fsetxattr", "fgetxattr", "flistxattr",
         "fremovexattr", "fdatasync", "fsync", "fallocate", "getdents64",
         "flock", "lseek", "close",
@@ -824,16 +976,50 @@ pub(crate) fn pick_flags(rng: &mut impl Rng, gate: u64, excl: &Excl) -> i64 {
 /// (12 direct blocks) or 4,243,456 B (the last single-indirect byte), so the
 /// indirect-block insert paths were unreachable by construction.
 fn pick_int(rng: &mut impl Rng) -> i64 {
-    const INTERESTING: [i64; 29] = [
+    const INTERESTING: [i64; 40] = [
         0, 1, -1, 2, -2, 4095, 4096, 4097, 511, 512, 513, 255, 256, 0o777, 0o644, 0o700,
-        12287, 12288, 12289, 49151, 49152, 49153, 4243455, 4243456, 4243457,
-        4194304, 2147483648, 4294967295, 9223372036854775807,
+        12287, 12288, 12289, 49151, 49152, 49153, 65535, 65536, 65537,
+        1_048_576, 2_097_152, 4_194_304, 4_243_455, 4_243_456, 4_243_457,
+        6_291_456, 8_388_608, 16_777_216,
+        2_147_483_648, 4_294_967_295, 4_299_210_751, 4_299_210_752, 4_299_210_753,
+        9_223_372_036_854_775_807,
     ];
-    if rng.random_bool(0.6) {
+    if rng.random_bool(0.65) {
         INTERESTING[rng.random_range(0..INTERESTING.len())]
     } else {
         rng.random_range(-8i64..8)
     }
+}
+
+/// Allocate a scalar variable slot suitable for receiving a syscall return value (e.g. fd).
+fn alloc_scalar_var(p: &mut Prog) -> u32 {
+    let idx = p.variables.len() as u32;
+    p.variables.push(Var {
+        name: format!("r{idx}"),
+        vtype: 0x01,
+        size: 8,
+        value: vec![0u8; 8],
+    });
+    idx
+}
+
+/// Find or allocate a non-string data buffer of at least `min_size` bytes.
+fn ensure_io_buf(p: &mut Prog, min_size: u32) -> u32 {
+    if let Some(i) = p
+        .variables
+        .iter()
+        .position(|v| v.vtype != T_STRING && v.size >= min_size)
+    {
+        return i as u32;
+    }
+    let idx = p.variables.len() as u32;
+    p.variables.push(Var {
+        name: format!("io{idx}"),
+        vtype: 0x03,
+        size: min_size,
+        value: vec![0x41u8; min_size as usize],
+    });
+    idx
 }
 
 /// Reference an existing variable when one exists, otherwise fall back to a
@@ -1284,5 +1470,92 @@ mod fd_timing_tests {
         let mut rng = rand::rngs::StdRng::seed_from_u64(1);
         let mut prog = p.clone();
         m.build_call(&mut rng, &tmpl, &mut prog, at)
+    }
+}
+
+#[cfg(test)]
+mod stress_chain_tests {
+    use super::*;
+    use crate::prog::Var;
+    use rand::SeedableRng;
+
+    fn str_var(name: &str, s: &str) -> Var {
+        let mut value = s.as_bytes().to_vec();
+        value.push(0);
+        Var {
+            name: name.into(),
+            vtype: 2,
+            size: value.len() as u32,
+            value,
+        }
+    }
+
+    fn buf_var(name: &str, size: u32) -> Var {
+        Var {
+            name: name.into(),
+            vtype: 1,
+            size,
+            value: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn crash_hunt_stress_chains_keep_entry_and_wire_valid_vars() {
+        let table = SysTable::load("syscalls.txt").expect("committed table loads");
+        let mut m = SysMutator::new(table, 48, None, OpKb::default())
+            .with_path_prefix("/mnt")
+            .with_crash_hunt(true);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1337);
+
+        let mut base = Prog::default();
+        base.variables = vec![
+            buf_var("v0", 4096),
+            buf_var("v1", 4096),
+            str_var("v2", "/dev/vda"),
+            str_var("v3", "/mnt"),
+            str_var("v4", "ext2"),
+        ];
+        base.syscalls = vec![Sc::new(
+            165, // mount
+            vec![
+                Arg::var(2),
+                Arg::var(3),
+                Arg::var(4),
+                Arg::lit(0),
+                Arg::lit(0),
+            ],
+        )];
+
+        let mut saw_large_offset = false;
+        for _ in 0..40 {
+            let mut p = base.clone();
+            let res = m.insert_stress_chain(&mut rng, &mut p);
+            assert_eq!(res, MutationResult::Mutated);
+            assert_eq!(p.syscalls[0].nr, 165, "entry mount must stay at index 0");
+            assert!(p.syscalls.len() <= 48, "must respect max_ops");
+            assert!(p.syscalls.len() >= 3, "stress chain must insert multiple ops");
+            for sc in &p.syscalls {
+                for a in &sc.args {
+                    if a.is_variable == 1 {
+                        assert!(
+                            (a.payload as usize) < p.variables.len(),
+                            "variable reference {} out of bounds ({})",
+                            a.payload,
+                            p.variables.len()
+                        );
+                    } else if (a.payload as i64) >= 49152 {
+                        saw_large_offset = true;
+                    }
+                }
+            }
+            base = p;
+            if base.syscalls.len() > 28 {
+                base.syscalls.truncate(1);
+            }
+        }
+        assert!(
+            saw_large_offset,
+            "stress chains must emit indirect-block / large-offset boundaries"
+        );
     }
 }

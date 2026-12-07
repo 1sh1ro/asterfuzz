@@ -20,6 +20,11 @@ Run options:
   -accel kvm|tcg          QEMU acceleration (default: kvm)
   -repo DIR               AsterFuzz checkout for bundled assets and tools
   -snapshot               Restore fixture snapshots between executions
+  -resident               Keep one persistent guest alive across rounds (requires resident initrd)
+  -vm-mode MODE           Execution mode: cold (default), snapshot, or persistent
+  -fast-scan              In -resident mode, skip post-remount ls/md5 walk for max throughput
+  -resident-reset N       In -resident mode, reboot the guest every N rounds (0 = on crash only)
+  -crash-hunt             Enable aggressive raw ext2 image corruption + I/O stress chains for kernel crash hunting
   -workers N              Number of workers (default: 1)
   -fixtures DIR           Reuse a prebuilt fixture pool (default: build one)
   -fixture INDEX          Pin a fixture (0 is pristine)
@@ -54,6 +59,10 @@ pub(crate) struct Options {
     pub seed: u64,
     pub seconds: u64,
     pub snapshot: bool,
+    pub resident: bool,
+    pub fast_scan: bool,
+    pub resident_reset: u64,
+    pub crash_hunt: bool,
     pub workers: usize,
     pub worker_id: Option<usize>,
 }
@@ -117,6 +126,33 @@ impl Options {
                     options.accel = mode.to_string();
                 }
                 "-snapshot" => options.snapshot = true,
+                "-resident" => options.resident = true,
+                "-fast-scan" => options.fast_scan = true,
+                "-crash-hunt" => options.crash_hunt = true,
+                "-resident-reset" => {
+                    options.resident_reset = value()?.parse().map_err(bad_number)?;
+                }
+                "-vm-mode" => {
+                    match value()? {
+                        "cold" => {
+                            options.snapshot = false;
+                            options.resident = false;
+                        }
+                        "snapshot" => {
+                            options.snapshot = true;
+                            options.resident = false;
+                        }
+                        "persistent" | "resident" => {
+                            options.resident = true;
+                            options.snapshot = false;
+                        }
+                        other => {
+                            return Err(format!(
+                                "-vm-mode expects cold, snapshot, or persistent (got {other})"
+                            ));
+                        }
+                    }
+                }
                 "-coverage" => options.coverage = Some(String::new()),
                 key if key.starts_with("-coverage=") => {
                     let filter = &key["-coverage=".len()..];
@@ -128,10 +164,16 @@ impl Options {
                 _ => return Err(format!("unknown option {key}")),
             }
         }
+        if options.crash_hunt && options.resident {
+            options.fast_scan = true;
+        }
         if let Some(id) = options.worker_id {
             if options.workers <= 1 || id >= options.workers {
                 return Err("worker index outside the configured worker count".into());
             }
+        }
+        if options.snapshot && options.resident {
+            return Err("-snapshot and -resident cannot be combined; choose one -vm-mode".into());
         }
         // A run boots a kernel; the pair has to be complete. The offline
         // `-checkcov` and `-lsseed` diagnostics boot nothing.
@@ -221,5 +263,20 @@ mod tests {
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn resident_and_vm_mode_flags_parse_and_reject_conflicts() {
+        let r = parse(&["-kernel", "k.elf", "-initrd", "i.gz", "-resident", "-fast-scan", "-resident-reset", "500"]).unwrap();
+        assert!(r.resident && !r.snapshot && r.fast_scan && r.resident_reset == 500);
+
+        let p = parse(&["-kernel", "k.elf", "-initrd", "i.gz", "-vm-mode", "persistent"]).unwrap();
+        assert!(p.resident && !p.snapshot);
+
+        let s = parse(&["-kernel", "k.elf", "-initrd", "i.gz", "-vm-mode", "snapshot"]).unwrap();
+        assert!(s.snapshot && !s.resident);
+
+        assert!(parse(&["-kernel", "k.elf", "-initrd", "i.gz", "-snapshot", "-resident"]).is_err());
+        assert!(parse(&["-kernel", "k.elf", "-initrd", "i.gz", "-vm-mode", "bogus"]).is_err());
     }
 }

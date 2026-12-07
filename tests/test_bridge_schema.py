@@ -92,3 +92,65 @@ def test_unreadable_named_image_does_not_fall_back_to_seed(tmp_path, monkeypatch
     assert seen["strict_image"] is False
     assert seen["base_image"] is None
     assert "unreadable image" in capsys.readouterr().err
+
+
+def test_daemon_mode_caches_image_tree_and_isolates_copies(tmp_path, monkeypatch):
+    """Daemon mode parses a base ext2 image once and hands each round an isolated copy."""
+    import io
+    import json
+
+    bridge = _bridge()
+    prog_path = tmp_path / "p.prog"
+    con_path = tmp_path / "c.console"
+    img_path = tmp_path / "seed.img"
+    img_path.write_bytes(b"fake-ext2-bytes")
+
+    prog = bridge.P.Program()
+    prog_path.write_bytes(bridge.P.serialize(prog))
+    con_path.write_text("[X1] MOUNT_OK\n[FDONE]\n")
+
+    parse_calls = []
+
+    def fake_tree_from_image(raw):
+        parse_calls.append(len(raw))
+        t = bridge.M.Tree()
+        t.nodes["keep"] = t._node("file")
+        return t
+
+    monkeypatch.setattr(bridge.M, "tree_from_image", fake_tree_from_image)
+
+    seen_entries = []
+
+    class FakeReplay:
+        def __init__(self, p, seed, caps):
+            seen_entries.append(sorted(seed.nodes.keys()))
+            # Mutate the round's tree to ensure the cached base tree is untouched.
+            seed.nodes["mutated_by_round"] = seed._node("file")
+
+        def replay(self):
+            return []
+
+    monkeypatch.setattr(bridge.M, "SysReplay", FakeReplay)
+    monkeypatch.setattr(
+        bridge.OR,
+        "check",
+        lambda *a, **kw: {"findings": [], "oracles": []},
+    )
+
+    req = json.dumps({
+        "prog": str(prog_path),
+        "console": str(con_path),
+        "image": str(img_path),
+        "fs": "ext2",
+    })
+    monkeypatch.setattr(bridge.sys, "stdin", io.StringIO(req + "\n" + req + "\n"))
+    out_buf = io.StringIO()
+    monkeypatch.setattr(bridge.sys, "stdout", out_buf)
+
+    rc = bridge.main(["oracle_bridge.py", "--daemon"])
+    assert rc == 0
+    lines = [json.loads(l) for l in out_buf.getvalue().splitlines() if l.strip()]
+    assert len(lines) == 2
+    assert all(l["version"] == 1 and l["findings"] == [] for l in lines)
+    assert len(parse_calls) == 1, "base ext2 image should be parsed once across rounds"
+    assert seen_entries == [["", "keep"], ["", "keep"]], "each round must get an unmutated tree copy"

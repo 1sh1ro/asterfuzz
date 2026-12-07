@@ -7,9 +7,9 @@
 //! apart. So every input that reaches new coverage is written out and handed to
 //! `engine/oracle_bridge.py`, which returns the findings as JSON on stdout.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use crate::input::SysInput;
 
 #[derive(Clone, Debug, Default)]
@@ -103,6 +103,12 @@ pub struct Oracle {
     /// reported no oracle status at all.
     pub status_tally: std::collections::BTreeMap<String, OracleTally>,
     /// Whether `python3` has already been verified as 3.10+ for this instance.
+    /// Whether to keep a persistent `oracle_bridge.py --daemon` child across rounds.
+    use_daemon: bool,
+    /// Lazily spawned persistent bridge process when `use_daemon` is enabled.
+    daemon: Option<OracleDaemon>,
+    /// Cached FNV-1a short IDs for fixture images keyed by (path, mtime, nsec, len).
+    image_id_cache: std::collections::HashMap<(PathBuf, i64, i64, u64), String>,
     python_checked: bool,
 }
 
@@ -118,6 +124,64 @@ pub struct OracleTally {
     pub findings: u64,
     /// Sum of `compared` over the applied rounds, for the oracles that report it.
     pub compared: u64,
+}
+
+/// Persistent `oracle_bridge.py --daemon` worker avoiding per-round Python
+/// startup, imports, and base ext2 image re-parsing.
+struct OracleDaemon {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Drop for OracleDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl OracleDaemon {
+    fn spawn(python: &str, script: &Path) -> Result<Self, String> {
+        let mut child = Command::new(python)
+            .arg(script)
+            .arg("--daemon")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn oracle daemon: {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "oracle daemon stdin unavailable".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "oracle daemon stdout unavailable".to_string())?;
+        Ok(OracleDaemon {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        })
+    }
+
+    fn query(&mut self, req_json_line: &str) -> Result<String, String> {
+        self.stdin
+            .write_all(req_json_line.as_bytes())
+            .and_then(|_| self.stdin.write_all(b"\n"))
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("write oracle daemon: {e}"))?;
+        let mut line = String::new();
+        let n = self
+            .stdout
+            .read_line(&mut line)
+            .map_err(|e| format!("read oracle daemon: {e}"))?;
+        if n == 0 {
+            return Err("oracle daemon closed stdout".into());
+        }
+        Ok(line)
+    }
 }
 
 
@@ -424,6 +488,9 @@ impl Oracle {
             last_status: Vec::new(),
             status_tally: std::collections::BTreeMap::new(),
             python_checked: false,
+            use_daemon: false,
+            daemon: None,
+            image_id_cache: std::collections::HashMap::new(),
         }
     }
 
@@ -431,6 +498,13 @@ impl Oracle {
     /// other per-run oracle configuration.
     pub fn with_fs(mut self, fs: &str) -> Self {
         self.fs = fs.to_string();
+        self
+    }
+
+    /// Keep a persistent `oracle_bridge.py --daemon` process alive across
+    /// rounds so Python imports and parsed base ext2 trees are reused.
+    pub fn with_daemon(mut self, on: bool) -> Self {
+        self.use_daemon = on;
         self
     }
 
@@ -525,6 +599,50 @@ impl Oracle {
         let python = "python3";
         self.ensure_python(python)?;
 
+        if self.use_daemon {
+            let req = serde_json::json!({
+                "prog": prog_path.display().to_string(),
+                "console": con_path.display().to_string(),
+                "timed_out": timed_out,
+                "dur": (dur * 1000.0).round() / 1000.0,
+                "image": image.map(|p| p.display().to_string()),
+                "dirty": dirty,
+                "post_image": self.post_image.as_ref().map(|p| p.display().to_string()),
+                "lkl_trace": self.lkl_trace.as_ref().map(|p| p.display().to_string()),
+                "fs": self.fs,
+                "fs_tree": self.fs_tree.as_ref().map(|p| p.display().to_string()),
+            });
+            let req_line = req.to_string();
+            let mut last_err = String::new();
+            for _attempt in 0..2 {
+                if self.daemon.is_none() {
+                    match OracleDaemon::spawn(python, &self.script) {
+                        Ok(d) => self.daemon = Some(d),
+                        Err(e) => {
+                            last_err = e;
+                            break;
+                        }
+                    }
+                }
+                let res = self.daemon.as_mut().unwrap().query(&req_line);
+                match res {
+                    Ok(text) => {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                            if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                                return Err(format!("oracle daemon error: {err}"));
+                            }
+                        }
+                        return self.apply_envelope(&text, &stem, image, dirty);
+                    }
+                    Err(e) => {
+                        last_err = e;
+                        self.daemon = None;
+                    }
+                }
+            }
+            return Err(last_err);
+        }
+
         let mut bridge = Command::new(python);
         bridge
             .arg(&self.script)
@@ -532,11 +650,6 @@ impl Oracle {
             .arg(&con_path)
             .arg(if timed_out { "1" } else { "0" })
             .arg(format!("{dur:.3}"))
-            // The image this boot actually ran against, and whether it was a
-            // dirty fixture. The bridge reads the same bytes the guest did --
-            // on a dirty image the model's parse is partial, and the oracle
-            // must then skip the errno matrix the same way the Python
-            // run does (strict_image = not dirty).
             .arg(image.map(|p| p.display().to_string()).unwrap_or_default())
             .arg(if dirty { "1" } else { "0" })
             .arg(self
@@ -549,13 +662,7 @@ impl Oracle {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default())
-            // argv[9]: the filesystem under test. The bridge needs it before
-            // it parses anything -- the image parser, the model replay and
-            // the strict-image gate are all fs-shaped.
             .arg(&self.fs)
-            // argv[10]: the tree the engine's exFAT reader saw in the image
-            // this round ran against, when there is one. The bridge uses it
-            // instead of parsing the image itself.
             .arg(self
                 .fs_tree
                 .as_ref()
@@ -566,63 +673,9 @@ impl Oracle {
         match out {
             Ok(o) if o.status.success() => {
                 let text = String::from_utf8_lossy(&o.stdout);
-                match bridge_version(&text) {
-                    Some(BRIDGE_SCHEMA) => {
-                        let mut found = parse_findings(&text);
-                        // Stamp the identity on every finding. The bridge does
-                        // not know which image it was handed -- it was told, but
-                        // only to decide whether the image was parseable -- so
-                        // this is the one place that actually has it.
-                        let fixture =
-                            image.map(|p| p.display().to_string()).unwrap_or_default();
-                        let id = image.map(image_id).unwrap_or_default();
-                        for f in found.iter_mut() {
-                            f.fixture = fixture.clone();
-                            f.image_id = id.clone();
-                            f.input = format!("{stem}.prog");
-                            f.dirty = dirty;
-                        }
-                        // Keep the round's gate status: an oracle that was
-                        // skipped and an oracle that looked and found
-                        // nothing have to be distinguishable in the log.
-                        self.last_status = parse_oracle_status(&text);
-                        // Fold the round into the run-long tally. Every
-                        // phase that consults the oracle contributes, so
-                        // the scoreboard reflects the whole run rather than
-                        // only the mutation loop.
-                        for s in &self.last_status {
-                            let e = self.status_tally.entry(s.name.clone()).or_insert(
-                                OracleTally {
-                                    layer: s.layer.clone(),
-                                    kind: s.kind.clone(),
-                                    gate: s.gate.clone(),
-                                    active: s.active,
-                                    applied: s.applied,
-                                    rounds: 0,
-                                    findings: 0,
-                                    compared: 0,
-                                },
-                            );
-                            e.rounds += 1;
-                            e.findings += s.findings;
-                            e.compared += s.compared.unwrap_or(0);
-                            e.active = e.active && s.active;
-                            e.applied = e.applied || s.applied;
-                        }
-                        Ok(found)
-                    }
-                    Some(v) => Err(format!(
-                        "oracle bridge schema {v}, engine expects {BRIDGE_SCHEMA}"
-                    )),
-                    None => Err("oracle bridge output has no schema version".to_string()),
-                }
+                self.apply_envelope(&text, &stem, image, dirty)
             }
             Ok(o) => {
-                // The bridge's stderr is a Python traceback, and its most
-                // useful line is the exception, not the first frame. The
-                // old code printed only the first line, so a failure read
-                // as "File ... line 1" with no cause -- which is how a
-                // broken import went unnoticed for a whole campaign.
                 let err = String::from_utf8_lossy(&o.stderr);
                 let mut lines: Vec<&str> = err.lines().collect();
                 if lines.len() > 4 {
@@ -632,7 +685,72 @@ impl Oracle {
             }
             Err(e) => Err(format!("oracle spawn failed: {e}")),
         }
+    }
 
+    fn cached_image_id(&mut self, path: &std::path::Path) -> String {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let key = (path.to_path_buf(), meta.mtime(), meta.mtime_nsec(), meta.len());
+            if let Some(hit) = self.image_id_cache.get(&key) {
+                return hit.clone();
+            }
+            if self.image_id_cache.len() >= 64 {
+                self.image_id_cache.clear();
+            }
+            let id = image_id(path);
+            self.image_id_cache.insert(key, id.clone());
+            return id;
+        }
+        image_id(path)
+    }
+
+    fn apply_envelope(
+        &mut self,
+        text: &str,
+        stem: &str,
+        image: Option<&std::path::Path>,
+        dirty: bool,
+    ) -> Result<Vec<Finding>, String> {
+        match bridge_version(text) {
+            Some(BRIDGE_SCHEMA) => {
+                let mut found = parse_findings(text);
+                if !found.is_empty() {
+                    let fixture = image.map(|p| p.display().to_string()).unwrap_or_default();
+                    let id = image.map(|p| self.cached_image_id(p)).unwrap_or_default();
+                    for f in found.iter_mut() {
+                        f.fixture = fixture.clone();
+                        f.image_id = id.clone();
+                        f.input = format!("{stem}.prog");
+                        f.dirty = dirty;
+                    }
+                }
+                self.last_status = parse_oracle_status(text);
+                for s in &self.last_status {
+                    let e = self.status_tally.entry(s.name.clone()).or_insert(
+                        OracleTally {
+                            layer: s.layer.clone(),
+                            kind: s.kind.clone(),
+                            gate: s.gate.clone(),
+                            active: s.active,
+                            applied: s.applied,
+                            rounds: 0,
+                            findings: 0,
+                            compared: 0,
+                        },
+                    );
+                    e.rounds += 1;
+                    e.findings += s.findings;
+                    e.compared += s.compared.unwrap_or(0);
+                    e.active = e.active && s.active;
+                    e.applied = e.applied || s.applied;
+                }
+                Ok(found)
+            }
+            Some(v) => Err(format!(
+                "oracle bridge schema {v}, engine expects {BRIDGE_SCHEMA}"
+            )),
+            None => Err("oracle bridge output has no schema version".to_string()),
+        }
     }
 }
 
@@ -1109,6 +1227,49 @@ mod tests {
         let calls = std::fs::read_to_string(&count_file).unwrap();
         assert_eq!(calls.lines().count(), 1, "version check should only spawn once");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_mode_reuses_one_python_process_across_rounds() {
+        let dir = std::env::temp_dir().join(format!("af-odaemon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake_bridge.py");
+        let boot_log = dir.join("boots");
+        std::fs::write(
+            &script,
+            format!(
+                concat!(
+                    "import json, sys\n",
+                    "open({:?}, 'a').write('boot\\n')\n",
+                    "assert sys.argv[1] == '--daemon'\n",
+                    "for line in sys.stdin:\n",
+                    "    req = json.loads(line)\n",
+                    "    print(json.dumps({{'version': 1, 'findings': [], 'oracles': [{{'name': 'l1.crash', 'layer': 'L1', 'kind': 'crash', 'gate': 'always', 'active': True, 'applied': True, 'findings': 0}}]}}), flush=True)\n",
+                ),
+                boot_log.display().to_string()
+            ),
+        )
+        .unwrap();
+
+        let mut oracle = Oracle::new(&script.to_string_lossy(), &dir.to_string_lossy())
+            .with_daemon(true);
+        let inp = SysInput::new(crate::prog::Prog {
+            variables: Vec::new(),
+            syscalls: Vec::new(),
+            file_objects: Vec::new(),
+        });
+        for i in 0..3 {
+            let found = oracle
+                .check(&inp, "[FDONE]\n", &format!("r{i}"), false, 0.01, None, false)
+                .unwrap();
+            assert!(found.is_empty());
+        }
+        let boots = std::fs::read_to_string(&boot_log).unwrap();
+        assert_eq!(boots.lines().count(), 1, "daemon should start only once");
+        assert_eq!(oracle.status_tally["l1.crash"].rounds, 3);
+        drop(oracle);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
