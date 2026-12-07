@@ -135,20 +135,29 @@ impl Layout {
         let cluster_count = u32le(img, CLUSTER_COUNT_FIELD);
         let root_cluster = u32le(img, ROOT_CLUSTER_FIELD);
         let num_fats = img[NUM_FATS_OFF];
-        if volume_length * bps as u64 > n as u64 {
+        if volume_length
+            .checked_mul(bps as u64)
+            .is_none_or(|bytes| bytes > n as u64)
+        {
             return None;
         }
         if !(1..=2).contains(&num_fats) {
             return None;
         }
         let vol = volume_length as usize;
-        if fat_off + fat_len > vol {
+        if fat_off.checked_add(fat_len).is_none_or(|end| end > vol) {
             return None;
         }
-        if cluster_count == 0 || heap_off + cluster_count as usize * spc > vol {
+        let heap_end = (cluster_count as usize)
+            .checked_mul(spc)
+            .and_then(|s| heap_off.checked_add(s));
+        if cluster_count == 0 || heap_end.is_none_or(|end| end > vol) {
             return None;
         }
-        if !(2..cluster_count + 2).contains(&root_cluster) {
+        if cluster_count.checked_add(2).is_none()
+            || root_cluster < 2
+            || root_cluster - 2 >= cluster_count
+        {
             return None;
         }
         Some(Layout {
@@ -165,15 +174,20 @@ impl Layout {
     }
 
     pub fn cluster_off(&self, cluster: u32) -> Option<usize> {
-        if !(2..self.cluster_count + 2).contains(&cluster) {
+        if cluster < 2 || cluster - 2 >= self.cluster_count {
             return None;
         }
-        Some(self.heap_off * self.bps + (cluster as usize - 2) * self.cluster_bytes)
+        let base = self.heap_off.checked_mul(self.bps)?;
+        let rel = ((cluster - 2) as usize).checked_mul(self.cluster_bytes)?;
+        base.checked_add(rel)
     }
 
     fn fat(&self, img: &[u8], cluster: u32) -> Option<u32> {
-        let o = self.fat_off * self.bps + cluster as usize * 4;
-        if o + 4 > img.len() {
+        let o = self
+            .fat_off
+            .checked_mul(self.bps)?
+            .checked_add((cluster as usize).checked_mul(4)?)?;
+        if o.checked_add(4).is_none_or(|end| end > img.len()) {
             return None;
         }
         Some(u32le(img, o))
@@ -185,7 +199,8 @@ impl Layout {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         let mut cur = start;
-        while (2..self.cluster_count + 2).contains(&cur)
+        while cur >= 2
+            && cur - 2 < self.cluster_count
             && !seen.contains(&cur)
             && seen.len() < self.cluster_count as usize
         {
@@ -203,8 +218,9 @@ impl Layout {
     /// (contiguous allocation, what every formatter writes) is a run.
     pub fn dir_clusters(&self, img: &[u8], first: u32, data_len: u64, no_fat_chain: bool) -> Vec<u32> {
         if no_fat_chain {
-            let n = (data_len as usize + self.cluster_bytes - 1) / self.cluster_bytes;
-            let n = n.clamp(1, self.cluster_count as usize);
+            let n = data_len
+                .div_ceil(self.cluster_bytes as u64)
+                .clamp(1, self.cluster_count as u64) as usize;
             return (first..first.saturating_add(n as u32)).collect();
         }
         self.chain(img, first)
@@ -272,13 +288,14 @@ pub struct EntrySet {
 /// set the reader will not interpret.
 fn entry_set(img: &[u8], l: &Layout, clusters: &[u32], slot: usize) -> Option<EntrySet> {
     let per = l.cluster_bytes / 32;
-    let total = clusters.len() * per;
-    if slot + 2 > total {
+    let total = clusters.len().checked_mul(per)?;
+    if slot.checked_add(2).is_none_or(|end| end > total) {
         return None;
     }
     let raw = |k: usize| -> Option<&[u8]> {
-        let off = l.cluster_off(clusters[k / per])? + (k % per) * 32;
-        img.get(off..off + 32)
+        let &cl = clusters.get(k / per)?;
+        let off = l.cluster_off(cl)?.checked_add((k % per) * 32)?;
+        img.get(off..off.checked_add(32)?)
     };
     let f = raw(slot)?;
     if f[0] != ENTRY_FILE {
@@ -302,7 +319,9 @@ fn entry_set(img: &[u8], l: &Layout, clusters: &[u32], slot: usize) -> Option<En
         return None;
     }
     let n_entries = (name_len + 14) / 15;
-    if (secondary as usize) < 1 + n_entries {
+    if (secondary as usize) < 1 + n_entries
+        || slot.checked_add(2 + n_entries).is_none_or(|end| end > total)
+    {
         return None;
     }
     let mut chars = Vec::with_capacity(n_entries * 15);
@@ -1302,5 +1321,48 @@ mod tests {
         for (a, b) in metadata_ranges(&img, &l) {
             assert!(a < b && b <= img.len());
         }
+    }
+
+    #[test]
+    fn parse_rejects_overflowing_boot_fields() {
+        let mut img = volume();
+        // volume_length * bps wraps u64 to 512 if unchecked, bypassing volume_length * bps > n.
+        let bps = 1u64 << img[BPS_SHIFT_OFF];
+        let wrap_vol = (u64::MAX / bps) + 2;
+        img[VOL_LEN_OFF..VOL_LEN_OFF + 8].copy_from_slice(&wrap_vol.to_le_bytes());
+        assert!(Layout::parse(&img).is_none());
+
+        let mut img2 = volume();
+        // cluster_count + 2 overflows u32 if unchecked.
+        img2[CLUSTER_COUNT_FIELD..CLUSTER_COUNT_FIELD + 4]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Layout::parse(&img2).is_none());
+    }
+
+    #[test]
+    fn dir_clusters_handles_u64_max_data_len() {
+        let img = volume();
+        let l = Layout::parse(&img).unwrap();
+        let cls = l.dir_clusters(&img, l.root_cluster, u64::MAX, true);
+        assert_eq!(cls.len(), l.cluster_count as usize);
+    }
+
+    #[test]
+    fn entry_set_rejects_truncated_name_entries_at_cluster_end() {
+        let mut img = volume();
+        let l = Layout::parse(&img).unwrap();
+        let per = l.cluster_bytes / 32;
+        let off = l.cluster_off(l.root_cluster).unwrap();
+        // Place a FILE + STREAM header in the last 2 slots of the cluster with
+        // name_len = 15 (requiring 1 NAME entry past the end of `clusters`).
+        let f_off = off + (per - 2) * 32;
+        let s_off = off + (per - 1) * 32;
+        img[f_off..f_off + 32].fill(0);
+        img[s_off..s_off + 32].fill(0);
+        img[f_off] = ENTRY_FILE;
+        img[f_off + 1] = 2; // secondary count >= 1 + n_entries
+        img[s_off] = ENTRY_STREAM;
+        img[s_off + 3] = 15; // name_len -> n_entries = 1
+        assert!(entry_set(&img, &l, &[l.root_cluster], per - 2).is_none());
     }
 }
