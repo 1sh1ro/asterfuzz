@@ -26,6 +26,8 @@
 //! the gains are too rare to be a clock: a run may go a thousand rounds
 //! without gaining anything and still be about to.
 
+use std::collections::VecDeque;
+
 use crate::mutator::MutClass;
 
 /// How the mix is adjusted.
@@ -43,7 +45,7 @@ pub struct Tuner {
     /// Rounds in the current window that gained coverage, per class.
     gained: [u64; 2],
     /// Rounds in the window whose result has not been attributed yet.
-    pending: Vec<MutClass>,
+    pending: VecDeque<MutClass>,
     /// How many times the weight has been adjusted.
     pub adjustments: u64,
 }
@@ -56,7 +58,7 @@ impl Default for Tuner {
             start: 0.5,
             seen: [0, 0],
             gained: [0, 0],
-            pending: Vec::new(),
+            pending: VecDeque::new(),
             adjustments: 0,
         }
     }
@@ -76,7 +78,7 @@ impl Tuner {
 
     /// Record that a round was run from a mutation of this class.
     pub fn note_class(&mut self, class: MutClass) {
-        self.pending.push(class);
+        self.pending.push_back(class);
     }
 
     /// Record the outcome of the round that was run from a mutation of this
@@ -92,19 +94,16 @@ impl Tuner {
         }
     }
 
-    /// Attribute a round's outcome to the class that produced it.
-    ///
-    /// The round is attributed to the *last* class the mutator used, which
-    /// is the one that changed the program last and so the one whose effect
-    /// the round's result is about.
+    /// Attribute the oldest pending round's outcome to the class that produced
+    /// it (FIFO).
     pub fn note_round(&mut self, gained: bool) {
-        if let Some(class) = self.pending.pop() {
+        if let Some(class) = self.pending.pop_front() {
             self.note_result(class, gained);
         }
-        if self.pending.len() > 8 {
+        while self.pending.len() > 8 {
             // The rounds are not coming back, so the queue is not worth
             // growing without bound.
-            self.pending.remove(0);
+            self.pending.pop_front();
         }
     }
 
@@ -142,14 +141,18 @@ impl Tuner {
         // never reaches a quarter of the window and the tuner never moves
         // -- and once the weight does move, the class it moves away from
         // is the one that starves.
-        let min0 = ((1.0 - weight) * self.window as f64 * 0.25).ceil() as u64;
-        let min1 = (weight * self.window as f64 * 0.25).ceil() as u64;
+        // `weight` is the structural share (`seen[0]`), and `1.0 - weight` is
+        // the argument share (`seen[1]`).
+        let min0 = (weight * self.window as f64 * 0.25).ceil() as u64;
+        let min1 = ((1.0 - weight) * self.window as f64 * 0.25).ceil() as u64;
         if s0 < min0 || s1 < min1 {
             return None;
         }
         let rate0 = self.gained[0] as f64 / s0 as f64;
         let rate1 = self.gained[1] as f64 / s1 as f64;
         if (rate0 - rate1).abs() < f64::EPSILON {
+            self.seen = [0, 0];
+            self.gained = [0, 0];
             return None;
         }
         let step = self.max_step.min((rate0 - rate1).abs());
@@ -160,6 +163,8 @@ impl Tuner {
         };
         let next = next.clamp(0.05, 0.95);
         if (next - weight).abs() < f64::EPSILON {
+            self.seen = [0, 0];
+            self.gained = [0, 0];
             return None;
         }
         let evidence = Adjustment {
@@ -321,5 +326,46 @@ mod tests {
         assert!(t.adjust(0.5).is_some());
         // The window is empty again, so the next adjustment waits.
         assert!(t.adjust(0.6).is_none());
+    }
+
+    #[test]
+    fn floors_follow_each_classs_own_share_away_from_half() {
+        // At weight = 0.85, structural gets ~85% of the rounds and argument
+        // gets ~15%. Argument's floor is ceil(0.15 * 64 * 0.25) = 3, not
+        // ceil(0.85 * 64 * 0.25) = 14 (which it could never reach).
+        let mut t = Tuner::new(64, 0.5);
+        for _ in 0..54 {
+            t.note_result(MutClass::Structural, false);
+        }
+        for _ in 0..10 {
+            t.note_result(MutClass::Argument, true);
+        }
+        let a = t
+            .adjust(0.85)
+            .expect("argument met its own share floor at weight=0.85");
+        assert!(a.weight < 0.85, "argument out-gained structural: {}", a.weight);
+    }
+
+    #[test]
+    fn a_tied_window_resets_instead_of_growing_forever() {
+        let mut t = Tuner::new(8, 0.5);
+        for _ in 0..4 {
+            t.note_result(MutClass::Structural, false);
+            t.note_result(MutClass::Argument, false);
+        }
+        assert!(t.adjust(0.5).is_none());
+        assert_eq!(t.seen(), (0, 0));
+        assert_eq!(t.gained(), (0, 0));
+    }
+
+    #[test]
+    fn pending_queue_attributes_rounds_fifo() {
+        let mut t = Tuner::new(4, 0.5);
+        t.note_class(MutClass::Structural);
+        t.note_class(MutClass::Argument);
+        t.note_round(true);
+        t.note_round(false);
+        assert_eq!(t.seen(), (1, 1));
+        assert_eq!(t.gained(), (1, 0));
     }
 }
