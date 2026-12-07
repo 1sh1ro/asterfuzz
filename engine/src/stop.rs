@@ -147,20 +147,55 @@ pub(crate) fn wait_child(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static SIGINT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Restores `SIGINT` disposition and clears `REQUESTED` when dropped so
+    /// signal tests do not poison other tests in the same `cargo test` binary.
+    struct SigintGuard {
+        prev: libc::sigaction,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl SigintGuard {
+        fn new() -> Self {
+            let lock = SIGINT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut prev: libc::sigaction = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::sigaction(libc::SIGINT, std::ptr::null(), &mut prev);
+            }
+            REQUESTED.store(false, Ordering::SeqCst);
+            install();
+            SigintGuard { prev, _lock: lock }
+        }
+    }
+
+    impl Drop for SigintGuard {
+        fn drop(&mut self) {
+            REQUESTED.store(false, Ordering::SeqCst);
+            unsafe {
+                libc::sigaction(libc::SIGINT, &self.prev, std::ptr::null_mut());
+            }
+        }
+    }
 
     #[test]
     fn a_helper_wait_ends_on_ctrl_c() {
-        install();
+        let guard = SigintGuard::new();
         let mut command = Command::new("sleep");
         command.arg("30");
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(400));
+        let raiser = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
             unsafe { libc::raise(libc::SIGINT) };
         });
         let t = Instant::now();
         let err = wait_output(&mut command, Duration::from_secs(60)).unwrap_err();
-        eprintln!("PROBE wait_output under Ctrl+C: {:?} err={:?}", t.elapsed(), err);
+        raiser.join().unwrap();
         assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
         assert!(t.elapsed() < Duration::from_secs(5), "waited {:?}", t.elapsed());
+        assert!(requested());
+        drop(guard);
+        assert!(!requested(), "stop test must reset REQUESTED after finishing");
     }
 }
