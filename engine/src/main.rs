@@ -1429,6 +1429,7 @@ fn run_round(
         }
         let nsteps = 1 + rng.random_range(0..3);
         let mut changed = false;
+        let mut last_class: Option<mutator::MutClass> = None;
         for _ in 0..nsteps {
             // AFL's splice, in the discrete program space: re-issue a call the
             // *donor* made, rebuilt from this program's own state so the result
@@ -1453,9 +1454,10 @@ fn run_round(
             };
             if res == libafl::mutators::MutationResult::Mutated {
                 changed = true;
-                // The tuner learns which class of mutation is paying from
-                // the coverage the round that used it produced.
-                tuner.note_class(class);
+                // Record only the last mutation class that changed the program;
+                // it is attached to PendingRound once the round actually runs,
+                // so multi-step edits and skipped duplicates cannot skew the tuner.
+                last_class = Some(class);
             }
         }
         if adaptive_mix && i % 32 == 31 {
@@ -1601,6 +1603,7 @@ fn run_round(
             input: inp.clone(),
             novel,
             parent_from_shared,
+            mut_class: last_class,
         });
 
         // Hand this round's coverage blob to the background parser. It is
@@ -2305,6 +2308,8 @@ struct PendingRound {
     /// worth something if mutating it finds something. Without this the
     /// shared corpus's size says nothing about what came of it.
     parent_from_shared: bool,
+    /// The last mutation class that changed this round's program, for the tuner.
+    mut_class: Option<mutator::MutClass>,
 }
 
 /// Settle one round: apply its coverage and decide whether to keep it.
@@ -2452,7 +2457,9 @@ fn settle_round(
     }
     // The tuner learns which class of mutation is paying: a round that
     // gained coverage is credited to the class that produced it.
-    tuner.note_round(worker_new > 0);
+    if let Some(class) = p.mut_class {
+        tuner.note_result(class, worker_new > 0);
+    }
     // The keep rule is the worker's own novelty, so a worker keeps what it
     // found even when another worker got there first -- otherwise it would
     // have nothing to mutate and nothing to publish, and the shared corpus
