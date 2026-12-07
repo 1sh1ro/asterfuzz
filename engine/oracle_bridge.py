@@ -135,7 +135,7 @@ def main(argv):
     if fs == "ext2":
         if image is not None:
             seed = M.tree_from_image(image)
-        elif config.SEED_IMAGE.is_file():
+        elif not image_named and config.SEED_IMAGE.is_file():
             seed = M.tree_from_image(config.SEED_IMAGE.read_bytes())
     elif fs == "exfat":
         if fs_tree is not None:
