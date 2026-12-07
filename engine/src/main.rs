@@ -831,13 +831,38 @@ fn run_round(
         .cloned()
         .unwrap_or_else(|| exec.cfg.seed_image.clone());
     oracle.set_lkl_trace(None);
-    let lkl_image = pool
+    let round_image = pool
         .as_ref()
         .and_then(|p| p.image(fixture))
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| fixture_image.clone());
+    // The tree the model replays against, read from the image this round
+    // actually runs against (snapshot or cold boot alike). Only exFAT asks
+    // for it: ext2's bridge parses the image itself, and ramfs mounts nothing.
+    // Setting this before branching guarantees snapshot rounds never miss the
+    // tree or inherit a stale tree from a previous cold-boot round.
+    if exec.cfg.fs == "exfat" {
+        let tree_path = exec
+            .cfg
+            .target_image
+            .parent()
+            .map(|d| d.join("fs_tree.json"))
+            .unwrap_or_else(|| std::path::PathBuf::from("fs_tree.json"));
+        match exfat::dump_tree_json(&round_image, &tree_path) {
+            Ok(()) => oracle.set_fs_tree(Some(tree_path)),
+            Err(e) => {
+                // No tree means no model for this round, which the bridge
+                // already handles; the round is still judged by L1 and the
+                // byte-fact oracles.
+                eprintln!("[afl] WARN: exFAT tree for this round: {e}");
+                oracle.set_fs_tree(None);
+            }
+        }
+    } else {
+        oracle.set_fs_tree(None);
+    }
     let lkl_job = lkl_ctx.and_then(|(py, script, lib, workdir, tag)| {
-        match oracle::LklJob::spawn(py, script, lib, &lkl_image, input, workdir, tag) {
+        match oracle::LklJob::spawn(py, script, lib, &round_image, input, workdir, tag) {
             Ok(j) => Some(j),
             Err(e) => {
                 eprintln!("[afl] WARN: LKL spawn failed for {tag}: {e}");
@@ -873,37 +898,8 @@ fn run_round(
     // `fixture_image` is already the snapshot pool's image for this index
     // when there is a pool, else the fixture list's, else the seed: the
     // same resolution the oracle call below makes.
-    let stage_src = pool
-        .as_ref()
-        .and_then(|p| p.image(fixture))
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| fixture_image.clone());
-    exec.stage_image(&stage_src)
-        .map_err(|e| format!("cannot stage {}: {e}", stage_src.display()))?;
-    // The tree the model replays against, read from the image this round
-    // staged. Only exFAT asks for it: ext2's bridge still parses the image
-    // itself (its reader lives in Python), and ramfs mounts nothing.
-    // Written before the boot so the bridge has it when the round is judged.
-    if exec.cfg.fs == "exfat" {
-        let tree_path = exec
-            .cfg
-            .target_image
-            .parent()
-            .map(|d| d.join("fs_tree.json"))
-            .unwrap_or_else(|| std::path::PathBuf::from("fs_tree.json"));
-        match exfat::dump_tree_json(&stage_src, &tree_path) {
-            Ok(()) => oracle.set_fs_tree(Some(tree_path)),
-            Err(e) => {
-                // No tree means no model for this round, which the bridge
-                // already handles; the round is still judged by L1 and the
-                // byte-fact oracles.
-                eprintln!("[afl] WARN: exFAT tree for this round: {e}");
-                oracle.set_fs_tree(None);
-            }
-        }
-    } else {
-        oracle.set_fs_tree(None);
-    }
+    exec.stage_image(&round_image)
+        .map_err(|e| format!("cannot stage {}: {e}", round_image.display()))?;
     oracle.set_post_image(Some(exec.cfg.target_image.clone()));
     let res = exec.run(input);
     if let Some(job) = lkl_job {
