@@ -80,7 +80,7 @@
 //! round ends. The guest's own post-program listing is the substitute, and
 //! it is what the oracle's L3 checks read anyway.
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -358,11 +358,12 @@ impl SnapshotExec {
     /// `-U` is what lets this read a disk QEMU still has open.
     fn export_post_image(&self) -> Result<(), String> {
         let _ = std::fs::remove_file(&self.post_image);
-        let out = Command::new("qemu-img")
+        let mut convert = Command::new("qemu-img");
+        convert
             .args(["convert", "-U", "-f", "qcow2", "-O", "raw"])
             .arg(&self.fs_disk)
-            .arg(&self.post_image)
-            .output()
+            .arg(&self.post_image);
+        let out = crate::stop::wait_output(&mut convert, crate::stop::HELPER_TIMEOUT)
             .map_err(|e| format!("qemu-img convert: {e}"))?;
         if !out.status.success() {
             return Err(format!(
@@ -380,11 +381,12 @@ impl SnapshotExec {
     /// file, so the pristine bytes are never rewritten.
     fn build_overlay(&self) -> Result<(), String> {
         let _ = std::fs::remove_file(&self.fs_disk);
-        let out = Command::new("qemu-img")
+        let mut convert = Command::new("qemu-img");
+        convert
             .args(["convert", "-f", "raw", "-O", "qcow2"])
             .arg(&self.base_image)
-            .arg(&self.fs_disk)
-            .output()
+            .arg(&self.fs_disk);
+        let out = crate::stop::wait_output(&mut convert, crate::stop::HELPER_TIMEOUT)
             .map_err(|e| format!("qemu-img convert: {e}"))?;
         if !out.status.success() {
             return Err(format!(
@@ -499,15 +501,35 @@ impl SnapshotExec {
             .unwrap_or_default()
     }
 
+    /// Read bytes written to the console starting at `offset`.
+    ///
+    /// Returns `(bytes, next_offset, shrank)`. If the file shrank below
+    /// `offset` (QEMU restarted and truncated the serial log), reads from
+    /// byte 0 and reports `shrank = true`.
+    fn read_console_from(&self, offset: u64) -> (Vec<u8>, u64, bool) {
+        let Ok(mut f) = std::fs::File::open(&self.console) else {
+            return (Vec::new(), offset, false);
+        };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let (start, shrank) = if len < offset {
+            (0, true)
+        } else {
+            (offset, false)
+        };
+        if start > 0 && f.seek(SeekFrom::Start(start)).is_err() {
+            return (Vec::new(), offset, false);
+        }
+        let mut buf = Vec::with_capacity(len.saturating_sub(start) as usize);
+        if f.read_to_end(&mut buf).is_err() {
+            return (Vec::new(), offset, false);
+        }
+        let next_pos = start + buf.len() as u64;
+        (buf, next_pos, shrank)
+    }
+
     /// The bytes written to the console since the current round started.
     fn round_bytes(&self) -> Vec<u8> {
-        let mut all = std::fs::read(&self.console).unwrap_or_default();
-        if all.len() < self.round_offset as usize {
-            // The file shrank: QEMU was restarted and the console begins
-            // again. Start from zero rather than slicing out of range.
-            return all;
-        }
-        all.split_off(self.round_offset as usize)
+        self.read_console_from(self.round_offset).0
     }
 
     /// Run one round: restore, install the program, let the guest run.
@@ -525,15 +547,10 @@ impl SnapshotExec {
         // Restore. The guest may have powered off (the init script ends
         // with `poweroff -f`), and `loadvm` brings it back from that state
         // just as well as from a running one.
-        let t_stop = Instant::now();
         mon.hmp("stop")
             .map_err(|e| format!("monitor stop: {e}"))?;
-        let t_stop = t_stop.elapsed().as_secs_f64();
-        let t_load = Instant::now();
         mon.hmp(&format!("loadvm {}", self.snap_tag))
             .map_err(|e| format!("monitor loadvm: {e}"))?;
-        let t_load = t_load.elapsed().as_secs_f64();
-
         // The workload disk is read-only to the guest, so the host owns its
         // contents.
         //
@@ -548,10 +565,7 @@ impl SnapshotExec {
         // QEMU reading the *previous* contents. The symptom is a guest
         // that reports "parse var-value" errors on a program that is
         // perfectly well formed -- it is reading the placeholder.
-        let t_write = Instant::now();
         write_workload(&self.workload_disk, workload)?;
-        let t_write = t_write.elapsed().as_secs_f64();
-
         // The round's console starts where the last one ended.
         self.round_offset = self.console_size();
 
@@ -562,14 +576,28 @@ impl SnapshotExec {
         let deadline = t0 + Duration::from_secs(150);
         let mut timed_out = false;
         let mut died = false;
+        let mut raw = Vec::new();
+        let mut read_pos = self.round_offset;
         loop {
-            let text = String::from_utf8_lossy(&self.round_bytes()).to_string();
-            if text.contains("[FDONE]") {
-                // The kernel prints the coverage marker *after* `[FDONE]`,
-                // on its way out. A coverage run has to wait for it, or
-                // the blob is never announced and never read back.
-                if !self.expect_coverage || text.contains("#### Coverage:") {
-                    break;
+            let (chunk, next_pos, shrank) = self.read_console_from(read_pos);
+            if shrank {
+                raw.clear();
+                self.round_offset = 0;
+                read_pos = next_pos;
+            }
+            if !chunk.is_empty() {
+                raw.extend_from_slice(&chunk);
+                read_pos = next_pos;
+            }
+            if shrank || !chunk.is_empty() {
+                let text = String::from_utf8_lossy(&raw);
+                if text.contains("[FDONE]") {
+                    // The kernel prints the coverage marker *after* `[FDONE]`,
+                    // on its way out. A coverage run has to wait for it, or
+                    // the blob is never announced and never read back.
+                    if !self.expect_coverage || text.contains("#### Coverage:") {
+                        break;
+                    }
                 }
             }
             // A guest that died mid-round -- a kernel panic -- will never
@@ -580,6 +608,12 @@ impl SnapshotExec {
                 died = true;
                 break;
             }
+            // Ctrl+C: exit the poll loop promptly instead of waiting out the
+            // 150s round timeout.
+            if crate::stop::requested() {
+                timed_out = true;
+                break;
+            }
             if Instant::now() >= deadline {
                 timed_out = true;
                 break;
@@ -587,8 +621,13 @@ impl SnapshotExec {
             std::thread::sleep(Duration::from_millis(20));
         }
         let dur = t0.elapsed().as_secs_f64();
-        let text = String::from_utf8_lossy(&self.round_bytes()).to_string();
-
+        let (tail, _, shrank) = self.read_console_from(read_pos);
+        if shrank {
+            raw = tail;
+        } else if !tail.is_empty() {
+            raw.extend_from_slice(&tail);
+        }
+        let text = String::from_utf8_lossy(&raw).into_owned();
         // The post-program filesystem, before the next round rewinds it.
         // A round that crashed the guest has no post state worth reading,
         // and the export of a broken disk is no better.
@@ -598,7 +637,6 @@ impl SnapshotExec {
         // no post-state evidence, and the path must not reach the oracle:
         // the file on disk is either an earlier round's bytes or nothing at
         // all, and either way it is not "the state after this program".
-        let t_export = Instant::now();
         self.post_image_fresh = false;
         if !timed_out && !died && !text.trim().is_empty() {
             self.post_image_fresh = self.export_post_image().is_ok();
@@ -848,6 +886,60 @@ mod tests {
             !text.contains("mkdirat"),
             "the round must not see the previous round's output: {text}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Incremental console reading seeks past previous rounds and resets if
+    /// the console file shrinks (e.g. after a QEMU restart).
+    #[test]
+    fn incremental_console_read_seeks_and_handles_truncation() {
+        let dir = std::env::temp_dir()
+            .join(format!("asterfuzz-snap-inc-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let console = dir.join("console");
+        let mut e = SnapshotExec::new(
+            &dir.join("seed.img"),
+            &dir.join("workload"),
+            &console,
+            &dir.join("qmp.sock"),
+            &dir.join("mon.sock"),
+            &dir.join("fs.qcow2"),
+        );
+
+        let prefix = vec![b'A'; 64 * 1024];
+        std::fs::write(&console, &prefix).unwrap();
+        e.round_offset = prefix.len() as u64;
+
+        let (chunk, pos, shrank) = e.read_console_from(e.round_offset);
+        assert!(chunk.is_empty());
+        assert_eq!(pos, e.round_offset);
+        assert!(!shrank);
+
+        // Append two chunks and verify each read returns only the newly arrived bytes.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&console).unwrap();
+            f.write_all(b"[X1] MOUNT_OK\n").unwrap();
+        }
+        let (c1, pos1, shrank1) = e.read_console_from(pos);
+        assert_eq!(c1, b"[X1] MOUNT_OK\n");
+        assert!(!shrank1);
+
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&console).unwrap();
+            f.write_all(b"[FDONE]\n").unwrap();
+        }
+        let (c2, pos2, shrank2) = e.read_console_from(pos1);
+        assert_eq!(c2, b"[FDONE]\n");
+        assert!(pos2 > pos1);
+        assert!(!shrank2);
+
+        // Truncate/restart console: must detect shrink and read from byte 0.
+        std::fs::write(&console, b"fresh boot\n").unwrap();
+        let (c3, pos3, shrank3) = e.read_console_from(pos2);
+        assert!(shrank3);
+        assert_eq!(c3, b"fresh boot\n");
+        assert_eq!(pos3, 11);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

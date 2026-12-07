@@ -23,6 +23,7 @@
 //! duplicates, which the "already seen" check on the way in removes.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -234,24 +235,68 @@ impl SharedCorpus {
             self.published.remove(&key);
             return false;
         }
-        if std::fs::rename(&tmp, &final_path).is_err() {
+        // Stage all sidecars (.feats, .img, .image) *before* renaming `.prog`
+        // into place. Takers discover entries by scanning `*.prog`, so the
+        // `.prog` rename is the visibility barrier: once a reader sees the
+        // program, its features and bound image are already present.
+        let mut body = String::with_capacity(feats.len() * 17);
+        for f in feats.iter() {
+            let _ = writeln!(body, "{f:016x}");
+        }
+        let feats_tmp = self.dir.join(format!(".{key:016x}.feats.tmp{}", self.tag));
+        let feats_path = self.dir.join(format!("{key:016x}.feats"));
+        if std::fs::write(&feats_tmp, body).is_err()
+            || std::fs::rename(&feats_tmp, &feats_path).is_err()
+        {
+            let _ = std::fs::remove_file(&feats_tmp);
             let _ = std::fs::remove_file(&tmp);
             self.published.remove(&key);
             return false;
         }
-        // The features, next to the program. The write is atomic in the
-        // same way: a temporary name, then a rename. A reader that sees
-        // the program sees the features too, or sees neither.
-        let mut body = String::with_capacity(feats.len() * 17);
-        for f in feats.iter() {
-            body.push_str(&format!("{f:016x}\n"));
+        // The image the entry is bound to, by content hash, when it is not
+        // the seed. The program file alone names only the program; without
+        // this the taker would replay a dirty-image entry on the seed and
+        // reach none of the code it was kept for. The hash, not the path:
+        // the path is in the publisher's worker directory and means
+        // nothing to a taker. The image bytes themselves are copied beside
+        // it under the same hash, so a taker that has no such image can
+        // add this one to its pool.
+        if let Some(ik) = input.image_key {
+            if let Some(src) = input.fixture.as_deref() {
+                let img_path = self.dir.join(format!("{ik:016x}.img"));
+                if !img_path.exists() {
+                    let img_tmp = self.dir.join(format!(".{ik:016x}.img.tmp{}", self.tag));
+                    if std::fs::copy(src, &img_tmp).is_err()
+                        || std::fs::rename(&img_tmp, &img_path).is_err()
+                    {
+                        let _ = std::fs::remove_file(&img_tmp);
+                        let _ = std::fs::remove_file(&tmp);
+                        self.published.remove(&key);
+                        return false;
+                    }
+                }
+            }
+            // The sidecar names the image by the *program* key, since that
+            // is what the `.prog` file is called and all the taker knows.
+            let side_tmp = self.dir.join(format!(".{key:016x}.image.tmp{}", self.tag));
+            let side = self.dir.join(format!("{key:016x}.image"));
+            if std::fs::write(&side_tmp, format!("{ik:016x}\n")).is_err()
+                || std::fs::rename(&side_tmp, &side).is_err()
+            {
+                let _ = std::fs::remove_file(&side_tmp);
+                let _ = std::fs::remove_file(&tmp);
+                self.published.remove(&key);
+                return false;
+            }
         }
-        let feats_tmp = self.dir.join(format!(".{key:016x}.feats.tmp{}", self.tag));
-        let feats_path = self.dir.join(format!("{key:016x}.feats"));
-        if std::fs::write(&feats_tmp, body).is_ok() {
-            let _ = std::fs::rename(&feats_tmp, &feats_path);
-        } else {
-            let _ = std::fs::remove_file(&feats_tmp);
+        if final_path.exists() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        if std::fs::rename(&tmp, &final_path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            self.published.remove(&key);
+            return false;
         }
         self.published_count += 1;
         true
@@ -359,7 +404,7 @@ impl SharedCorpus {
             // Someone else claimed it first.
             return None;
         }
-        let input = match SysInput::from_file(&claim) {
+        let mut input = match SysInput::from_file(&claim) {
             Ok(i) => i,
             Err(_) => {
                 // A file that does not parse is not an input; drop it
@@ -368,6 +413,17 @@ impl SharedCorpus {
                 return None;
             }
         };
+        // Rebind the entry to its image. The sidecar is looked up by the
+        // program key the file is named after; the image, if this worker
+        // does not already hold one with that hash, is the `.img` the
+        // publisher copied beside it.
+        let side = self.dir.join(format!("{key:016x}.image"));
+        if let Ok(text) = std::fs::read_to_string(&side) {
+            if let Ok(ik) = u64::from_str_radix(text.trim(), 16) {
+                input.image_key = Some(ik);
+                input.fixture = Some(self.dir.join(format!("{ik:016x}.img")));
+            }
+        }
         // The metrics.
         //
         // A repeat draw is an input somebody had already run: the campaign
@@ -787,6 +843,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An entry bound to a derived image arrives at the taker still bound
+    /// to it, and the image bytes travel beside it.
+    ///
+    /// The program file names only the program. Without the sidecar the
+    /// taker would replay a dirty-image entry on the seed -- and reach none
+    /// of the code it was kept for, while its key (which names the pair)
+    /// would no longer match the program it is running.
+    #[test]
+    fn a_taken_entry_keeps_its_image() {
+        let dir = tmpdir("image");
+        let img_dir = tmpdir("image-src");
+        let img = img_dir.join("it7.img");
+        std::fs::write(&img, b"perturbed volume").unwrap();
+        let mut pubr = SharedCorpus::open(&dir, true, "pub").unwrap();
+        let mut taker = SharedCorpus::open(&dir, false, "taker").unwrap();
+        let inp = SysInput::on_image(prog_with(3).prog, Some(img.clone()));
+        let want_key = inp.key();
+        assert!(pubr.publish(&inp, &HashSet::new()));
+        let got = taker.take(None).expect("the published input must be takeable");
+        assert_eq!(got.key(), want_key, "the pair's key survives the hand-off");
+        let bound = got.fixture.expect("the entry is still bound to an image");
+        assert!(bound.exists(), "the image bytes travelled: {}", bound.display());
+        assert_eq!(
+            crate::input::image_hash(&bound),
+            inp.image_key,
+            "and they are the publisher's bytes"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&img_dir);
+    }
+
     /// The same input published twice is one file, not two.
     ///
     /// Two workers that independently find the same interesting mutation
@@ -1087,5 +1174,66 @@ mod tests {
             "the input that reached the rare code must be the one taken"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// If staging a dirty entry's image fails, the program must not become
+    /// visible to takers without its image sidecar.
+    #[test]
+    fn failed_image_stage_does_not_publish_orphan_prog() {
+        let dir = tmpdir("orphan");
+        let mut pubr = SharedCorpus::open(&dir, true, "pub").unwrap();
+        let mut taker = SharedCorpus::open(&dir, false, "taker").unwrap();
+        let missing = dir.join("does-not-exist.img");
+        let inp = SysInput::on_image_with_key(prog_with(9).prog, Some(missing), Some(0xdead_beef));
+        assert!(!pubr.publish(&inp, &feats(&[1, 2])));
+        assert_eq!(count_progs(&dir), 0, "no .prog may appear if image staging failed");
+        assert!(taker.take(None).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A taker racing with a publisher must see features and bound image as
+    /// soon as `.prog` becomes visible.
+    #[test]
+    fn concurrent_taker_always_sees_sidecars_with_prog() {
+        let dir = tmpdir("publish-order");
+        let img_dir = tmpdir("publish-order-src");
+        let payload = vec![0x5au8; 256 * 1024];
+        let img_paths: Vec<PathBuf> = (0..16)
+            .map(|i| {
+                let p = img_dir.join(format!("img{i}.img"));
+                let mut b = payload.clone();
+                b[0] = i as u8;
+                std::fs::write(&p, &b).unwrap();
+                p
+            })
+            .collect();
+
+        let taker_dir = dir.clone();
+        let handle = std::thread::spawn(move || {
+            let mut taker = SharedCorpus::open(&taker_dir, false, "taker").unwrap();
+            let mut taken = 0usize;
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while taken < 16 && std::time::Instant::now() < deadline {
+                if let Some((got, carried)) = taker.take_rarest(None) {
+                    assert!(!carried.is_empty(), "taker saw .prog before .feats was visible");
+                    let bound = got.fixture.expect("taker saw .prog before .image was visible");
+                    assert!(bound.exists(), "taker saw .image before .img bytes were visible");
+                    taken += 1;
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            taken
+        });
+
+        let mut pubr = SharedCorpus::open(&dir, true, "pub").unwrap();
+        for (i, img) in img_paths.iter().enumerate() {
+            let inp = SysInput::on_image(prog_with(100 + i as i32).prog, Some(img.clone()));
+            assert!(pubr.publish(&inp, &feats(&[1000 + i as u64])));
+        }
+        let taken = handle.join().unwrap();
+        assert_eq!(taken, 16);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&img_dir);
     }
 }

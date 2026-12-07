@@ -15,7 +15,7 @@ were missing.
 import pytest
 
 from oracle import syscalls as S
-from oracle.model import (SysReplay, Tree, E_OK, E_NOENT, E_PERM)
+from oracle.model import (SysReplay, Tree, E_INVAL, E_OK, E_NOENT, E_PERM)
 from oracle.program import Program, Arg, Syscall
 
 AT_FDCWD = (1 << 64) - 100
@@ -88,6 +88,45 @@ def test_newly_modelled_aliases_are_not_no_model(name, args):
     _, _, r = _build(name, args)
     assert not r.notes, "%s still unmodelled: %s" % (name, r.notes)
     assert r.enabled == [True], "%s is still not judged" % name
+
+
+
+def test_the_entry_mount_is_modelled():
+    """The engine's programs start with a mount, and the bridge replays
+    them against the model. An unmodelled mount would be silently skipped,
+    and every op after it would be judged against a state the model never
+    established."""
+    p = Program()
+    src = p.new_str("/dev/vda")
+    tgt = p.new_str("/mnt")
+    fstype = p.new_str("ext2")
+    p.syscalls.append(Syscall(165, "mount",
+                              # flags 0: a plain mount. 0x9FF is the mask
+                              # of accepted bits, not an accepted word --
+                              # bit 5 is MS_REMOUNT, and the program's mount
+                              # is the first one, so the guest answers
+                              # EINVAL for it (measured).
+                              [Arg.var(src), Arg.var(tgt), Arg.var(fstype),
+                               Arg.lit(0), Arg.lit(0)], -1))
+    r = SysReplay(p)
+    rep = r.replay()
+    assert not rep.notes, rep.notes
+    assert rep.enabled == [True], "the mount is not judged"
+    assert rep.expects == [E_OK], rep.expects
+
+
+def test_the_entry_mount_rejects_a_flag_the_kernel_does_not_take():
+    p = Program()
+    src = p.new_str("/dev/vda")
+    tgt = p.new_str("/mnt")
+    fstype = p.new_str("ext2")
+    # 0x200000 is not an MS_* switch.
+    p.syscalls.append(Syscall(165, "mount",
+                              [Arg.var(src), Arg.var(tgt), Arg.var(fstype),
+                               Arg.lit(0x9FF | 0x200000), Arg.lit(0)], -1))
+    r = SysReplay(p)
+    rep = r.replay()
+    assert rep.expects == [E_INVAL], rep.expects
 
 
 def test_renameat_matches_renameat2_with_no_flags():

@@ -20,6 +20,7 @@
 //! not use -- the executor here does one thing, and does it directly.
 
 mod cli;
+mod exfat;
 mod executor;
 mod image;
 mod input;
@@ -30,11 +31,11 @@ mod pool;
 mod prog;
 mod shared;
 mod snapshot;
+mod stop;
+mod syscalls;
 mod tuner;
 
-mod syscalls;
-
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
@@ -78,6 +79,9 @@ fn main() {
     }
     let cwd = std::env::current_dir().unwrap_or_else(|e| startup_error(e));
     let options = cli::Options::parse(&args, &cwd).unwrap_or_else(|e| startup_error(e));
+    // After option parsing, so a bad invocation still dies on the default
+    // disposition, and before any guest starts.
+    stop::install();
     // The clock starts here, at the very top of the run, before the
     // baseline phase and the seed pass. It used to start after the seed
     // pass, so `wall_s` measured only the mutation phase: a run that spent
@@ -86,32 +90,47 @@ fn main() {
     // The budget is a promise about the whole run, so the clock has to
     // cover the whole run.
     let t0 = Instant::now();
+    // The budget is wall-clock time and nothing else. There is no round
+    // limit: a round's length depends on whether the guest hangs (up to
+    // `BOOT_TIMEOUT_S`) and on the machine, so a round count was never a
+    // budget anyone could plan around.
+    //
+    // Without `-t` there is no deadline either, and the run ends on Ctrl+C
+    // (`stop::requested`). Both end the same way: the loop notices between
+    // two guest executions and takes the ordinary exit, so the summary is
+    // printed and the last round's coverage is collected either way.
     let time_budget = options.seconds;
-    let iters = options.rounds();
     // The deadline is measured from the same instant as `wall_s`, so the
     // budget and the reported duration are the same quantity. Otherwise
     // the run stops at `budget` seconds from the deadline's own origin and
     // then reports a different (shorter) `wall_s`, and the two numbers
     // cannot be compared.
-    let deadline = if time_budget > 0 {
-        Some(t0.checked_add(std::time::Duration::from_secs(time_budget))
-            .unwrap_or_else(|| startup_error("-t exceeds the supported clock range")))
-    } else {
-        None
-    };
-    let total_disp = if time_budget > 0 {
-        format!("t{}s", time_budget)
-    } else {
-        iters.to_string()
-    };
+    let deadline = (time_budget > 0)
+        .then(|| {
+            t0.checked_add(std::time::Duration::from_secs(time_budget))
+                .unwrap_or_else(|| startup_error("-t exceeds the supported clock range"))
+        });
+    let total_disp = deadline.map_or("unbounded".to_string(), |_| format!("t{time_budget}s"));
     let seed = options.seed;
     let repo_root = &options.repo;
     let manifest_dir = repo_root.join("engine");
-    let seed_dir = options.seeds.clone().unwrap_or_else(|| repo_root.join("canary/cases"));
+    // The committed corpus was written against a populated ext2 image: it
+    // opens paths that exist. ramfs mounts empty, so those seeds answer
+    // ENOENT on their first call and reach nothing; its own corpus builds
+    // the filesystem first (mkdir, open O_CREAT, write) and then exercises
+    // what it built.
+    let seed_dir = options.seeds.clone().unwrap_or_else(|| {
+        if options.fs == "ramfs" {
+            repo_root.join("engine/ramfs-seeds")
+        } else {
+            repo_root.join("canary/cases")
+        }
+    });
     let lkl_replay_script = repo_root.join("tools/lkl_replay.py");
     let lkl_lib = &options.lkl;
     let snapshot_mode = options.snapshot;
-    let (profdata_bin, profdata_ld) = executor::profdata_tools(options.toolchain.as_deref());
+    let (profdata_bin, profdata_ld) =
+        executor::profdata_tools(options.toolchain.as_deref(), options.kernel.as_deref());
     let cov_filter = options.coverage.as_deref().filter(|s| !s.is_empty());
 
     // `-checkcov <blob>`: check that the coverage channel's counter cutoff
@@ -167,6 +186,38 @@ fn main() {
         std::process::exit(if same { 0 } else { 1 });
     }
 
+    // `-lsseed <image>`: print what the exFAT reader sees in a seed image,
+    // one path per line, and exit. The seed builder uses it as its own
+    // check (one parser, one truth), and it is the quick way to see why a
+    // `-fs exfat` run answers ENOENT on every path.
+    if let Some(path) = &options.lsseed {
+        let img = std::fs::read(path).unwrap_or_else(|e| {
+            eprintln!("[afl] FATAL read {}: {e}", path.display());
+            std::process::exit(2);
+        });
+        let Some(l) = exfat::Layout::parse(&img) else {
+            eprintln!("[afl] FATAL {} is not an exFAT volume", path.display());
+            std::process::exit(2);
+        };
+        println!(
+            "exfat: bps={} spc={} cluster_bytes={} root={} checksum_ok={}",
+            l.bps,
+            l.spc,
+            l.cluster_bytes,
+            l.root_cluster,
+            exfat::checksum_ok(&img, &l)
+        );
+        match exfat::walk(&img, &l, None) {
+            Some(tree) => {
+                for (path, node) in &tree[1..] {
+                    println!("{}{}{}", path, if node.is_dir { "/" } else { "" }, if node.is_dir { String::new() } else { format!(" {}", node.size) });
+                }
+            }
+            None => eprintln!("[afl] WARNING: root directory unreadable"),
+        }
+        std::process::exit(0);
+    }
+
     let output_root = options.workdir.join("out");
     if options.workers > 1 && options.worker_id.is_none() {
         std::process::exit(run_scheduler(&args, options.workers, &output_root));
@@ -182,8 +233,20 @@ fn main() {
     }
 
     let table = match SysTable::load(&manifest_dir.join("syscalls.txt").to_string_lossy()) {
-        Ok(t) => {
-            eprintln!("[afl] syscall table: {} templates", t.tmpls.len());
+        Ok(mut t) => {
+            // The entry mount's string arguments name the device, the mount
+            // point and the filesystem type; only the type differs per -fs.
+            // The line in syscalls.txt carries the ext2 default; a non-ext2
+            // run rewrites it here rather than from a second table file,
+            // because every other line of the vocabulary is filesystem-
+            // neutral (paths come from the pool, flags from the gate).
+            if let Some(mount) = t.tmpls.iter_mut().find(|tpl| tpl.is_entry) {
+                let fstype = options.fs.as_str();
+                if let Some(slot) = mount.strs.get_mut(2) {
+                    *slot = vec![fstype.to_string()];
+                }
+            }
+            eprintln!("[afl] syscall table: {} templates (fs {})", t.tmpls.len(), options.fs);
             t
         }
         Err(e) => {
@@ -203,12 +266,33 @@ fn main() {
     };
 
     let minicov = options.coverage.as_ref().map(|_| options.worker_dir(options.workdir.join("mc")));
-    let cfg = QemuCfg::for_run(&options.workdir, &runtime_dir, options.iso.as_deref(),
-        options.seed_image.as_deref(), &options.accel, minicov);
+    // The option parser required the pair for a run, and `-checkcov` has
+    // already returned above, so both are present here.
+    let kernel = options.kernel.expect("options: -kernel");
+    let initrd = options.initrd.expect("options: -initrd");
+    let cfg = QemuCfg::for_run(&options.workdir, &runtime_dir, kernel, initrd,
+        options.seed_image.as_deref(), &options.fs, &options.accel, minicov);
     let mut exec = QemuExec::new(cfg, &profdata_bin);
     eprintln!("[afl] seed image: {}", exec.cfg.seed_image.display());
-    eprintln!("[afl] guest ISO: {}", exec.cfg.iso.display());
-    let mut oracle = Oracle::new(&manifest_dir.join("oracle_bridge.py").to_string_lossy(), &out_dir);
+    eprintln!(
+        "[afl] kernel: {}  initrd: {}",
+        exec.cfg.kernel.display(),
+        exec.cfg.initrd.display()
+    );
+    // ramfs has no image dimension: the kernel ignores the source device
+    // for a memory filesystem. The executor still stages one disk as vda
+    // (the boot contract names it), so a ramfs run mints a blank placeholder
+    // once, here, and every round stages the same zeros.
+    if options.fs == "ramfs" && options.seed_image.is_none() {
+        let blank = exec.cfg.seed_image.clone();
+        if !blank.exists() {
+            std::fs::write(&blank, vec![0u8; 1 << 20]).unwrap_or_else(|e| {
+                startup_error(format!("write {}: {e}", blank.display()))
+            });
+        }
+    }
+    let mut oracle = Oracle::new(&manifest_dir.join("oracle_bridge.py").to_string_lossy(), &out_dir)
+        .with_fs(&options.fs);
     oracle.set_post_image(Some(exec.cfg.target_image.clone()));
     if let Some(lib) = lkl_lib {
         eprintln!("[afl] L2 reference: parallel LKL ({})", lib.display());
@@ -253,27 +337,45 @@ fn main() {
     // months of measured corrections that a Rust port would get wrong first.
     const P_DIRTY: f64 = 0.25;
     const N_FIXTURES: usize = 4;
-    let no_fixbuild = options.fixtures.is_some();
+    // ramfs has no image dimension (it mounts empty), so it runs pristine.
+    // ext2 builds its fixtures through `oracle.fixtures` -- the Python
+    // mutator's pokes encode months of measured corrections and are the
+    // one place the Python side still owns. exFAT builds them here, in
+    // Rust (`exfat.rs`): the same shape of pool, one source of truth.
+    let no_fixbuild = options.fixtures.is_some() || options.fs == "ramfs";
     let fixdir = options.fixtures.clone().unwrap_or_else(|| runtime_dir.join("fixtures"));
     // The builder is `oracle.fixtures`, resolved from the repository this
     // crate was built in, not from a hardcoded deployment path. It used to say
     // `asterfuzz.fixtures`, the pre-rename package name, which does not exist
     // here: every run silently continued pristine-only.
-    let built: Option<std::io::Result<std::process::ExitStatus>> = if no_fixbuild {
+    let built: Option<Result<(), String>> = if no_fixbuild {
         None
+    } else if options.fs == "exfat" {
+        match exfat::build_fixtures(&exec.cfg.seed_image, &fixdir, N_FIXTURES, seed) {
+            Ok((tries, wrecked, inert, dupes)) => {
+                eprintln!(
+                    "[afl] exfat fixtures built: fix0 pristine + {N_FIXTURES} perturbed \
+                     ({tries} tries, {wrecked} rejected unmountable, {inert} rejected inert, {dupes} rejected duplicate)"
+                );
+                Some(Ok(()))
+            }
+            Err(e) => {
+                eprintln!("[afl] WARNING: exfat fixture build failed: {e}");
+                Some(Err(e.to_string()))
+            }
+        }
     } else {
-        Some(
-            Command::new("python3")
-                .args([
-                    "-m", "oracle.fixtures",
-                    exec.cfg.seed_image.display().to_string().as_str(),
-                    fixdir.display().to_string().as_str(),
-                    &N_FIXTURES.to_string(),
-                ])
-                .current_dir(&repo_root)
-                .stdin(Stdio::null())
-                .status(),
-        )
+        let st = Command::new("python3")
+            .args([
+                "-m", "oracle.fixtures",
+                exec.cfg.seed_image.display().to_string().as_str(),
+                fixdir.display().to_string().as_str(),
+                &N_FIXTURES.to_string(),
+            ])
+            .current_dir(&repo_root)
+            .stdin(Stdio::null())
+            .status();
+        Some(st.map(|st| if st.success() { Ok(()) } else { Err(format!("exit {st}")) }).unwrap_or_else(|e| Err(e.to_string())))
     };
     let mut fixtures: Vec<std::path::PathBuf> = match std::fs::read_dir(&fixdir) {
         Ok(rd) => rd
@@ -284,7 +386,7 @@ fn main() {
         Err(_) => Vec::new(),
     };
     fixtures.sort();
-    let fix_build_ok = matches!(&built, Some(Ok(st)) if st.success());
+    let fix_build_ok = matches!(&built, Some(Ok(())));
     if no_fixbuild && !fixtures.is_empty() {
         eprintln!(
             "[afl] image fixtures: {} (pre-minted, builder disabled)",
@@ -301,8 +403,8 @@ fn main() {
         eprintln!("[afl] image fixtures: {} (fix0 pristine, frozen)", fixtures.len());
     } else {
         let why = match &built {
-            Some(Err(e)) => e.to_string(),
-            Some(Ok(st)) => format!("exit {st}"),
+            Some(Err(e)) => e.clone(),
+            Some(Ok(())) => "no fixtures written".to_string(),
             None => "builder disabled".to_string(),
         };
         eprintln!(
@@ -372,23 +474,64 @@ fn main() {
     // same names far more often than it has different ones, while parsing five
     // images per round to keep the pool in sync with bytes that are about to be
     // thrown away would buy nothing.
-    let pool = std::fs::read(&exec.cfg.seed_image)
-        .ok()
-        .and_then(|b| image::pool_from_image(&b));
+    let pool = if options.fs == "ext2" {
+        std::fs::read(&exec.cfg.seed_image)
+            .ok()
+            .and_then(|b| image::pool_from_image(&b))
+    } else {
+        if options.fs == "ramfs" {
+            // ramfs mounts empty: the only truthful "existing" path is the
+            // root, and every call names a fresh one under it.
+            Some(image::pool_for_empty_fs())
+        } else {
+            // exFAT: the engine's ext2 reader cannot walk the image, so the
+            // pool is the shared seed tree.
+            Some(image::pool_from_seed_tree(true))
+        }
+    };
     match &pool {
-        Some(p) => eprintln!(
+        Some(p) if options.fs == "ext2" => eprintln!(
             "[afl] image path pool: {} objects ({} dir, {} non-dir) from {}",
             p.len(),
             p.dirs.len(),
             p.non_dirs.len(),
             exec.cfg.seed_image.display()
         ),
+        Some(p) => eprintln!(
+            "[afl] path pool: {} objects ({} dir, {} non-dir) from the shared seed tree (fs {})",
+            p.len(),
+            p.dirs.len(),
+            p.non_dirs.len(),
+            options.fs
+        ),
         None => eprintln!(
             "[afl] WARNING: could not parse {} -- path arguments will be invented",
             exec.cfg.seed_image.display()
         ),
     }
-    let mut mutator = SysMutator::new(table, 48, pool, kb);
+
+    // The image dimension's working set for a run that derives images: the
+    // directory derived images are written to, and the seed's bytes as the
+    // splice donor (the same role `base` plays in `build_fixtures`).
+    let imgdir = runtime_dir.join("images");
+    std::fs::create_dir_all(&imgdir).unwrap_or_else(|e| startup_error(format!("{}: {e}", imgdir.display())));
+    let seed_bytes = std::fs::read(&exec.cfg.seed_image).unwrap_or_default();
+    if options.fs == "exfat" {
+        eprintln!("[afl] image dimension: derives from the seed at P_DIRTY, kept images join the pool");
+    }
+    let mut mutator = SysMutator::new(table, 48, pool, kb)
+        // Relative-path resolution is broken on exFAT (measured: from /mnt,
+        // `openat("D1/A_RW")` answers ENOENT and `openat("/mnt/D1/A_RW")`
+        // opens the file), so a corpus written with relative paths reaches
+        // nothing there. The mount point is what the engine's own entry call
+        // uses.
+        // The init does `cd /mnt` before the program runs, and the program
+        // then mounts over /mnt -- so the cwd points at the layer that was
+        // just covered, and a *relative* path resolves against it and
+        // answers ENOENT (measured on ext2 and exFAT alike:
+        // `openat("d1/a_rw")` -> ENOENT, `openat("/mnt/d1/a_rw")` -> 3).
+        // Every filesystem gets the prefix for that reason, not just exFAT.
+        .with_path_prefix("/mnt");
 
     // The queue of inputs the run kept. This used to be libAFL's `StdState` +
     // `InMemoryCorpus`; with the plugin feedback gone there is nothing for the
@@ -399,11 +542,50 @@ fn main() {
     // the count is the whole state.
     let mut corpus: usize = 0;
 
-    let seeds = load_seeds(&seed_dir.to_string_lossy());
+    let mut seeds = load_seeds(&seed_dir.to_string_lossy());
+    // A program that does not open with the entry call has nothing for its
+    // later calls to act on, so every seed gets one. Counted, because a
+    // corpus that needed this on every entry is a corpus written against a
+    // different contract.
+    {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut prefixed = 0usize;
+        for s in seeds.iter_mut() {
+            // The committed corpus was written against ext2 and names its
+            // paths lowercase. On exFAT every path variable is uppercased
+            // in place (the same rule the seed image and the pool follow):
+            // a lowercase name fails Asterinas' exFAT name hash and the
+            // call reaches nothing. Only STRING variables are touched;
+            // `/dev/vda` and `/mnt` have no case to change, so the
+            // uppercase is a no-op there.
+            if options.fs == "exfat" {
+                for v in s.prog.variables.iter_mut() {
+                    if v.vtype == 0x02 && !v.value.is_empty() {
+                        v.value = v.value.iter().map(|&b| b.to_ascii_uppercase()).collect();
+                    }
+                }
+            }
+            // Path arguments get the mount point, the way the mutator does
+            // for the calls it builds. Every filesystem needs it: the init
+            // does `cd /mnt` before the program runs and the program then
+            // mounts over /mnt, so a relative path resolves against the
+            // covered layer and answers ENOENT (measured on ext2 and exFAT
+            // alike). Only variables a *path* position names are touched --
+            // the same program carries xattr names and the filesystem type
+            // as strings, and prefixing those was the first attempt's bug.
+            s.prog = mutator.prefix_seed_paths(s.prog.clone());
+            if mutator.ensure_entry(&mut rng, &mut s.prog) {
+                prefixed += 1;
+            }
+        }
+        if prefixed > 0 {
+            eprintln!("[afl] {prefixed} of {} seeds lacked the entry call; added", seeds.len());
+        }
+    }
     eprintln!(
-        "[afl] seeds={} iters={} boot_timeout={}s",
+        "[afl] seeds={} budget={} boot_timeout={}s",
         seeds.len(),
-        iters,
+        total_disp,
         exec.cfg.boot_timeout_s
     );
     if seeds.is_empty() {
@@ -524,18 +706,15 @@ fn main() {
                 for fx in &targets {
                     // The baseline phase is part of the run, so the budget
                     // covers it too.
-                    if let Some(d) = deadline {
-                        if Instant::now() >= d {
-                            eprintln!(
-                                "[afl] time budget {}s reached during the \
-                                 baseline phase, stopping",
-                                time_budget
-                            );
-                            break;
-                        }
+                    if run_should_stop(deadline) {
+                        eprintln!(
+                            "[afl] {} during the baseline phase, stopping",
+                            stop_reason(deadline, time_budget)
+                        );
+                        break;
                     }
                     let empty = SysInput::new(prog::Prog::default());
-                    let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &empty, *fx, None) {
+                    let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &empty, &fixtures, *fx, None) {
                         Ok(r) => r,
                         Err(e) => {
                             fails += 1;
@@ -637,17 +816,53 @@ fn run_round(
     pool: &mut Option<SnapshotPool>,
     oracle: &mut Oracle,
     input: &SysInput,
+    fixtures: &[std::path::PathBuf],
     fixture: usize,
     lkl_ctx: Option<(&str, &std::path::Path, &std::path::Path, &std::path::Path, &str)>,
 ) -> Result<executor::RunResult, String> {
+    // The one image this round runs against, resolved from the same list the
+    // oracle will judge against. It used to be resolved twice -- here from
+    // the snapshot pool, falling back to the pristine seed when there was no
+    // pool (every cold-boot run), and in the oracle call from `fixtures[fx]`
+    // -- so a cold run staged the pristine seed while the oracle was told it
+    // was judging fix3. The image dimension never reached the guest.
+    let fixture_image = fixtures
+        .get(fixture)
+        .cloned()
+        .unwrap_or_else(|| exec.cfg.seed_image.clone());
     oracle.set_lkl_trace(None);
-    let lkl_image = pool
+    let round_image = pool
         .as_ref()
         .and_then(|p| p.image(fixture))
         .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| exec.cfg.seed_image.clone());
+        .unwrap_or_else(|| fixture_image.clone());
+    // The tree the model replays against, read from the image this round
+    // actually runs against (snapshot or cold boot alike). Only exFAT asks
+    // for it: ext2's bridge parses the image itself, and ramfs mounts nothing.
+    // Setting this before branching guarantees snapshot rounds never miss the
+    // tree or inherit a stale tree from a previous cold-boot round.
+    if exec.cfg.fs == "exfat" {
+        let tree_path = exec
+            .cfg
+            .target_image
+            .parent()
+            .map(|d| d.join("fs_tree.json"))
+            .unwrap_or_else(|| std::path::PathBuf::from("fs_tree.json"));
+        match exfat::dump_tree_json(&round_image, &tree_path) {
+            Ok(()) => oracle.set_fs_tree(Some(tree_path)),
+            Err(e) => {
+                // No tree means no model for this round, which the bridge
+                // already handles; the round is still judged by L1 and the
+                // byte-fact oracles.
+                eprintln!("[afl] WARN: exFAT tree for this round: {e}");
+                oracle.set_fs_tree(None);
+            }
+        }
+    } else {
+        oracle.set_fs_tree(None);
+    }
     let lkl_job = lkl_ctx.and_then(|(py, script, lib, workdir, tag)| {
-        match oracle::LklJob::spawn(py, script, lib, &lkl_image, input, workdir, tag) {
+        match oracle::LklJob::spawn(py, script, lib, &round_image, input, workdir, tag) {
             Ok(j) => Some(j),
             Err(e) => {
                 eprintln!("[afl] WARN: LKL spawn failed for {tag}: {e}");
@@ -680,13 +895,11 @@ fn run_round(
     // here: the snapshot path above set the oracle's post-image to the
     // snapshot's export, and that pathname would otherwise survive into a
     // round that ran cold and produced no export at all.
-    let stage_src = pool
-        .as_ref()
-        .and_then(|p| p.image(fixture))
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| exec.cfg.seed_image.clone());
-    exec.stage_image(&stage_src)
-        .map_err(|e| format!("cannot stage {}: {e}", stage_src.display()))?;
+    // `fixture_image` is already the snapshot pool's image for this index
+    // when there is a pool, else the fixture list's, else the seed: the
+    // same resolution the oracle call below makes.
+    exec.stage_image(&round_image)
+        .map_err(|e| format!("cannot stage {}: {e}", round_image.display()))?;
     oracle.set_post_image(Some(exec.cfg.target_image.clone()));
     let res = exec.run(input);
     if let Some(job) = lkl_job {
@@ -792,15 +1005,13 @@ fn run_round(
         // and `-t 600` overshot by the seed pass's 215s. The overshoot is
         // unbounded -- it grows with the number of seeds -- and a budget
         // that can be overrun by 43x is not a budget.
-        if let Some(d) = deadline {
-            if Instant::now() >= d {
-                eprintln!(
-                    "[afl] time budget {}s reached during the seed pass, after \
-                     {} seed(s), stopping",
-                    time_budget, si
-                );
-                break;
-            }
+        if run_should_stop(deadline) {
+            eprintln!(
+                "[afl] {} during the seed pass, after {} seed(s), stopping",
+                stop_reason(deadline, time_budget),
+                si
+            );
+            break;
         }
         // The seed pass runs against the pristine image unless the run
         // pins a fixture, so the fixture index is 0 or the pinned one.
@@ -815,7 +1026,7 @@ fn run_round(
                 seed_tag.as_str(),
             )
         });
-        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &s, seed_fixture, lkl_ctx) {
+        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &s, &fixtures, seed_fixture, lkl_ctx) {
             Ok(r) => r,
             Err(e) => {
                 // Consecutive launch failures mean the environment is broken
@@ -982,13 +1193,10 @@ fn run_round(
         }
     }
     if pool.is_empty() {
-        if deadline.map(|d| Instant::now() >= d).unwrap_or(false) {
-            // The budget ran out before the first seed was booted. That is
-            // not a broken corpus; it is a run that had no time to start.
-            eprintln!(
-                "[afl] time budget {}s reached before any seed was booted",
-                time_budget
-            );
+        if run_should_stop(deadline) {
+            // The run ended before the first seed was booted. That is not a
+            // broken corpus; it is a run that had no time to start.
+            eprintln!("[afl] {} before any seed was booted", stop_reason(deadline, time_budget));
             return;
         }
         eprintln!("[afl] FATAL: nothing to mutate");
@@ -1011,6 +1219,10 @@ fn run_round(
     // loop. A death is not a hang: the guest is gone rather than stuck, and
     // the engine recovers it.
     let mut keys: HashSet<u64> = HashSet::new();
+    // The frozen fixtures' content hashes, computed once: the key of a
+    // (program, image) pair needs the image's identity, and re-hashing an
+    // 8 MB volume on every round that draws fix3 is waste.
+    let mut fixture_key_cache: HashMap<usize, u64> = HashMap::new();
     // Every seed's key, not just the first: a mutation that rebuilds a byte
     // identical copy of seed #3 passes a one-element prelude and costs a full
     // boot to be told nothing. The seed pass already ran all of them, so all
@@ -1025,15 +1237,16 @@ fn run_round(
     // thread while the next round's guest works.
     let mut pending: Option<PendingRound> = None;
 
-    for i in 0..iters {
-        if let Some(d) = deadline {
-            if Instant::now() >= d {
-                eprintln!(
-                    "[afl] time budget {}s reached after {} boots, stopping",
-                    time_budget, i
-                );
-                break;
-            }
+    // An endless range keeps `for`'s own increment, so the `continue`s
+    // below still advance `i`; the deadline or Ctrl+C is the only way out.
+    for i in 0u64.. {
+        if run_should_stop(deadline) {
+            eprintln!(
+                "[afl] {} after {} boots, stopping",
+                stop_reason(deadline, time_budget),
+                exec.boots
+            );
+            break;
         }
 
         // Settle the previous round.
@@ -1091,26 +1304,16 @@ fn run_round(
                 );
             }
         }
-        // Image first: which filesystem this input runs against is drawn
-        // before the program is mutated, and it stays fixed while the
-        // program's mutation steps run. Zero means the pristine seed; anything
-        // else is one of the frozen fixtures. A pinned index skips the draw --
-        // the image dimension is then held constant on purpose.
-        let fx = force_fixture.unwrap_or_else(|| {
-            if fixtures.len() > 1 && rng.random_bool(P_DIRTY) {
-                1 + rng.random_range(0..(fixtures.len() - 1) as u64) as usize
-            } else {
-                0
-            }
-        });
         // Every so often, take an input another worker found interesting and
         // mutate *that* instead of this worker's own pool. Without this,
         // each worker explores its own neighbourhood and the run is N
-        // fuzzers side by side rather than one campaign. The input joins
-        // this worker's pool too, so it is not replayed once and forgotten.
-        // A flag for whether the parent of this round came from the shared
-        // corpus. It is what the mutation-yield metric is about: the
-        // question is not how many inputs the workers handed over, but
+        // fuzzers side by side instead of one campaign. The input joins
+        // this worker's pool too, so it is not replayed once and forgotten,
+        // and it joins *before* the queue walk so the walk can pick it; the
+        // image is then derived after the walk, from whichever parent won.
+        //
+        // `parent_from_shared` is what the mutation-yield metric is about:
+        // the question is not how many inputs the workers handed over, but
         // what came of mutating them.
         let mut parent_from_shared = false;
         if let Some(sc) = shared.as_mut() {
@@ -1132,15 +1335,97 @@ fn run_round(
                 if let Some((si, _feats)) = sc.take_rarest(counts.as_ref()) {
                     shared_taken += 1;
                     parent_from_shared = true;
+                    // An entry bound to an image the publisher derived has
+                    // to find that image in *this* worker's pool, or the
+                    // next round resolves it to the seed. The shared
+                    // directory holds a copy under the content hash.
+                    if let Some(img) = si.fixture.as_deref() {
+                        if !fixtures.iter().any(|f| f == img) && img.exists() {
+                            fixtures.push(img.to_path_buf());
+                        }
+                    }
                     pool.push(si.clone());
                 }
             }
         }
-        // Image drawn and fixed; then the parent (AFL queue walk).
+        // Parent first (AFL queue walk), then the image. The order used to
+        // be the other way round, with the image drawn from the frozen pool
+        // before the parent was known; a corpus entry now remembers the
+        // image it reached new code on, and the image dimension derives
+        // from that, so the parent has to be picked first.
         let (parent_idx, base) = pick_queue(&pool, &mut pool_cursor);
+        // The image this round runs against: the parent's, by default, so a
+        // program kept from a dirty round is replayed and mutated against
+        // the image it was found on. At P_DIRTY the image is *derived* one
+        // step further from the parent's (the seed when the parent has
+        // none): the image dimension mutates like the program does, and a
+        // derived image that reaches new code joins the pool as a new
+        // fixture its keeper is bound to. A pinned index skips all of this
+        // -- the image dimension is then held constant on purpose.
+        let mut derived: Option<std::path::PathBuf> = None;
+        let mut derived_key: Option<u64> = None;
+        let fx = if let Some(pinned) = force_fixture {
+            pinned
+        } else if options.fs == "ramfs" {
+            // ramfs has no image dimension: one entry, the blank disk.
+            0
+        } else if rng.random_bool(P_DIRTY)
+            && (options.fs == "exfat" || fixtures.len() > 1)
+        {
+            if options.fs == "exfat" {
+                // The pool grows: derive one step further from the parent's
+                // image (the seed when the parent has none).
+                let src = base
+                    .fixture
+                    .clone()
+                    .unwrap_or_else(|| exec.cfg.seed_image.clone());
+                match derive_fixture(&mut fixtures, &imgdir, &src, &seed_bytes, i, &mut rng) {
+                    Some((ix, path, key)) => {
+                        derived = Some(path);
+                        derived_key = Some(key);
+                        ix
+                    }
+                    None => fixture_index_of(&fixtures, base.fixture.as_deref()),
+                }
+            } else {
+                // ext2's pool is frozen: a random perturbed fixture. This
+                // used to be gated on exFAT, which left fix1..4 executed
+                // only by the baseline phase -- every mutation round ran
+                // the seed, and the pool was built for nothing.
+                1 + rng.random_range(0..(fixtures.len() - 1) as u64) as usize
+            }
+        } else {
+            fixture_index_of(&fixtures, base.fixture.as_deref())
+        };
         let mut inp = base.clone();
+        // Bind this round's image to the program *before* the dedup check:
+        // the key names the pair, so the same program on a different image
+        // is a different test case, and a kept entry remembers which image
+        // it reached new code on. The derived image's hash is already in
+        // hand; the frozen fixtures' hashes are memoised.
+        if fx != 0 {
+            if let Some(path) = fixtures.get(fx).cloned() {
+                let key = match (&derived, derived_key) {
+                    (Some(d), Some(k)) if d == &path => k,
+                    _ => match fixture_key_cache.get(&fx) {
+                        Some(k) => *k,
+                        None => {
+                            let k = input::image_hash(&path).unwrap_or(0);
+                            fixture_key_cache.insert(fx, k);
+                            k
+                        }
+                    },
+                };
+                inp.fixture = Some(path);
+                inp.image_key = Some(key);
+            }
+        } else {
+            inp.fixture = None;
+            inp.image_key = None;
+        }
         let nsteps = 1 + rng.random_range(0..3);
         let mut changed = false;
+        let mut last_class: Option<mutator::MutClass> = None;
         for _ in 0..nsteps {
             // AFL's splice, in the discrete program space: re-issue a call the
             // *donor* made, rebuilt from this program's own state so the result
@@ -1165,9 +1450,10 @@ fn run_round(
             };
             if res == libafl::mutators::MutationResult::Mutated {
                 changed = true;
-                // The tuner learns which class of mutation is paying from
-                // the coverage the round that used it produced.
-                tuner.note_class(class);
+                // Record only the last mutation class that changed the program;
+                // it is attached to PendingRound once the round actually runs,
+                // so multi-step edits and skipped duplicates cannot skew the tuner.
+                last_class = Some(class);
             }
         }
         if adaptive_mix && i % 32 == 31 {
@@ -1201,7 +1487,7 @@ fn run_round(
                 iter_tag.as_str(),
             )
         });
-        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &inp, fx, lkl_ctx) {
+        let r = match run_round(&mut exec, &mut snap_pool, &mut oracle, &inp, &fixtures, fx, lkl_ctx) {
             Ok(r) => r,
             Err(e) => {
                 launch_failures += 1;
@@ -1274,6 +1560,13 @@ fn run_round(
                 Vec::new()
             }
         };
+        // Which image this round ran against, so the image dimension is
+        // auditable after the fact: a run that drew dirty fixtures but
+        // staged the pristine seed every time (the old cold-boot bug) looks
+        // identical to one that never drew them unless this line exists.
+        if !fs.is_empty() || fx != 0 {
+            eprintln!("[afl] it{i}: fix{fx} ({}) findings={}", fixtures[fx].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), fs.len());
+        }
         let novel = record_findings(&mut dedup, &mut all_findings, &mut known_findings,
                                    &baseline, &out_dir, &fs, &inp, &tag);
 
@@ -1295,9 +1588,18 @@ fn run_round(
             parent_idx,
             nsteps,
             fixture: fx,
+            derived: derived.clone(),
+            derived_key,
+            parent_image: base
+                .fixture
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "-".into()),
             input: inp.clone(),
             novel,
             parent_from_shared,
+            mut_class: last_class,
         });
 
         // Hand this round's coverage blob to the background parser. It is
@@ -1320,7 +1622,7 @@ fn run_round(
             }
         }
 
-        if (i + 1) % 5 == 0 || i + 1 == iters {
+        if (i + 1) % 5 == 0 {
             let secs = t0.elapsed().as_secs_f64();
             if coverage {
                 // `dumps` is here because "funcs" is a number that looks
@@ -1452,7 +1754,10 @@ fn run_round(
         // figure as if it meant something. Exiting non-zero makes it
         // impossible for a caller -- or a person reading a log -- to mistake
         // "the plumbing never worked" for "the code was already covered".
-        if exec.minicov_dumps == 0 {
+        //
+        // An interrupted run is not that: Ctrl+C before the first round
+        // finished leaves no blob to judge, and that is the user's doing.
+        if exec.minicov_dumps == 0 && !stop::requested() {
             eprintln!(
                 "[afl] FATAL: minicov was requested but no boot produced a \
                  coverage blob; functions_covered={} is not a measurement.",
@@ -1537,6 +1842,22 @@ fn startup_error(message: impl std::fmt::Display) -> ! {
     std::process::exit(2);
 }
 
+/// Whether the run should end now: its budget ran out, or Ctrl+C asked.
+///
+/// `deadline` is `None` for an unbounded run, where only Ctrl+C ends it.
+fn run_should_stop(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d) || stop::requested()
+}
+
+/// The phrase the stop messages share: which of the two reasons applies.
+fn stop_reason(deadline: Option<Instant>, time_budget: u64) -> String {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        format!("time budget {time_budget}s reached")
+    } else {
+        "interrupted".to_string()
+    }
+}
+
 /// Run N workers and wait for them.
 ///
 /// Each worker receives the same run options and its own index.
@@ -1597,7 +1918,25 @@ fn run_scheduler(args: &[String], workers: usize, out_dir: &std::path::Path) -> 
     );
 
     // Wait for the workers, restarting the ones that die.
+    //
+    // A stop reaches the scheduler through its own SIGINT handler. The
+    // workers are separate processes with the same handler, and a Ctrl+C
+    // from a terminal reaches all of them at once, but `kill -INT <pid>`
+    // reaches only the scheduler. So the stop is forwarded: each live
+    // worker gets the signal, and each takes the ordinary exit path --
+    // status 0, which the loop below already treats as "finished".
+    let mut forwarded = false;
     loop {
+        if stop::requested() && !forwarded {
+            for child in children.iter_mut().flatten() {
+                // `Child::kill_with` is not stable; the pid is.
+                unsafe {
+                    libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+                }
+            }
+            eprintln!("[afl] scheduler: interrupted, stopping the workers");
+            forwarded = true;
+        }
         let mut alive = 0usize;
         for id in 0..workers {
             let Some(child) = children[id].as_mut() else {
@@ -1620,7 +1959,9 @@ fn run_scheduler(args: &[String], workers: usize, out_dir: &std::path::Path) -> 
                     // would otherwise take its share of the campaign with
                     // it. The restarted worker picks the corpus back up
                     // from the shared directory.
-                    if restarts[id] < MAX_RESTARTS {
+                    // Not after a stop: a worker that died in the race
+                    // between the signal and its exit must stay down.
+                    if restarts[id] < MAX_RESTARTS && !stop::requested() {
                         restarts[id] += 1;
                         eprintln!(
                             "[afl] scheduler: worker {id} exited with {code}, restarting ({}/{})",
@@ -1683,6 +2024,45 @@ fn pick_queue(pool: &[SysInput], cursor: &mut usize) -> (usize, SysInput) {
     let i = *cursor % pool.len();
     *cursor += 1;
     (i, pool[i].clone())
+}
+
+/// The pool index of `image`, or 0 when it is none or not in the pool. A
+/// corpus entry's image is always one the pool holds (it was added when the
+/// image was derived, or it is the seed), so the fallback is for an entry
+/// loaded from a queue whose image file has since gone.
+fn fixture_index_of(fixtures: &[std::path::PathBuf], image: Option<&std::path::Path>) -> usize {
+    image
+        .and_then(|p| fixtures.iter().position(|f| f == p))
+        .unwrap_or(0)
+}
+
+/// Derive one image from `src` and, when the guest can mount it, add it to
+/// the pool. Returns the new index and its path. The derived image is
+/// written under `imgdir` as `it{round}.img`, so a kept corpus entry's
+/// `fixture` names a file that outlives the run; the pool only grows at its
+/// tail, so the snapshot pool's indices (built at startup for the frozen
+/// fixtures) stay aligned with it.
+fn derive_fixture(
+    fixtures: &mut Vec<std::path::PathBuf>,
+    imgdir: &std::path::Path,
+    src: &std::path::Path,
+    donor: &[u8],
+    round: u64,
+    rng: &mut impl rand::Rng,
+) -> Option<(usize, std::path::PathBuf, u64)> {
+    let base = std::fs::read(src).ok()?;
+    let cand = exfat::mutate(&base, donor, rng);
+    if !exfat::usable(&cand) {
+        return None;
+    }
+    let path = imgdir.join(format!("it{round}.img"));
+    std::fs::write(&path, &cand).ok()?;
+    // The content hash is taken here, where the bytes are already in hand:
+    // it is what makes a kept entry's key name the *pair* (program, image)
+    // without re-reading 8 MB on every dedup check.
+    let key = input::image_hash(&path)?;
+    fixtures.push(path.clone());
+    Some((fixtures.len() - 1, path, key))
 }
 
 /// Extract the coverage features of one profraw blob.
@@ -1904,6 +2284,16 @@ struct PendingRound {
     nsteps: usize,
     /// Which image the round ran against.
     fixture: usize,
+    /// The image this round derived, when it did: on keep, the corpus entry
+    /// is bound to it so later mutations replay against the same bytes.
+    derived: Option<std::path::PathBuf>,
+    /// Its content hash, from `derive_fixture`, for the entry's key.
+    derived_key: Option<u64>,
+    /// The parent's bound image, by file name, for the log line: it is what
+    /// makes the inheritance auditable (`parent=pool[k] on it2.img img=7`
+    /// says the round ran on the parent's image or derived from it; `on -
+    /// img=0` says the parent had none).
+    parent_image: String,
     /// The input itself, needed to keep it.
     input: SysInput,
     /// How many findings this round's input was the first to produce.
@@ -1914,6 +2304,8 @@ struct PendingRound {
     /// worth something if mutating it finds something. Without this the
     /// shared corpus's size says nothing about what came of it.
     parent_from_shared: bool,
+    /// The last mutation class that changed this round's program, for the tuner.
+    mut_class: Option<mutator::MutClass>,
 }
 
 /// Settle one round: apply its coverage and decide whether to keep it.
@@ -2061,7 +2453,9 @@ fn settle_round(
     }
     // The tuner learns which class of mutation is paying: a round that
     // gained coverage is credited to the class that produced it.
-    tuner.note_round(worker_new > 0);
+    if let Some(class) = p.mut_class {
+        tuner.note_result(class, worker_new > 0);
+    }
     // The keep rule is the worker's own novelty, so a worker keeps what it
     // found even when another worker got there first -- otherwise it would
     // have nothing to mutate and nothing to publish, and the shared corpus
@@ -2105,11 +2499,14 @@ fn settle_round(
         feedback_disp.push_str(&format!(" +novel_findings={}", p.novel));
     }
     eprintln!(
-        "[afl] it{} parent=pool[{}] steps={} img={} {} kept={}",
-        p.index, p.parent_idx, p.nsteps, p.fixture, feedback_disp, verdict.keep
+        "[afl] it{} parent=pool[{}] on {} steps={} img={} {} kept={}",
+        p.index, p.parent_idx, p.parent_image, p.nsteps, p.fixture, feedback_disp, verdict.keep
     );
     if verdict.keep {
         *corpus += 1;
+        // `p.input` carries this round's image binding (set right after the
+        // draw, before the dedup check), so the pool entry, the queue file
+        // and the shared-corpus publish all name the same pair.
         pool.push(p.input.clone());
         // A kept input goes into the corpus queue with the feature set it
         // reached, so `tools/cmin.py` can distil the queue.
@@ -2259,6 +2656,20 @@ fn write_queue_entry(
     let _ = std::fs::write(queue_dir.join(format!("{tag}.feats")), format!("{body}\n"));
 }
 
+/// A dedup key turned into something a filesystem accepts as a name.
+///
+/// L1 keys are prose (`init process terminates with code 0`), and L2 keys
+/// carry the syscall and errno (`openat:13:2`). Neither is a file name on
+/// every filesystem, and a finding that cannot be written is a finding lost.
+fn safe_file_stem(key: &str) -> String {
+    let cleaned: String = key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() { "finding".to_string() } else { trimmed.to_string() }
+}
+
 /// Record the findings of one round: log the ones that are new to this run,
 /// keep them all in `findings.json`, and save the exact input that produced
 /// them next to the report.
@@ -2330,7 +2741,7 @@ fn record_findings(
     // than another finding's.
     for f in fs {
         let path = std::path::Path::new(out_dir)
-            .join(format!("{}_{}.prog", f.dedup, input.prog.syscalls.len()));
+            .join(format!("{}_{}.prog", safe_file_stem(&f.dedup), input.prog.syscalls.len()));
         if let Err(e) = input.to_file(&path) {
             eprintln!("[afl] WARNING: could not write {}: {e}", path.display());
         }
@@ -2385,6 +2796,27 @@ fn count_class(c: u64) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A corpus entry bound to a derived image resolves back to that image's
+    /// pool index, and an entry with no image (or one whose file has gone)
+    /// resolves to the seed. This is the link that makes the image
+    /// dimension heritable: without it a round whose parent was kept on
+    /// fix7 would run on the seed and the code the parent reached would
+    /// not be there.
+    #[test]
+    fn a_bound_image_resolves_to_its_pool_index() {
+        let dir = std::env::temp_dir().join(format!("af-bind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seed = dir.join("seed.img");
+        let fix7 = dir.join("fix7.img");
+        std::fs::write(&seed, b"seed").unwrap();
+        std::fs::write(&fix7, b"seven").unwrap();
+        let fixtures = vec![seed.clone(), dir.join("fix1.img"), fix7.clone()];
+        assert_eq!(fixture_index_of(&fixtures, Some(&fix7)), 2);
+        assert_eq!(fixture_index_of(&fixtures, None), 0);
+        assert_eq!(fixture_index_of(&fixtures, Some(&dir.join("gone.img"))), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A corpus queue entry has to carry the feature set it reached.
     ///

@@ -45,6 +45,11 @@ pub struct OracleStatus {
     pub active: bool,
     pub applied: bool,
     pub findings: u64,
+    /// How many calls an oracle that walks the trace by index lined up this
+    /// round (`None` for oracles that do not). `applied` is the gate;
+    /// `compared` is the work -- an L2 whose reference trace is empty passes
+    /// the gate and compares nothing, which used to read as "applied, clean".
+    pub compared: Option<u64>,
 }
 
 /// FNV-1a over the image bytes.  Not a cryptographic hash and does not need to
@@ -63,6 +68,11 @@ fn image_id(path: &std::path::Path) -> String {
 pub struct Oracle {
     script: PathBuf,
     workdir: PathBuf,
+    /// The filesystem under test (`-fs`). Forwarded to the bridge, which
+    /// picks the image parser and the strict-image gate by it: ext2 gets the
+    /// symbolic model, exFAT the L1-plus-byte-facts surface, ramfs runs
+    /// without any image to be strict about.
+    fs: String,
     /// The guest's post-round disk image (the file QEMU wrote back to),
     /// passed to the bridge as the L4 leak check's post side. The fixture
     /// argument is the pre side. `None` until main.rs resolves the executor
@@ -71,6 +81,14 @@ pub struct Oracle {
     post_image: Option<PathBuf>,
     /// Optional path to LKL trace JSON for the current round.
     lkl_trace: Option<PathBuf>,
+    /// Path to the exFAT tree JSON for the image this round ran against.
+    ///
+    /// The engine owns the exFAT reader (`exfat.rs`), and the Python model
+    /// needs the tree the guest mounted to replay against. Rather than keep
+    /// a second exFAT parser on the Python side -- two readers that could
+    /// disagree about where a field lives -- the engine dumps what it read
+    /// and the bridge builds its Tree from that.
+    fs_tree: Option<PathBuf>,
     /// The last round's per-oracle gate status, as the bridge reported it.
     /// Empty until the first round completes.
     pub last_status: Vec<OracleStatus>,
@@ -84,6 +102,8 @@ pub struct Oracle {
     /// counted. A campaign whose entire budget went to the seed pass
     /// reported no oracle status at all.
     pub status_tally: std::collections::BTreeMap<String, OracleTally>,
+    /// Whether `python3` has already been verified as 3.10+ for this instance.
+    python_checked: bool,
 }
 
 /// The run-long tally for one oracle.
@@ -96,6 +116,8 @@ pub struct OracleTally {
     pub applied: bool,
     pub rounds: u64,
     pub findings: u64,
+    /// Sum of `compared` over the applied rounds, for the oracles that report it.
+    pub compared: u64,
 }
 
 
@@ -346,7 +368,7 @@ fn parse_oracle_status(out: &str) -> Vec<OracleStatus> {
                                     s.applied = true;
                                 }
                             }
-                            "findings" => {
+                            "findings" | "compared" => {
                                 if c.is_ascii_digit() {
                                     let mut n: u64 = 0;
                                     n = n * 10 + c.to_digit(10).unwrap() as u64;
@@ -358,7 +380,11 @@ fn parse_oracle_status(out: &str) -> Vec<OracleStatus> {
                                             break;
                                         }
                                     }
-                                    s.findings = n;
+                                    if k == "findings" {
+                                        s.findings = n;
+                                    } else {
+                                        s.compared = Some(n);
+                                    }
                                 }
                             }
                             _ => {}
@@ -391,13 +417,22 @@ impl Oracle {
         Oracle {
             script: PathBuf::from(script),
             workdir: wd,
+            fs: "ext2".to_string(),
             post_image: None,
             lkl_trace: None,
+            fs_tree: None,
             last_status: Vec::new(),
             status_tally: std::collections::BTreeMap::new(),
+            python_checked: false,
         }
     }
 
+    /// Name the filesystem under test. Called once from main.rs, next to the
+    /// other per-run oracle configuration.
+    pub fn with_fs(mut self, fs: &str) -> Self {
+        self.fs = fs.to_string();
+        self
+    }
 
     /// The image the guest syncs back to. Called once, after the executor
     /// config is resolved: the path doubles as the L4 post side for every
@@ -408,8 +443,53 @@ impl Oracle {
     }
 
     /// Set the LKL replay JSON path produced in parallel with QEMU for this round.
+    /// The exFAT tree JSON for this round's image. Called next to
+    /// `set_post_image`, from the same place that knows which image ran.
+    pub fn set_fs_tree(&mut self, p: Option<std::path::PathBuf>) {
+        self.fs_tree = p;
+    }
+
     pub fn set_lkl_trace(&mut self, p: Option<std::path::PathBuf>) {
         self.lkl_trace = p;
+    }
+
+    /// Verify that `python` is Python 3.10 or newer once per `Oracle` instance.
+    ///
+    /// The oracle uses `X | None` annotations and builtin generics, so a 3.9
+    /// interpreter fails on import with a misleading `TypeError`. Caching the
+    /// result avoids spawning an extra Python interpreter on every round.
+    fn ensure_python(&mut self, python: &str) -> Result<(), String> {
+        if self.python_checked {
+            return Ok(());
+        }
+        let mut version_check = Command::new(python);
+        version_check
+            .arg("-c")
+            .arg("import sys; print('%d.%d' % sys.version_info[:2])")
+            .stdin(Stdio::null());
+        let ver = crate::stop::wait_output(&mut version_check, crate::stop::HELPER_TIMEOUT);
+        match ver {
+            Ok(v) if v.status.success() => {
+                let text = String::from_utf8_lossy(&v.stdout);
+                let mut parts = text.trim().split('.');
+                let major: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                if major < 3 || (major == 3 && minor < 10) {
+                    return Err(format!(
+                        "{python} is {}.{}, but the oracle needs 3.10 or newer \
+                         (it uses X | None annotations). Select a newer python3 on PATH.",
+                        major, minor
+                    ));
+                }
+                self.python_checked = true;
+                Ok(())
+            }
+            Ok(v) => Err(format!(
+                "{python} --version failed: {}",
+                String::from_utf8_lossy(&v.stderr).lines().next().unwrap_or("")
+            )),
+            Err(e) => Err(format!("spawn {python}: {e}")),
+        }
     }
 
     /// Run the bridge over one program + console.
@@ -442,46 +522,11 @@ impl Oracle {
         let _ = cf.write_all(console.as_bytes());
         drop(cf);
 
-        // The bridge is Python 3.10 or newer: the oracle uses `X | None`
-        // annotations and builtin generics, and a 3.9 interpreter dies on
-        // import with a TypeError that looks nothing like a version
-        // problem. `python3` on a box is whatever happens to be first on
-        // PATH, so the version is checked once and reported plainly.
-        //
-        // Without this, the bridge's non-zero exit was reported as "oracle
-        // failed rc=1", and a run that failed only *sometimes* -- when the
-        // host's default python3 was the wrong one -- silently lost those
-        // rounds' findings.
         let python = "python3";
-        let ver = Command::new(python)
-            .arg("-c")
-            .arg("import sys; print('%d.%d' % sys.version_info[:2])")
-            .stdin(Stdio::null())
-            .output();
-        match ver {
-            Ok(v) if v.status.success() => {
-                let text = String::from_utf8_lossy(&v.stdout);
-                let mut parts = text.trim().split('.');
-                let major: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                if major < 3 || (major == 3 && minor < 10) {
-                    return Err(format!(
-                        "{python} is {}.{}, but the oracle needs 3.10 or newer \
-                         (it uses X | None annotations). Select a newer python3 on PATH.",
-                        major, minor
-                    ));
-                }
-            }
-            Ok(v) => {
-                return Err(format!(
-                    "{python} --version failed: {}",
-                    String::from_utf8_lossy(&v.stderr).lines().next().unwrap_or("")
-                ));
-            }
-            Err(e) => return Err(format!("spawn {python}: {e}")),
-        }
+        self.ensure_python(python)?;
 
-        let out = Command::new(python)
+        let mut bridge = Command::new(python);
+        bridge
             .arg(&self.script)
             .arg(&prog_path)
             .arg(&con_path)
@@ -504,8 +549,20 @@ impl Oracle {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default())
-            .stdin(Stdio::null())
-            .output();
+            // argv[9]: the filesystem under test. The bridge needs it before
+            // it parses anything -- the image parser, the model replay and
+            // the strict-image gate are all fs-shaped.
+            .arg(&self.fs)
+            // argv[10]: the tree the engine's exFAT reader saw in the image
+            // this round ran against, when there is one. The bridge uses it
+            // instead of parsing the image itself.
+            .arg(self
+                .fs_tree
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default())
+            .stdin(Stdio::null());
+        let out = crate::stop::wait_output(&mut bridge, crate::stop::HELPER_TIMEOUT);
         match out {
             Ok(o) if o.status.success() => {
                 let text = String::from_utf8_lossy(&o.stdout);
@@ -543,10 +600,12 @@ impl Oracle {
                                     applied: s.applied,
                                     rounds: 0,
                                     findings: 0,
+                                    compared: 0,
                                 },
                             );
                             e.rounds += 1;
                             e.findings += s.findings;
+                            e.compared += s.compared.unwrap_or(0);
                             e.active = e.active && s.active;
                             e.applied = e.applied || s.applied;
                         }
@@ -631,10 +690,13 @@ impl LklJob {
 
     /// Wait for the LKL replay process and return the trace JSON path on success.
     pub fn finish(mut self) -> Result<PathBuf, String> {
-        let child = self.child.take().ok_or_else(|| "lkl_replay already finished".to_string())?;
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("wait lkl_replay: {e}"))?;
+        let mut child = self
+            .child
+            .take()
+            .ok_or_else(|| "lkl_replay already finished".to_string())?;
+        let Some(out) = crate::stop::wait_child(&mut child, crate::stop::HELPER_TIMEOUT) else {
+            return Err("lkl_replay was interrupted or timed out".to_string());
+        };
         if out.status.success() && self.trace_path.is_file() {
             Ok(self.trace_path.clone())
         } else {
@@ -670,9 +732,20 @@ pub fn print_oracle_scoreboard(tally: &std::collections::BTreeMap<String, Oracle
         } else {
             "skipped"
         };
+        // `compared` is printed only for the oracles that report it, and
+        // only when some round did line up calls: an L2 with zero aligned
+        // calls across the run says so, because "applied" alone would read
+        // as a clean matrix.
+        let compared = if t.compared > 0 {
+            format!(" compared {}", t.compared)
+        } else if name.starts_with("l2.") {
+            String::from(" compared 0 (no aligned calls)")
+        } else {
+            String::new()
+        };
         println!(
-            "[afl]   {:<20} {:<3} {:<8} rounds {:<4} findings {:<4} gate: {}",
-            name, t.layer, state, t.rounds, t.findings, t.gate
+            "[afl]   {:<20} {:<3} {:<8} rounds {:<4} findings {:<4}{} gate: {}",
+            name, t.layer, state, t.rounds, t.findings, compared, t.gate
         );
     }
 }
@@ -1004,5 +1077,38 @@ mod tests {
             dedup: dedup.to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn ensure_python_checks_version_once_and_rejects_old_versions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("afpyver-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let count_file = dir.join("count");
+        let fake_ok = dir.join("fake_py_ok.sh");
+        std::fs::write(
+            &fake_ok,
+            format!("#!/bin/sh\necho x >> {}\necho 3.11\n", count_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_old = dir.join("fake_py_old.sh");
+        std::fs::write(&fake_old, "#!/bin/sh\necho 3.9\n").unwrap();
+        std::fs::set_permissions(&fake_old, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut oracle = Oracle::new("engine/oracle_bridge.py", &dir.to_string_lossy());
+        let err = oracle
+            .ensure_python(&fake_old.to_string_lossy())
+            .unwrap_err();
+        assert!(err.contains("3.10"), "unexpected error: {err}");
+        assert!(!oracle.python_checked);
+
+        oracle.ensure_python(&fake_ok.to_string_lossy()).unwrap();
+        oracle.ensure_python(&fake_ok.to_string_lossy()).unwrap();
+        let calls = std::fs::read_to_string(&count_file).unwrap();
+        assert_eq!(calls.lines().count(), 1, "version check should only spawn once");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

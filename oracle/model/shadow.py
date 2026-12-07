@@ -28,9 +28,16 @@ class ShadowReplay:
     L3 silent, exactly as before this existed.
     """
 
-    def __init__(self, prog, base: "Tree"):
+    def __init__(self, prog, base: "Tree", caps=None):
         self.p = prog
         self.t = base.copy()
+        # What this filesystem can represent. The handlers below encode
+        # POSIX-on-ext2; a handler that assumes a symlink or a mode bit on a
+        # volume that has neither predicts success where the guest answers
+        # EINVAL, and every such program becomes a phantom finding. The
+        # default is ext2's full set, so nothing changes for ext2.
+        from oracle import caps as C
+        self.caps = C.EXT2 if caps is None else caps
         # var index -> [path, flags, pos, kind]
         self.fds: dict[int, list] = {}
 
@@ -62,7 +69,15 @@ class ShadowReplay:
         if path is None:
             return None
         if path.startswith("/"):
-            return canon(path)
+            p = canon(path)
+            # The tree is keyed relative to the mount point: `/mnt/d1/x`
+            # names the same file as `d1/x`. Without this an absolute path
+            # canonicalised to `mnt/d1/x`, which the tree never has, and the
+            # model answered ENOENT where the guest opened the file.
+            mp = getattr(self, "mount_point", "")
+            if mp and (p == mp or p.startswith(mp + "/")):
+                p = p[len(mp):].lstrip("/")
+            return p
         if dirfd_arg.is_variable and dirfd_arg.index in self.fds:
             base = self.fds[dirfd_arg.index]
             if base[3] != "dir":

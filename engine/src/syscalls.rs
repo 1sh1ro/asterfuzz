@@ -17,6 +17,9 @@ pub enum ArgKind {
     Flags,
     /// A path or string reference.
     Path,
+    /// One of a fixed set of strings the template names, e.g. a filesystem
+    /// type. Not a path: nothing in the image pool is ever `ext2`.
+    Str,
     /// A free integer literal.
     Int,
     /// A buffer or timespec reference.
@@ -54,6 +57,10 @@ pub struct SysTmpl {
     pub kinds: Vec<ArgKind>,
     /// Values for the `Const` positions, in order.
     pub consts: Vec<i64>,
+    /// Candidate strings for each `Str` position, in order.
+    pub strs: Vec<Vec<String>>,
+    /// Whether this call is the one every program must start with.
+    pub is_entry: bool,
     /// The OR of every legal bit, for each `Flags` position, in order.
     pub gates: Vec<u64>,
     /// One `Excl` per `Flags` position, in order.
@@ -89,6 +96,12 @@ pub enum Excl {
 #[derive(Clone, Debug, Default)]
 pub struct SysTable {
     pub tmpls: Vec<SysTmpl>,
+    /// The call every program starts with, when the table names one.
+    ///
+    /// `mount`: the program mounts the image itself, so the call has to be
+    /// first and has to stay first -- nothing after it can reach the
+    /// filesystem if it is moved or dropped.
+    pub entry: Option<i32>,
 }
 
 impl SysTable {
@@ -109,6 +122,7 @@ impl SysTable {
                     b'c' => ArgKind::Const,
                     b't' => ArgKind::Flags,
                     b'p' => ArgKind::Path,
+                    b's' => ArgKind::Str,
                     b'b' => ArgKind::Buf,
                     b'f' => ArgKind::FdFile,
                     b'd' => ArgKind::FdDir,
@@ -133,6 +147,17 @@ impl SysTable {
                     _ => Excl::Any,
                 })
                 .collect();
+            // Column 7: the candidates for each `Str` position, one
+            // `;`-separated group per position, `|` between candidates.
+            let strs: Vec<Vec<String>> = f
+                .get(6)
+                .copied()
+                .unwrap_or("")
+                .split(';')
+                .filter(|g| !g.is_empty())
+                .map(|g| g.split('|').map(str::to_owned).collect())
+                .collect();
+            let is_entry = f.get(7).copied() == Some("entry");
             tmpls.push(SysTmpl {
                 nr: f[0].parse().map_err(|_| format!("{path}:{}: bad nr", ln + 1))?,
                 name: Box::leak(f[1].to_string().into_boxed_str()),
@@ -140,9 +165,12 @@ impl SysTable {
                 consts,
                 gates,
                 excl,
+                strs,
+                is_entry,
             });
         }
-        Ok(SysTable { tmpls })
+        let entry = tmpls.iter().find(|t| t.is_entry).map(|t| t.nr);
+        Ok(SysTable { tmpls, entry })
     }
 
     pub fn get(&self, nr: i32) -> Option<&SysTmpl> {

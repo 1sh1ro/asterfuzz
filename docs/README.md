@@ -14,7 +14,16 @@
 | [LONGRUN.md](LONGRUN.md) | 长时间运行时的工作目录、日志和故障排查 |
 | [IMAGE_RETENTION.md](IMAGE_RETENTION.md) | 镜像留存、delta 和 canary 接入 |
 | [引擎](../engine/README.zh-CN.md) · [English](../engine/README.md) | Rust 引擎的构建、参数和运行产物 |
+| [Oracle](../oracle/README.md) | 判定层：模型、分层检查、注册表契约 |
 | [Python runner](../runner/README.md) · [工具](../tools/README.md) | 参考驱动与辅助工具 |
+| [数据表](../ci/README.md) | `ci/` 下各张表是什么、从哪来、谁读它 |
+
+## 缺陷分析
+
+| 文档 | 内容 |
+|---|---|
+| [IMAGE_MUTATION_SURVEY.md](IMAGE_MUTATION_SURVEY.md) | 镜像变异手段的调研与现状 |
+| [gpt_partition_parse_panics.md](github_issue_gpt_partition_parse_panics.md) | GPT 解析 panic 的缺陷分析（内核侧，非本仓库代码） |
 
 ## 实验记录与提案
 

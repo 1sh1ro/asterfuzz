@@ -1,71 +1,52 @@
-"""exFAT: the image dimension, without a symbolic model yet.
+"""exFAT as the Python model sees it: a tree from the engine, not a parser.
 
-`--fs exfat` runs the same shape of campaign as ext2 -- a pristine image,
-dirty fixtures, a syscall program per round -- but the oracle is not allowed
-to judge it with ext2's model. `MODEL = False` makes main.py pass
-`strict_image=False`, which is the already-supported "the model cannot read
-this image" state: L1 (crash/hang), the kernel-view preservation check, and
-the privilege invariants still run; L2, the model half of L3, L4, and L5 stay
-silent instead of manufacturing divergences from an empty starting tree.
+The on-disk reader, the pokes and the mountability gate live in Rust
+(`engine/src/exfat.rs`); this package holds only what the *model* needs to
+replay syscalls against an exFAT volume, so that L2 and the model-derived L3
+checks can judge exFAT rounds instead of staying silent.
 
-The tree reader here is not a model: it says what names and sizes the volume
-holds, which is what the generator's path vocabulary and the fixture-set
-construction need. Writing an exFAT `SysReplay` (directory-entry chains and
-FAT cluster allocation) is what would turn L2 on; until then this is
-deliberately L1-only, and the run says so.
+`tree(img)` is deliberately absent: the tree comes from the engine as JSON
+(`dump_tree_json`), read by `model.tree_from_engine_json`. A second exFAT
+parser here would be free to disagree with the one that built the image.
+
+Semantics that differ from ext2, and why they are not modelled as absences:
+
+  * exFAT has no permission bits, no owner and no group. Every node is
+    0777 and uid/gid 0, so a permission-denied expectation is never
+    produced. `main.py`'s privilege oracles are gated on the driver
+    answering `HAS_PERMS`, which this one does not.
+  * exFAT has no symlinks, FIFOs, sockets or character devices. A program
+    that asks for one gets the kernel's answer (EINVAL on creation), and
+    the model agrees because its tree can never contain one.
+  * Names are case-insensitive and compared in the *upcased* form the
+    volume stores. `name_key` is what the model uses for lookups, so
+    `open("f1")` and `open("F1")` are the same file, as in the guest.
+
+`MODEL = True`: unlike the L1-only state the Python driver used to be in,
+the tree is now good enough for the errno matrix.
 """
-from ...program import FO_DIR, FO_FILE
-from .format import metadata_ranges, walk
-from .mutate import make_image_mutator
-from .seed import make_seed
 
 NAME = "exfat"
 MOUNT_TYPE = "exfat"
-MODEL = False
-
-_KINDS = {"dir": FO_DIR, "file": FO_FILE}
-
-
-def nodes(img: bytes) -> dict:
-    """path -> {"type", "size"}; {} when the image is not exFAT."""
-    try:
-        return walk(img)
-    except ValueError:
-        return {}
+# The tree comes from the engine's reader, so the model-derived checks are
+# sound on rounds whose image is pristine.
+MODEL = True
+# No mode bits, no owner: the privilege oracles have nothing to judge.
+HAS_PERMS = False
+# No symlinks: the checks that follow a link have nothing to follow.
+HAS_SYMLINKS = False
 
 
-def image_kinds(img: bytes) -> dict:
-    return {p: _KINDS.get(n["type"], FO_FILE)
-            for p, n in nodes(img).items() if p}
+def name_key(name: str) -> str:
+    """The form exFAT compares names in.
 
-
-def image_paths(img: bytes) -> list:
-    return sorted(image_kinds(img))
-
-
-def tree(img: bytes):
-    """The same `Tree` the ext2 model would build, from exFAT entries.
-
-    Fed to `model.replay` so programs are generated against names the volume
-    really has; the replay's errno predictions are not judged (MODEL is
-    False), so a semantics mismatch cannot become a finding.
+    The driver hashes the uppercased name (that is the whole reason the
+    seed and the corpus are uppercase), so the model looks names up the
+    same way. Without this every lowercase path in a program is ENOENT in
+    the model while the guest finds it.
     """
-    try:
-        got = walk(img)
-    except ValueError:
-        return None
-    from ...model import Tree
-    t = Tree()
-    for path, n in got.items():
-        if not path:
-            continue
-        is_dir = n["type"] == "dir"
-        t.nodes[path] = t._node("dir" if is_dir else "file",
-                                size=n["size"],
-                                mode=0o755 if is_dir else 0o644)
-    return t
+    return name.upper()
 
 
 def detect(img: bytes) -> bool:
-    from .format import FS_NAME, FS_NAME_OFF
-    return len(img) >= 512 and img[FS_NAME_OFF:FS_NAME_OFF + 8] == FS_NAME
+    return len(img) >= 512 and img[3:11] == b"EXFAT   "

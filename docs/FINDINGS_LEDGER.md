@@ -1100,6 +1100,51 @@ was — an overnight window is still the only adjudicator that can move it
 Artifacts: `/home/ubuntu/af14/fk2_{on,off}{1..10}/{log,mc,out}` (~8,940
 blobs, ~127 GB).
 
+## 1i. The three filesystems, measured on the current tree
+
+One campaign per filesystem, same harness, same model, `-coverage`:
+
+| fs | wall | boots | corpus | distinct findings | hangs | layers |
+|---|---|---|---|---|---|---|
+| ext2 | 10 min | 56 | 45 | 9 | 1 | L1 + L2 + L3 all applied |
+| exFAT | 20 min | 136 | 100 | 9 | 3 | L1 + L2 + L3 all applied |
+| ramfs | 3 min | 44 | 38 | 0 | 0 | L1 + L2 applied, L3 integrity skipped (no post-state) |
+
+The exFAT findings include three L3 `preserved` cases -- a path the guest
+listed before the program is gone from the remount of a volume the program
+never wrote -- one of which (`8c883f87f4f4`) reproduces across seeds, and one
+`content` case where a file the program never wrote changed bytes.
+
+The ext2 number is the one to read carefully. A run before the two harness
+fixes below reported 27 distinct findings, most of them manufactured: a path
+position drawing a literal address (`mkdirat(0x400000)` succeeded because
+sysexec's mmap landed there) and a scalar position pointing at a string
+variable (`fchownat(uid=<a path string>)` wrote those ASCII bytes into the
+inode's uid). After both fixes the same campaign reports 9.
+
+Of the 9 that remain, not all survived checking:
+
+* `metadata /d1/a_ro: mode r--r--r-- -> ---------` **did not reproduce.**
+  The console it came from parses to `r--r--r--` on both sides, so the
+  drift was never there; the `---------` belongs to `/d1/a_none` and
+  `/ro/none`, whose mode is 0000 by construction. Treat this signature as
+  unverified until a rerun produces a console that shows it.
+* `metadata /many/n1/m13: uid 1000 -> 3` is the same class of suspicion:
+  a scalar equality the listing does not show. Unverified.
+* The `preserved` and `content` signatures are the ones with evidence: both
+  come from comparing the kernel's own two listings and bytes it wrote
+  itself. `preserved:8c883f87f4f4` is **confirmed directly**: in
+  `exfat-long2/out/seed11.console` and `exfat-m6/out/seed11.console` — two
+  independent campaigns — `parse_ls` finds `/D3/S2` in the pre-program
+  listing and not in the post-program one, and the program names no path
+  under `/D3`. A file the guest listed before it ran is gone after it ran,
+  on a volume the program never wrote. That is a readdir defect in the
+  exFAT driver, and it is the first finding this harness produced on its
+  own rather than by a hand-built poke.
+
+A finding is what a rerun shows, not what one line of one log says. The
+three unverified signatures above are kept as leads, not as results.
+
 ## 2. Withdrawn
 
 | claim | why it is gone |
@@ -1143,6 +1188,19 @@ and is out of date; the corrected state is:
   `cluster_id * cluster_size`, returning bytes from the wrong disk offset;
   and a valid size larger than the allocated chain returns `EINVAL` on the
   first read past the chain.
+* `FAT-chain self-loop hangs mount`, first auto-reproduced by the engine's
+  growing image pool (2026-12-05, `-fs exfat`, 30 min, seed 11): round 30
+  derived an image whose `FAT[5]` (the root cluster) reads `0x5` instead of
+  `0xFFFFFFFF`, mount never returned, and L1 reported `hang:timeout` after
+  the 150 s QEMU deadline. The finding record carries the image
+  (`images/it30.img`, `image_id c04e9d6f287107ba`) and the replayable
+  program (`int30.prog`), so the divergence is one boot away. This was
+  measured earlier only as a hand-built poke; the path from a growing pool
+  (25 % of rounds derive one image step further from the parent's, a kept
+  entry is bound to its image and later mutations replay against the same
+  bytes) found it on its own. Same campaign: 43 derived images, dirty
+  rounds averaged +44 features against +4 clean — 87 % of the coverage
+  growth came from rounds on mutated images.
 * A separate current-kernel defect blocks ordinary `mkfs.exfat` fixtures:
   the driver computes the stream name hash from the original case even
   though the on-disk hash covers the uppercase name. Every lowercase entry
@@ -1150,6 +1208,105 @@ and is out of date; the corrected state is:
   silently truncates the listing at the first failure. The same volume with
   uppercase names and repaired hashes lists and reads normally. This is not
   one of the three historical exFAT items, and no oracle reports it.
+  Reproduced again on `f8b83bd` through the Rust engine's direct-boot
+  pipeline (`-fs exfat`, 2026-12-05): a `mkfs.exfat` seed populated by loop
+  mount with the shared tree's lowercase names reads back in full on the
+  host (`oracle.fs.exfat.image_paths` → 8 paths, Linux mounts and reads
+  `f1`), while the guest lists an empty root and `openat("/mnt/f1")`
+  answers `ENOENT`. The same tree uppercased (`D1`, `F1`) lists and opens
+  on the first boot. The engine now builds its exFAT seed, its path pool
+  and every seed program's path variables uppercase for this reason
+  (`tools/build-exfat-seed.sh`, `image::pool_from_seed_tree(true)`,
+  main.rs seed pass). It is still unjudged: the engine has no exFAT model,
+  and a round whose paths all miss sees no L3 state change to report.
+* **exFAT chown refines to a two-case refusal** (2026-12-06, measured):
+  root `chown` of a missing name is EINVAL; a non-root caller gets EPERM
+  for a name that exists and ENOENT for one that does not. The first model
+  draft answered ENOENT unconditionally for non-root callers and produced
+  a phantom on the very next campaign (`chown:2:1`, a setresuid(1000) +
+  chown of an existing file). The refusal is a permission answer, so a
+  missing name is reported as missing first -- the same order unlink
+  follows. Verified end to end on the next campaign: the scoreboard now
+  reads `l2.errno ... rounds 18 findings 1 compared 50` (the compared
+  counter is new), the only L2 finding is this chown case, and the
+  exFAT `preserved` readdir finding reproduces alongside it for the
+  fifth consecutive campaign.
+* **exFAT has an errno model now** (2026-12-05): the engine dumps the tree
+  its reader saw (`exfat::dump_tree_json`), the bridge builds the model's
+  tree from that, and `-fs exfat` runs L2 and the model-derived L3 checks.
+  Three phantom classes had to be measured out before it was usable, each
+  a place where the model assumed ext2:
+    * relative path resolution. `openat("D1/A_RW")` from /mnt answers
+      ENOENT on exFAT while `openat("/mnt/D1/A_RW")` opens the file, so the
+      corpus has to name absolute paths there (`SysMutator::path_prefix`
+      applies it to `ArgKind::Path` positions only -- an xattr name in the
+      same program is a string, not a path) and the model strips the mount
+      point again. This is a kernel defect of its own, recorded below.
+    * capabilities. `symlinkat`, `linkat` and `mknodat` of a FIFO answer
+      EINVAL, `setxattr`/`getxattr` answer EOPNOTSUPP, `chmod`/`chown`
+      return 0 with no effect. A gate before the path lookup got the order
+      wrong: the guest resolves the parent first (ENOENT) and answers
+      EINVAL/EOPNOTSUPP only for a name that would otherwise be creatable.
+      `chown` is the exception -- it refuses before the lookup.
+    * ownership. exFAT has no mode bits and no POSIX owner field, yet a
+      delete by a non-root uid is EPERM whether or not that uid "owns" the
+      file, while root succeeds. So `CAPS = OWNERS` and the unlink path
+      enforces root-only. A model that let everything through reported
+      every unlink as a divergence.
+  Plus MS_RDONLY: the mutator draws mount flags from the MS_* set, so a
+  volume mounted with `flags=1` answers EROFS for every write -- before it
+  looks the name up (`unlinkat` of a missing file is EROFS, not ENOENT).
+  The model had no read-only state at all.
+* **Relative path resolution is broken on every filesystem, not just exFAT.**
+  The init script does `cd /mnt` before the program runs, and the program
+  then mounts the volume *over* `/mnt`. The shell's cwd is a dentry for the
+  directory that was just covered, so a relative path resolves against the
+  old layer and answers ENOENT while the same file opens by absolute name.
+  Measured on ext2 (`openat("d1/a_rw") -> ENOENT`, `openat("/mnt/d1/a_rw") -> 3`)
+  and identically on exFAT. Every corpus written with relative paths --
+  which is all of them, the generator emits relative paths because the
+  model's tree is keyed that way -- was therefore reaching nothing, on
+  every filesystem, and the rounds scored as "kernel allowed" against a
+  model that predicted success. The engine now prefixes `ArgKind::Path`
+  positions with the mount point for every `-fs` (`SysMutator::path_prefix`),
+  and the model strips it again (`_strip_mount`) so the tree keys stay
+  relative. The first exFAT run with the prefix went from every seed's
+  first path call answering ENOENT to `openat r=3`.
+* **`MS_REMOUNT` on the entry mount is EINVAL.** The mutator draws mount
+  flags from the MS_* set, so `flags=32` reaches the first mount of the
+  volume, and there is nothing to remount: the guest answers EINVAL where
+  the model answered 0, and every later call in that program was judged
+  against a filesystem that was never mounted. Now EINVAL in the model.
+* **ramfs has a model too, and it needed its own corpus** (2026-12-05):
+  ramfs mounts empty, so the committed corpus -- which opens paths that
+  exist -- answered ENOENT on its first call and reached nothing. It now
+  ships four seeds (`engine/ramfs-seeds/`) that build the filesystem first
+  and then exercise it, and a root-only path pool so every call names a
+  fresh path the program creates. Measured semantics the model had to
+  learn: `rmdir` of the mount point is EBUSY (16); a second plain mount
+  succeeds (only MS_REMOUNT on the first is EINVAL); `listxattr` with a
+  negative size is E2BIG (7) before the capability gate.
+  Known model boundaries on ramfs, each measured and each *not* a kernel
+  defect: a path outside the mount (`unlinkat("/dev/vda")`) is judged
+  ENOENT by the model, whose tree only holds the mount, while the guest
+  resolves it globally and succeeds; `utimensat` with a small value buffer
+  answers EFAULT from the guest where the model checks flags first.
+* **The entry call is never duplicated or spliced.** A second `mount` of
+  the same source stacks a filesystem over the mount point, and every path
+  below it afterwards belongs to whichever layer the kernel picks --
+  measured: a program with three mounts got EXDEV from a rename between two
+  directories that both existed in the same tree. The model cannot predict
+  that split, and a program that mounts twice is not a shape worth testing.
+  After the fix, a 50-round ramfs run had zero programs with more than one
+  mount.
+* **`preserved` finding on a pristine exFAT volume**: `/D3/S2` appears in
+  the guest's pre-program listing and is gone from the post-program
+  remount, with no program naming it. Reproduced with two seeds on the
+  pristine fixture (signature `8c883f87f4f4`), so it is deterministic, not
+  a dirty-image artifact. A readdir that loses an entry between two mounts
+  of the same untouched volume is the same defect family as the name-hash
+  truncation above; it is unjudged in the sense that no model predicts
+  readdir order, and L3 `preserved` is the check that catches it.
 * `O_DIRECT` is now judged without a model: `l3.read-consistency` compares
   the executor's digests of the same (path, offset, length) read buffered
   and through O_DIRECT, and reports the exFAT physical-address divergence
@@ -1263,6 +1420,7 @@ kept corpus.
 | `pick_int`'s dictionary tops out at 4097 | no op could ever carry a size or offset past 48 KB (12 direct blocks) or 4.05 MB (single→double indirect boundary) | same |
 | `getdents64`'s template omitted its `count` argument (`oracle/syscalls.py:319`; engine table `217 getdents64 db`) | every `getdents64` call passed a garbage third register and never succeeded; census: 0 occurrences | same |
 | `oracle.check` reported the model-derived L3 integrity comparison even after L2 had desynced the two worlds (`stop_at >= 0`) | the depth campaign's first live run emitted 9 integrity findings in 10 minutes; re-judging every program against its own console showed the model desynced each time, and minimal repros of the flagged paths persisted correctly across the harness's own remount (one program's kernel listing even carried the value the finding called missing) — the mismatches were our cascade | `_integrity_finding_due` + `tests/test_l3_desync_gate.py` |
+| `run_round` resolved the round's image twice: from the snapshot pool when there was one, falling back to the pristine seed when there was not (every cold-boot run), while the oracle call judged `fixtures[fx]` | the image dimension never reached a cold-boot guest. A run staged the pristine seed every round while the oracle was told it was judging fix3 -- dirty=true for bytes the guest never saw, and for exFAT the whole `-fs` mutator measured nothing. Invisible in any single run's summary: the fixture pool was built and logged either way. Found while verifying the exFAT port by comparing the guest's `[LS0]` listing against each fixture's tree; a run of the fixed harness shows the D3 link count change a `first-cluster` poke produces | `run_round` now takes the fixture list and stages `fixtures[fx]` itself; every mutation round logs `it{i}: fix{fx}`, so a run that drew dirty fixtures but staged the seed shows up as zero `fix1..4` lines |
 
 `ci/kernel_syscalls.json` is the kernel's own dispatch table
 (`syscall/arch/x86.rs`), committed so the case checks run in CI without a

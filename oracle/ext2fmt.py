@@ -20,6 +20,9 @@ SB_INODES_PER_GROUP = 0x28
 SB_MAGIC = 0x38
 SB_REV_LEVEL = 0x4C
 SB_INODE_SIZE = 0x58
+SB_ERRORS = 0x3C
+SB_CREATOR_OS = 0x48
+SB_FEATURE_RO_COMPAT = 0x64
 SB_FEATURE_INCOMPAT = 0x60
 # s_desc_size lives at 0xF0, not 0xFC -- 0xFC is s_default_mount_opts' high
 # half. Reading the wrong word made every image report a nonsensical size.

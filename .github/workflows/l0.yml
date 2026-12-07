@@ -83,6 +83,17 @@ jobs:
                 % (len(p['operators']), ','.join(p['domains'])))
           "
 
+  engine-tests:
+    name: Rust engine unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: engine unit tests
+        run: cargo test --manifest-path engine/Cargo.toml
+
   kb-drift:
     name: knowledge base vs the kernel tree
     runs-on: [self-hosted, fuzzing]

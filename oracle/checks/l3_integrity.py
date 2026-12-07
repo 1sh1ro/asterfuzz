@@ -214,7 +214,14 @@ class IntegrityOracle(Oracle):
         # tree comparison then reports names the kernel had created as
         # missing. Measured: 7 unique integrity cases, every one carrying
         # "can't unmount /mnt: No space left on device" on the console.
+        # A filesystem whose init takes no post-state snapshot (ramfs: a
+        # remount would be a new, empty filesystem, so the snapshot would
+        # only lie) has no `real_ls`, and `tree_mismatches` then reports
+        # every node as missing. There is nothing to compare, so the check
+        # does not apply -- the round is still judged by L1, L2 and the
+        # pre-state-only L3 checks.
         return (r.model is not None and r.strict_image
+                and getattr(r, "real_ls", None)
                 and not getattr(r, "umount_failed", False))
 
     def check(self, r):

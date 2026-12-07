@@ -10,10 +10,12 @@ Rust 引擎的构建和参数见[引擎说明](../engine/README.zh-CN.md)。
 定时窗口只有一个截止时间，所以两个入口都接受 `-t <秒>`：
 
 ```bash
-# Rust engine
-asterafl -t 3600 -seed 1 -workdir "$WD"
+# Rust engine（-kernel 和 -initrd 必填，产物来自 tools/build-kernel.sh 和 tools/build-initramfs.sh）
+asterafl -t 3600 -seed 1 -workdir "$WD" \
+    -kernel "$AF/engine/target/asterinas.elf" \
+    -initrd "$AF/engine/target/initramfs.cpio.gz"
 
-# Python driver
+# Python driver（仍从 ISO 启动，不受引擎改动影响）
 python3 -m runner.main run -t 3600 --seed 1
 ```
 
@@ -21,8 +23,9 @@ python3 -m runner.main run -t 3600 --seed 1
 engine 的 `-t 5` 实测跑了 217 秒然后报 `wall_s=0.0`——因为时钟是在 seed pass 之后才起的。
 现在 `t0` 在进程启动时就起，`wall_s` 与 `-t` 是同一个量纲，可以直接比较。
 
-`-n` 仍然可用：它是确定性的轮数预算，仓库里所有等轮数对比（A/B 覆盖率曲线、冻结语料重放）都依赖它。
-它的墙钟上界是 `N * 150s`（每轮最多一个挂死超时），不是 `N`。
+引擎没有轮数预算。不写 `-t` 时运行没有结束条件，按 Ctrl+C 停止：引擎会停掉当前 guest、
+打印汇总后以 0 退出，连按两次则立即结束。多 worker 时调度器会把停止转给每个 worker。
+需要固定工作量做等量对比时（A/B 覆盖率曲线、冻结语料重放），固定 `-seed` 和 `-t`，并在同一台机器上比较。
 
 ### 预算到点时留下可读的结果
 
@@ -65,8 +68,8 @@ QEMU 启动失败时 stderr 第一行往往是加速器的 feature warning（`ho
 
 ## 工作目录
 
-独立运行可共享只读 ISO、种子镜像和 OVMF。为每次运行指定独立的 `-workdir`，结果写入其中的 `out/`。单 worker 的运行磁盘位于工作目录；多 worker 时，第 N 个 worker 的运行文件、结果和原始覆盖率 profile 分别位于 `wN/`、`out/wN/` 和 `mc/wN/`。
-[Rust 配置](../engine/README.zh-CN.md#运行) · [Python 配置](../oracle/config.py)
+独立运行可共享只读的内核 ELF、initramfs 和种子镜像。为每次运行指定独立的 `-workdir`，结果写入其中的 `out/`。单 worker 的运行磁盘位于工作目录；多 worker 时，第 N 个 worker 的运行文件、结果和原始覆盖率 profile 分别位于 `wN/`、`out/wN/` 和 `mc/wN/`。
+[Rust 配置](../engine/README.zh-CN.md#参数) · [Python 配置](../oracle/config.py)
 
 ## 运行日志
 

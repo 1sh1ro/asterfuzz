@@ -265,6 +265,10 @@ class _IoOps:
         e, node, _ = self._lookup(path)
         if e:
             return e
+        # A read-only mount answers EROFS, after the name resolved.
+        e = self._write_errno()
+        if e:
+            return e
         if node["type"] == "dir":
             return E_ISDIR
         if not self.can(node, "w"):

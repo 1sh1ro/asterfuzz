@@ -91,10 +91,18 @@ def run_registry(round_, registry=None, trace=None):
         ok = bool(orc.applies(round_))
         found = list(orc.check(round_)) if ok else []
         if trace is not None:
-            trace.append({"name": orc.name, "layer": orc.layer,
-                          "kind": orc.kind, "gate": orc.gate,
-                          "active": orc.active,
-                          "applied": ok, "findings": len(found)})
+            row = {"name": orc.name, "layer": orc.layer,
+                   "kind": orc.kind, "gate": orc.gate,
+                   "active": orc.active,
+                   "applied": ok, "findings": len(found)}
+            # `compared` is how many steps an oracle that walks the trace by
+            # index actually lined up. `applied` says the gate held; an L2
+            # with an empty reference trace passes the gate and compares
+            # nothing, and the two facts read the same without this.
+            compared = orc.compared(round_) if ok and hasattr(orc, "compared") else None
+            if compared is not None:
+                row["compared"] = compared
+            trace.append(row)
         out.extend(found)
     return out
 
