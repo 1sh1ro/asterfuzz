@@ -102,6 +102,8 @@ pub struct Oracle {
     /// counted. A campaign whose entire budget went to the seed pass
     /// reported no oracle status at all.
     pub status_tally: std::collections::BTreeMap<String, OracleTally>,
+    /// Whether `python3` has already been verified as 3.10+ for this instance.
+    python_checked: bool,
 }
 
 /// The run-long tally for one oracle.
@@ -421,6 +423,7 @@ impl Oracle {
             fs_tree: None,
             last_status: Vec::new(),
             status_tally: std::collections::BTreeMap::new(),
+            python_checked: false,
         }
     }
 
@@ -448,6 +451,45 @@ impl Oracle {
 
     pub fn set_lkl_trace(&mut self, p: Option<std::path::PathBuf>) {
         self.lkl_trace = p;
+    }
+
+    /// Verify that `python` is Python 3.10 or newer once per `Oracle` instance.
+    ///
+    /// The oracle uses `X | None` annotations and builtin generics, so a 3.9
+    /// interpreter fails on import with a misleading `TypeError`. Caching the
+    /// result avoids spawning an extra Python interpreter on every round.
+    fn ensure_python(&mut self, python: &str) -> Result<(), String> {
+        if self.python_checked {
+            return Ok(());
+        }
+        let mut version_check = Command::new(python);
+        version_check
+            .arg("-c")
+            .arg("import sys; print('%d.%d' % sys.version_info[:2])")
+            .stdin(Stdio::null());
+        let ver = crate::stop::wait_output(&mut version_check, crate::stop::HELPER_TIMEOUT);
+        match ver {
+            Ok(v) if v.status.success() => {
+                let text = String::from_utf8_lossy(&v.stdout);
+                let mut parts = text.trim().split('.');
+                let major: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                if major < 3 || (major == 3 && minor < 10) {
+                    return Err(format!(
+                        "{python} is {}.{}, but the oracle needs 3.10 or newer \
+                         (it uses X | None annotations). Select a newer python3 on PATH.",
+                        major, minor
+                    ));
+                }
+                self.python_checked = true;
+                Ok(())
+            }
+            Ok(v) => Err(format!(
+                "{python} --version failed: {}",
+                String::from_utf8_lossy(&v.stderr).lines().next().unwrap_or("")
+            )),
+            Err(e) => Err(format!("spawn {python}: {e}")),
+        }
     }
 
     /// Run the bridge over one program + console.
@@ -480,45 +522,8 @@ impl Oracle {
         let _ = cf.write_all(console.as_bytes());
         drop(cf);
 
-        // The bridge is Python 3.10 or newer: the oracle uses `X | None`
-        // annotations and builtin generics, and a 3.9 interpreter dies on
-        // import with a TypeError that looks nothing like a version
-        // problem. `python3` on a box is whatever happens to be first on
-        // PATH, so the version is checked once and reported plainly.
-        //
-        // Without this, the bridge's non-zero exit was reported as "oracle
-        // failed rc=1", and a run that failed only *sometimes* -- when the
-        // host's default python3 was the wrong one -- silently lost those
-        // rounds' findings.
         let python = "python3";
-        let mut version_check = Command::new(python);
-        version_check
-            .arg("-c")
-            .arg("import sys; print('%d.%d' % sys.version_info[:2])")
-            .stdin(Stdio::null());
-        let ver = crate::stop::wait_output(&mut version_check, crate::stop::HELPER_TIMEOUT);
-        match ver {
-            Ok(v) if v.status.success() => {
-                let text = String::from_utf8_lossy(&v.stdout);
-                let mut parts = text.trim().split('.');
-                let major: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                if major < 3 || (major == 3 && minor < 10) {
-                    return Err(format!(
-                        "{python} is {}.{}, but the oracle needs 3.10 or newer \
-                         (it uses X | None annotations). Select a newer python3 on PATH.",
-                        major, minor
-                    ));
-                }
-            }
-            Ok(v) => {
-                return Err(format!(
-                    "{python} --version failed: {}",
-                    String::from_utf8_lossy(&v.stderr).lines().next().unwrap_or("")
-                ));
-            }
-            Err(e) => return Err(format!("spawn {python}: {e}")),
-        }
+        self.ensure_python(python)?;
 
         let mut bridge = Command::new(python);
         bridge
@@ -1072,5 +1077,38 @@ mod tests {
             dedup: dedup.to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn ensure_python_checks_version_once_and_rejects_old_versions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("afpyver-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let count_file = dir.join("count");
+        let fake_ok = dir.join("fake_py_ok.sh");
+        std::fs::write(
+            &fake_ok,
+            format!("#!/bin/sh\necho x >> {}\necho 3.11\n", count_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_old = dir.join("fake_py_old.sh");
+        std::fs::write(&fake_old, "#!/bin/sh\necho 3.9\n").unwrap();
+        std::fs::set_permissions(&fake_old, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut oracle = Oracle::new("engine/oracle_bridge.py", &dir.to_string_lossy());
+        let err = oracle
+            .ensure_python(&fake_old.to_string_lossy())
+            .unwrap_err();
+        assert!(err.contains("3.10"), "unexpected error: {err}");
+        assert!(!oracle.python_checked);
+
+        oracle.ensure_python(&fake_ok.to_string_lossy()).unwrap();
+        oracle.ensure_python(&fake_ok.to_string_lossy()).unwrap();
+        let calls = std::fs::read_to_string(&count_file).unwrap();
+        assert_eq!(calls.lines().count(), 1, "version check should only spawn once");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -46,3 +46,49 @@ def test_the_envelope_carries_the_oracle_gate_status():
     out = bridge.envelope([], status)
     assert out["version"] == 1
     assert out["oracles"] == status
+
+
+def test_unreadable_named_image_does_not_fall_back_to_seed(tmp_path, monkeypatch, capsys):
+    """When an explicit image path cannot be read, do not substitute SEED_IMAGE."""
+    bridge = _bridge()
+    prog_path = tmp_path / "p.prog"
+    con_path = tmp_path / "c.console"
+    fake_seed = tmp_path / "seed.img"
+    fake_seed.write_bytes(b"not-a-real-image")
+
+    prog = bridge.P.Program()
+    prog_path.write_bytes(bridge.P.serialize(prog))
+    con_path.write_text("[X1] MOUNT_OK\n[FDONE]\n")
+
+    monkeypatch.setattr(bridge.config, "SEED_IMAGE", fake_seed)
+    tree_calls = []
+    monkeypatch.setattr(
+        bridge.M,
+        "tree_from_image",
+        lambda raw: tree_calls.append(raw) or bridge.M.Tree(),
+    )
+    seen = {}
+
+    def fake_check(console, p, replay, **kwargs):
+        seen["replay"] = replay
+        seen["strict_image"] = kwargs.get("strict_image")
+        seen["base_image"] = kwargs.get("base_image")
+        return {"findings": [], "oracles": []}
+
+    monkeypatch.setattr(bridge.OR, "check", fake_check)
+
+    rc = bridge.main([
+        "oracle_bridge.py",
+        str(prog_path),
+        str(con_path),
+        "0",
+        "1.0",
+        str(tmp_path / "missing.img"),
+        "0",
+    ])
+    assert rc == 0
+    assert tree_calls == [], "unreadable named image must not fall back to SEED_IMAGE"
+    assert seen["replay"] is None
+    assert seen["strict_image"] is False
+    assert seen["base_image"] is None
+    assert "unreadable image" in capsys.readouterr().err
