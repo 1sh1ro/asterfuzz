@@ -134,3 +134,61 @@ def test_a_hang_without_a_measured_duration_still_reports():
     assert len(f) == 1
     assert f[0]["dedup"] == "hang:timeout"
     assert "150s" in f[0]["detail"]
+
+
+def test_hang_dedup_distinguishes_boot_syscalls_and_post_phases():
+    """Distinct hang sites (boot, specific syscalls like mount vs openat, post
+    remount/sync) must not collapse into one `hang:timeout` key."""
+    from types import SimpleNamespace
+    from oracle.checks.l1_crash import HangOracle
+
+    def _check(console, ops=()):
+        r = SimpleNamespace(
+            console=console,
+            ops=ops,
+            hung=True,
+            dur=10.0,
+            timeout_s=10,
+        )
+        return HangOracle().check(r)[0]
+
+    boot = _check("Booting Asterinas...\n")
+    assert boot["dedup"] == "hang:boot"
+
+    ops = [SimpleNamespace(name="mount"), SimpleNamespace(name="openat")]
+    in_mount = _check("[X0] up\n[SXBOOT]\n[SXBEGIN] n=2\n", ops=ops)
+    assert in_mount["dedup"] == "hang:op:mount"
+    assert "in op0 (mount)" in in_mount["detail"]
+
+    in_openat = _check("[SXBEGIN] n=2\n[SX 0] mount r=0 e=0\n", ops=ops)
+    assert in_openat["dedup"] == "hang:op:openat"
+    assert "in op1 (openat)" in in_openat["detail"]
+
+    in_post = _check("[SXBEGIN] n=1\n[SX 0] mount r=0 e=0\n[SXEND]\n", ops=ops)
+    assert in_post["dedup"] == "hang:post"
+
+    in_scan = _check("[SXEND]\n[LS_START]\n/mnt:\n", ops=ops)
+    assert in_scan["dedup"] == "hang:post-scan"
+
+    in_shutdown = _check("[SXEND]\n[FDONE]\n", ops=ops)
+    assert in_shutdown["dedup"] == "hang:shutdown"
+
+    keys = {
+        boot["dedup"], in_mount["dedup"], in_openat["dedup"],
+        in_post["dedup"], in_scan["dedup"], in_shutdown["dedup"],
+    }
+    assert len(keys) == 6
+
+
+def test_hang_dedup_falls_back_to_after_op_when_ops_unavailable():
+    from types import SimpleNamespace
+    from oracle.checks.l1_crash import HangOracle
+
+    r = SimpleNamespace(
+        console="[SXBEGIN] n=3\n[SX 0] mount r=0 e=0\n",
+        hung=True,
+        dur=10.0,
+        timeout_s=10,
+    )
+    f = HangOracle().check(r)[0]
+    assert f["dedup"] == "hang:after:mount"

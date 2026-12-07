@@ -127,3 +127,44 @@ def test_program_hash_distinguishes_argument_values():
     p2.syscalls = [Syscall(257, "openat", [Arg(value=1), Arg(value=3)])]
     assert Corpus._hash(p1) != Corpus._hash(p2)
     assert Corpus._hash(p1) == Corpus._hash(p1.clone())
+
+
+def test_two_unwrapped_asterinas_errors_with_different_errnos_get_two_signatures():
+    """Asterinas wraps errno in `Error { errno: XXX, location: ... }`. Two
+    different errnos unwrapped at the same site must not collapse."""
+    p_estale = (
+        "ERROR: Uncaught panic:\n"
+        "\tcalled `Result::unwrap()` on an `Err` value: Error { errno: ESTALE, location: Location { file: \"inode/mod.rs\", line: 295 } }\n"
+        "\tat /root/asterinas/kernel/core/src/fs/fs_impls/ext2/impl_for_vfs/fs.rs:36\n"
+    )
+    p_eio = (
+        "ERROR: Uncaught panic:\n"
+        "\tcalled `Result::unwrap()` on an `Err` value: Error { errno: EIO, location: Location { file: \"inode/mod.rs\", line: 321 } }\n"
+        "\tat /root/asterinas/kernel/core/src/fs/fs_impls/ext2/impl_for_vfs/fs.rs:36\n"
+    )
+    k1, _ = panic_signature(p_estale, "Uncaught panic")
+    k2, _ = panic_signature(p_eio, "Uncaught panic")
+    assert k1 == "crash:kernel/core/src/fs/fs_impls/ext2/impl_for_vfs/fs.rs:unwrap-none:Error:ESTALE"
+    assert k2 == "crash:kernel/core/src/fs/fs_impls/ext2/impl_for_vfs/fs.rs:unwrap-none:Error:EIO"
+    assert k1 != k2
+
+
+def test_two_assertions_in_the_same_file_get_two_signatures_and_stay_line_independent():
+    """Two distinct `assert!`/`debug_assert!` expressions in the same file
+    (e.g. inc_link_count vs dec_link_count) must stay distinguishable while
+    remaining stable if line numbers shift."""
+    p_inc = (
+        "ERROR: Uncaught panic:\n"
+        "\tassertion failed: self.desc.link_count <= u16::MAX - delta\n"
+        "\tat /root/asterinas/kernel/core/src/fs/fs_impls/ext2/inode/mod.rs:576\n"
+    )
+    p_dec = (
+        "ERROR: Uncaught panic:\n"
+        "\tassertion failed: self.desc.link_count >= delta\n"
+        "\tat /root/asterinas/kernel/core/src/fs/fs_impls/ext2/inode/mod.rs:581\n"
+    )
+    k_inc, _ = panic_signature(p_inc, "Uncaught panic")
+    k_dec, _ = panic_signature(p_dec, "Uncaught panic")
+    assert k_inc != k_dec
+    assert k_inc == panic_signature(p_inc.replace(":576", ":612"), "Uncaught panic")[0]
+    assert k_dec == panic_signature(p_dec.replace(":581", ":620"), "Uncaught panic")[0]

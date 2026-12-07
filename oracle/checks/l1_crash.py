@@ -62,6 +62,11 @@ PANIC_KINDS = (
 _UNWRAP_ERROR = re.compile(
     r"(?:unwrap|expect)\(\)[^\n]*?value:\s*(?P<err>[A-Z][A-Za-z0-9]*)"
 )
+_UNWRAP_ERRNO = re.compile(r"errno:\s*(?P<errno>[A-Z][A-Z0-9_]*)")
+_ASSERT_HEAD = re.compile(
+    r"^(?P<prefix>assertion(?:\s+`[^`]+`)?\s+failed)(?::\s*(?P<expr>.+))?$"
+)
+_SX_LINE = re.compile(r"\[SX\s+(\d+)\]\s+(\S+)")
 
 
 def panic_kind(message: str) -> str:
@@ -80,7 +85,11 @@ def panic_kind(message: str) -> str:
     if kind in ("unwrap-none", "expect-none"):
         err = _UNWRAP_ERROR.search(message)
         if err:
-            kind = "%s:%s" % (kind, err.group("err"))
+            errno = _UNWRAP_ERRNO.search(message, err.end())
+            if errno:
+                kind = "%s:%s:%s" % (kind, err.group("err"), errno.group("errno"))
+            else:
+                kind = "%s:%s" % (kind, err.group("err"))
     return kind
 
 # The allocator emits this diagnostic immediately before aborting. It is the
@@ -208,7 +217,17 @@ def _panic_signature(report: PanicReport, prefix: str = "crash:",
         # headline is the only thing left to tell two such panics apart.
         # It carries no line number, so it stays stable when the code moves.
         if kind == "other":
-            kind = headline.partition(":")[0].strip() or kind
+            am = _ASSERT_HEAD.match(headline.strip())
+            if am:
+                expr = " ".join((am.group("expr") or "").split())[:80]
+                if expr:
+                    if "`" in am.group("prefix"):
+                        expr = re.sub(r"\b(?:0x[0-9a-fA-F]+|\d+)\b", "N", expr)
+                    kind = f"{am.group('prefix')}: {expr}"
+                else:
+                    kind = am.group("prefix")
+            else:
+                kind = headline.partition(":")[0].strip() or kind
         parts.append(kind)
     identity = ":".join(part for part in parts if part)
     key = prefix + (identity or report.marker)
@@ -262,6 +281,43 @@ class CrashOracle(Oracle):
         return []
 
 
+def _hang_site(r) -> tuple[str, str]:
+    """Classify where a hung guest stalled so distinct hangs do not collapse.
+
+    Returns `(dedup_key, detail_suffix)`. When no console output is available
+    (e.g. a minimal mock round or an immediate QEMU kill before serial output),
+    falls back to `hang:timeout`.
+    """
+    console = _ANSI_COLOR.sub("", getattr(r, "console", "") or "")
+    if not console.strip():
+        return "hang:timeout", ""
+    if "[FDONE]" in console:
+        return "hang:shutdown", " during shutdown after [FDONE]"
+    if "[SXEND]" in console:
+        if (("[LS_START]" in console and "[LS_END]" not in console)
+                or ("[CT_START]" in console and "[CT_END]" not in console)):
+            return "hang:post-scan", " during post-remount scan"
+        return "hang:post", " after [SXEND]"
+    sx_matches = list(_SX_LINE.finditer(console))
+    if "[SXBEGIN]" in console or sx_matches:
+        last_idx = int(sx_matches[-1].group(1)) if sx_matches else -1
+        last_name = sx_matches[-1].group(2) if sx_matches else None
+        ops = getattr(r, "ops", None) or ()
+        next_idx = last_idx + 1
+        if 0 <= next_idx < len(ops):
+            op_name = getattr(ops[next_idx], "name", None)
+            if op_name:
+                return f"hang:op:{op_name}", f" in op{next_idx} ({op_name})"
+        if last_name:
+            return f"hang:after:{last_name}", f" after op{last_idx} ({last_name})"
+        return "hang:op:unknown", " during syscall execution"
+    if "[LS0_START]" in console and "[LS0_END]" not in console:
+        return "hang:pre-scan", " during pre-program scan"
+    if "[X0]" in console or "[SXBOOT]" in console:
+        return "hang:pre-run", " before [SXBEGIN]"
+    return "hang:boot", " during guest boot"
+
+
 class HangOracle(Oracle):
     """The guest did not finish: `timeout` killed QEMU, or the wall clock
     overran the ceiling when the exit code was lost.
@@ -291,18 +347,20 @@ class HangOracle(Oracle):
             # the whole verdict down -- a crash in the checker, not in the
             # kernel under test.
             took = f" after {r.dur:.1f}s" if r.dur is not None else ""
+            dedup, where = _hang_site(r)
             return [{
-                "kind": "hang", "layer": "L1", "dedup": "hang:timeout",
+                "kind": "hang", "layer": "L1", "dedup": dedup,
                 "detail": (f"guest did not finish before the "
-                           f"{ceiling}s QEMU timeout{took}; boot was cut "
+                           f"{ceiling}s QEMU timeout{took}{where}; boot was cut "
                            f"mid-op-list, so the L2 tail and the L3 remount "
                            f"dump are discarded for this round")}]
         if (r.dur is not None and r.timeout_s
                 and r.dur >= r.timeout_s + config.BOOT_TIMEOUT_GRACE_S):
+            dedup, where = _hang_site(r)
             return [{
-                "kind": "hang", "layer": "L1", "dedup": "hang:timeout",
+                "kind": "hang", "layer": "L1", "dedup": dedup,
                 "detail": (f"guest ran {r.dur:.1f}s, past the "
                            f"{r.timeout_s + config.BOOT_TIMEOUT_GRACE_S}s "
-                           f"ceiling; L2 tail and L3 result discarded for this "
-                           f"round")}]
+                           f"ceiling{where}; L2 tail and L3 result discarded "
+                           f"for this round")}]
         return []

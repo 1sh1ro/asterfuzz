@@ -363,7 +363,7 @@ fn main() {
         );
     }
 
-    let mut rng = StdRng::seed_from_u64(seed);
+    let mut rng = StdRng::seed_from_u64(worker_rng_seed(seed, worker_id));
     // The path pool, built from the same frozen seed the fixtures derive from.
     //
     // Hydra's `istat` step, done once at startup. It is deliberately built from
@@ -761,6 +761,12 @@ fn run_round(
     if let Some(sf) = shared_features.as_mut() {
         sf.seed(&seen_features);
     }
+    let mut shared_crashes: Option<shared::SharedCrashes> = if !shared_dir.is_empty() {
+        Some(shared::SharedCrashes::open(std::path::Path::new(&shared_dir)))
+    } else {
+        None
+    };
+    let mut saved_l1: HashSet<String> = HashSet::new();
     let mut shared_published: u64 = 0;
     let mut shared_taken: u64 = 0;
     // The publication policy: what is worth handing to the other workers.
@@ -906,7 +912,7 @@ fn run_round(
         // off: the errno matrix -- the layer that carries this run --
         // needs a model and a strict image, so the seed pass could not
         // report a single errno divergence.
-        match oracle.check(
+        let mut fs = match oracle.check(
             &s,
             &r.console,
             &tag,
@@ -917,8 +923,7 @@ fn run_round(
         ) {
             Ok(fs) => {
                 oracle_failures = 0;
-                record_findings(&mut dedup, &mut all_findings, &mut known_findings,
-                                &baseline, &out_dir, &fs, &s, &tag);
+                fs
             }
             Err(e) => {
                 oracle_failures += 1;
@@ -931,16 +936,50 @@ fn run_round(
                     );
                     std::process::exit(2);
                 }
+                Vec::new()
             }
-        }
-        pending_seed = Some((si, s.prog.syscalls.len(), s.clone()));
-        pool.push(s);
-        // Hand this seed's coverage blob to the background parser. It is
-        // parsed while the next seed's guest runs.
-        if coverage {
-            if let Some(blob) = &r.minicov_blob {
-                cov_parser.start(&profdata_bin, &profdata_ld, blob, cov_filter.as_deref());
+        };
+        synthesize_guest_death_finding(
+            &mut fs,
+            r.dead,
+            &fixtures[seed_fixture],
+            seed_fixture != 0,
+            &tag,
+        );
+        record_findings(
+            &mut dedup,
+            &mut all_findings,
+            &mut known_findings,
+            &baseline,
+            &out_dir,
+            &fs,
+            &s,
+            &tag,
+        );
+        save_l1_reproducers(
+            std::path::Path::new(&out_dir),
+            &tag,
+            &fs,
+            &fixtures[seed_fixture],
+            &s,
+            &r.console,
+            &mut saved_l1,
+            shared_crashes.as_mut(),
+        );
+        let seed_crashed = is_crash_round(r.dead, &fs);
+        if !seed_crashed {
+            pending_seed = Some((si, s.prog.syscalls.len(), s.clone()));
+            pool.push(s);
+            // Hand this seed's coverage blob to the background parser. It is
+            // parsed while the next seed's guest runs.
+            if coverage {
+                if let Some(blob) = &r.minicov_blob {
+                    cov_parser.start(&profdata_bin, &profdata_ld, blob, cov_filter.as_deref());
+                }
             }
+        } else if pool.is_empty() {
+            // Keep at least one seed so the mutation loop always has a parent.
+            pool.push(s);
         }
     }
     // The last seed's coverage was handed to the parser but no seed
@@ -1249,7 +1288,7 @@ fn run_round(
         // It also runs *before* the keep decision now, not after it: the
         // verdict it returns is half of what "interesting" means below, so
         // the order is load-bearing rather than cosmetic.
-        let fs = match oracle.check(
+        let mut fs = match oracle.check(
             &inp,
             &r.console,
             &tag,
@@ -1274,8 +1313,20 @@ fn run_round(
                 Vec::new()
             }
         };
+        synthesize_guest_death_finding(&mut fs, r.dead, &fixtures[fx], fx != 0, &tag);
         let novel = record_findings(&mut dedup, &mut all_findings, &mut known_findings,
                                    &baseline, &out_dir, &fs, &inp, &tag);
+        save_l1_reproducers(
+            std::path::Path::new(&out_dir),
+            &tag,
+            &fs,
+            &fixtures[fx],
+            &inp,
+            &r.console,
+            &mut saved_l1,
+            shared_crashes.as_mut(),
+        );
+        let crashed = is_crash_round(r.dead, &fs);
 
         // The keep rule is applied one round later, when this round's
         // coverage has been parsed. What is decided here is only the
@@ -1298,12 +1349,13 @@ fn run_round(
             input: inp.clone(),
             novel,
             parent_from_shared,
+            crashed,
         });
 
         // Hand this round's coverage blob to the background parser. It is
         // parsed while the next round's guest runs, and collected at the
-        // top of that round.
-        if coverage {
+        // top of that round. Crashed rounds do not produce usable coverage.
+        if coverage && !crashed {
             if let Some(blob) = &r.minicov_blob {
                 cov_parser.start(&profdata_bin, &profdata_ld, blob, cov_filter.as_deref());
             }
@@ -1914,6 +1966,8 @@ struct PendingRound {
     /// worth something if mutating it finds something. Without this the
     /// shared corpus's size says nothing about what came of it.
     parent_from_shared: bool,
+    /// Whether the guest died or hit an L1 crash in this round.
+    crashed: bool,
 }
 
 /// Settle one round: apply its coverage and decide whether to keep it.
@@ -2003,6 +2057,19 @@ fn settle_round(
     } else {
         (HashSet::new(), HashSet::new(), 0, HashSet::new())
     };
+    if p.crashed {
+        if p.parent_from_shared {
+            yield_stats.shared_parent_rounds += 1;
+        } else {
+            yield_stats.local_parent_rounds += 1;
+        }
+        tuner.note_round(false);
+        eprintln!(
+            "[afl] it{} parent=pool[{}] steps={} img={} crashed=true kept=false",
+            p.index, p.parent_idx, p.nsteps, p.fixture
+        );
+        return;
+    }
     if total > 0 {
         *fs_total = total;
     }
@@ -2329,8 +2396,9 @@ fn record_findings(
     // identifies the bug, so a rediscovery overwrites its own file rather
     // than another finding's.
     for f in fs {
+        let safe_dedup = sanitize_dedup_for_filename(&f.dedup);
         let path = std::path::Path::new(out_dir)
-            .join(format!("{}_{}.prog", f.dedup, input.prog.syscalls.len()));
+            .join(format!("{safe_dedup}_{}.prog", input.prog.syscalls.len()));
         if let Err(e) = input.to_file(&path) {
             eprintln!("[afl] WARNING: could not write {}: {e}", path.display());
         }
@@ -2352,6 +2420,139 @@ fn record_findings(
         }
     }
     novel
+}
+
+/// Derive an independent per-worker RNG seed while preserving exact single-worker
+/// determinism for worker 0.
+fn worker_rng_seed(base_seed: u64, worker_id: usize) -> u64 {
+    if worker_id == 0 {
+        return base_seed;
+    }
+    let mut x = base_seed ^ ((worker_id as u64).wrapping_mul(0x9e3779b97f4a7c15));
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+/// Turn a finding dedup key into a single safe filename component.
+///
+/// L1 crash keys carry source paths (`crash:kernel/core/src/...`) and assertion
+/// expressions (`<=`, spaces); writing them raw into `out_dir.join(...)` fails
+/// with `ENOENT` on missing subdirectories.
+fn sanitize_dedup_for_filename(dedup: &str) -> String {
+    let mut out = String::with_capacity(dedup.len().min(120));
+    for c in dedup.chars() {
+        if out.len() >= 120 {
+            break;
+        }
+        if c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.') {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        String::from("finding")
+    } else {
+        out
+    }
+}
+
+/// True when the round ended in a kernel crash or unexpected guest death.
+///
+/// Isolated from the mutation pool so a crashing input does not keep spawning
+/// children that hit the same panic every boot.
+fn is_crash_round(dead: bool, fs: &[oracle::Finding]) -> bool {
+    dead || fs.iter().any(|f| f.layer == "L1" && f.kind == "crash")
+}
+
+/// Ensure an unexpected guest death without a parsed panic header still lands
+/// as an L1 crash finding rather than disappearing into a counter.
+fn synthesize_guest_death_finding(
+    fs: &mut Vec<oracle::Finding>,
+    dead: bool,
+    fixture: &std::path::Path,
+    dirty: bool,
+    tag: &str,
+) {
+    if !dead {
+        return;
+    }
+    let has_l1_death = fs
+        .iter()
+        .any(|f| f.layer == "L1" && (f.kind == "crash" || f.kind == "resource"));
+    if has_l1_death {
+        return;
+    }
+    fs.push(oracle::Finding {
+        kind: "crash".to_string(),
+        layer: "L1".to_string(),
+        dedup: "crash:guest-death".to_string(),
+        detail: "guest died before emitting a parsed panic header".to_string(),
+        fixture: fixture.display().to_string(),
+        image_id: String::new(),
+        input: format!("{tag}.prog"),
+        dirty,
+    });
+}
+
+/// Save self-contained `(img, prog, console)` reproducer bundles for novel L1
+/// crash and hang findings under `<out_dir>/crashes/` and `<out_dir>/hangs/`.
+fn save_l1_reproducers(
+    out_dir: &std::path::Path,
+    tag: &str,
+    fs: &[oracle::Finding],
+    fixture: &std::path::Path,
+    input: &SysInput,
+    console: &str,
+    saved_l1: &mut HashSet<String>,
+    mut shared_crashes: Option<&mut shared::SharedCrashes>,
+) -> usize {
+    let mut saved = 0usize;
+    for f in fs {
+        if f.layer != "L1" || (f.kind != "crash" && f.kind != "hang") {
+            continue;
+        }
+        if !saved_l1.insert(f.dedup.clone()) {
+            continue;
+        }
+        if let Some(sc) = shared_crashes.as_deref_mut() {
+            if !sc.record_and_check_novel(&f.dedup) {
+                continue;
+            }
+        }
+        let subdir = if f.kind == "crash" { "crashes" } else { "hangs" };
+        let dst_dir = out_dir.join(subdir);
+        if let Err(e) = std::fs::create_dir_all(&dst_dir) {
+            eprintln!("[afl] WARNING: could not create {}: {e}", dst_dir.display());
+            continue;
+        }
+        let safe_sig: String = f
+            .dedup
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .take(64)
+            .collect();
+        let stem = format!("{tag}_{safe_sig}");
+        let img_dst = dst_dir.join(format!("{stem}.img"));
+        let prog_dst = dst_dir.join(format!("{stem}.prog"));
+        let cons_dst = dst_dir.join(format!("{stem}.console"));
+        if fixture.exists() {
+            let _ = std::fs::copy(fixture, &img_dst);
+        }
+        let _ = input.to_file(&prog_dst);
+        let _ = std::fs::write(&cons_dst, console);
+        let label = if f.kind == "crash" { "CRASH(new)" } else { "HANG(new)" };
+        eprintln!(
+            "[afl] {label} {} -> img={} prog={} console={}",
+            f.dedup,
+            img_dst.display(),
+            prog_dst.display(),
+            cons_dst.display()
+        );
+        saved += 1;
+    }
+    saved
 }
 
 /// One coverage feature: which counter of which function, in which bucket.
@@ -2631,6 +2832,134 @@ mod tests {
         let written = text.matches("chown:0:1").count();
         assert_eq!(written, 1, "the file on disk grew with rounds: {text}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_rng_seed_preserves_worker_zero_and_diverges_across_workers() {
+        assert_eq!(worker_rng_seed(42, 0), 42);
+        let s1 = worker_rng_seed(42, 1);
+        let s2 = worker_rng_seed(42, 2);
+        assert_ne!(s1, 42);
+        assert_ne!(s2, 42);
+        assert_ne!(s1, s2);
+    }
+
+    #[test]
+    fn synthesize_guest_death_adds_fallback_only_when_no_l1_crash_or_resource() {
+        let fx = std::path::Path::new("fix0.img");
+        let mut fs = Vec::new();
+        synthesize_guest_death_finding(&mut fs, true, fx, false, "int1");
+        assert_eq!(fs.len(), 1);
+        assert_eq!(fs[0].layer, "L1");
+        assert_eq!(fs[0].kind, "crash");
+        assert_eq!(fs[0].dedup, "crash:guest-death");
+
+        // Already has a parsed L1 crash: do not add a duplicate fallback.
+        synthesize_guest_death_finding(&mut fs, true, fx, false, "int1");
+        assert_eq!(fs.len(), 1);
+
+        // Resource exhaustion is an explained guest death, not an unknown crash.
+        let mut res_fs = vec![oracle::Finding {
+            kind: "resource".to_string(),
+            layer: "L1".to_string(),
+            dedup: "resource:Heap allocation error".to_string(),
+            ..Default::default()
+        }];
+        synthesize_guest_death_finding(&mut res_fs, true, fx, false, "int2");
+        assert_eq!(res_fs.len(), 1);
+    }
+
+    #[test]
+    fn save_l1_reproducers_writes_crashes_and_hangs_and_deduplicates_across_workers() {
+        let root = std::env::temp_dir().join(format!(
+            "asterfuzz-l1-repro-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let out0 = root.join("w0");
+        let out1 = root.join("w1");
+        let shared_dir = root.join("shared");
+        std::fs::create_dir_all(&out0).unwrap();
+        std::fs::create_dir_all(&out1).unwrap();
+        let fx = root.join("fix1.img");
+        std::fs::write(&fx, b"fake-ext2-bytes").unwrap();
+        let input = SysInput::new(prog::Prog::default());
+
+        let fs = vec![
+            oracle::Finding {
+                kind: "crash".to_string(),
+                layer: "L1".to_string(),
+                dedup: "crash:kernel/core/src/fs/ext2/mod.rs:assertion failed: a >= b".to_string(),
+                detail: "panic".to_string(),
+                ..Default::default()
+            },
+            oracle::Finding {
+                kind: "hang".to_string(),
+                layer: "L1".to_string(),
+                dedup: "hang:op:mount".to_string(),
+                detail: "hung in mount".to_string(),
+                ..Default::default()
+            },
+        ];
+        let mut saved0 = HashSet::new();
+        let mut saved1 = HashSet::new();
+        let mut sc0 = shared::SharedCrashes::open(&shared_dir);
+        let mut sc1 = shared::SharedCrashes::open(&shared_dir);
+
+        let n0 = save_l1_reproducers(
+            &out0, "int7", &fs, &fx, &input, "console-bytes", &mut saved0, Some(&mut sc0),
+        );
+        assert_eq!(n0, 2);
+        assert_eq!(std::fs::read_dir(out0.join("crashes")).unwrap().count(), 3);
+        assert_eq!(std::fs::read_dir(out0.join("hangs")).unwrap().count(), 3);
+
+        // Second worker hitting the exact same signatures saves nothing.
+        let n1 = save_l1_reproducers(
+            &out1, "int8", &fs, &fx, &input, "console-bytes", &mut saved1, Some(&mut sc1),
+        );
+        assert_eq!(n1, 0);
+        assert!(!out1.join("crashes").exists());
+        assert!(!out1.join("hangs").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn record_findings_writes_prog_when_dedup_contains_slashes() {
+        let dir = std::env::temp_dir().join(format!(
+            "asterfuzz-slash-dedup-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let f = oracle::Finding {
+            kind: "crash".to_string(),
+            layer: "L1".to_string(),
+            dedup: "crash:kernel/core/src/fs/ext2/inode/mod.rs:assertion failed: x >= y".to_string(),
+            detail: "panic".to_string(),
+            ..Default::default()
+        };
+        let mut dedup = oracle::Dedup::default();
+        let mut all = Vec::new();
+        let mut known = Vec::new();
+        let baseline = oracle::Baseline::default();
+        let input = SysInput::new(prog::Prog::default());
+
+        let novel = record_findings(
+            &mut dedup, &mut all, &mut known, &baseline,
+            dir.to_str().unwrap(), std::slice::from_ref(&f), &input, "int1",
+        );
+        assert_eq!(novel, 1);
+        let has_prog = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".prog"));
+        assert!(has_prog, "L1 crash with slashes in dedup must still write its .prog");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -717,6 +717,60 @@ fn read_features(path: &Path) -> HashSet<u64> {
     set
 }
 
+/// Cross-worker deduplication of L1 crash and hang signatures.
+///
+/// Each worker atomically claims a signature via `OpenOptions::create_new` in
+/// `<shared_dir>/crashes/<fnv1a64>.sig`. Only the first worker to claim a
+/// signature saves a full reproducer bundle (`.img`/`.prog`/`.console`), while
+/// subsequent hits across all workers are deduplicated with an in-memory cache.
+pub struct SharedCrashes {
+    dir: PathBuf,
+    seen: HashSet<String>,
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+impl SharedCrashes {
+    pub fn open(shared_dir: &Path) -> Self {
+        let dir = shared_dir.join("crashes");
+        let _ = std::fs::create_dir_all(&dir);
+        Self {
+            dir,
+            seen: HashSet::new(),
+        }
+    }
+
+    /// Record `sig` globally and return `true` iff this worker is the first in
+    /// the campaign to claim it.
+    pub fn record_and_check_novel(&mut self, sig: &str) -> bool {
+        if !self.seen.insert(sig.to_string()) {
+            return false;
+        }
+        let _ = std::fs::create_dir_all(&self.dir);
+        let path = self.dir.join(format!("{:016x}.sig", fnv1a64(sig.as_bytes())));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                use std::io::Write as _;
+                let _ = f.write_all(sig.as_bytes());
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(_) => true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1086,6 +1140,20 @@ mod tests {
             rare.prog.syscalls[0].nr,
             "the input that reached the rare code must be the one taken"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_crashes_deduplicates_atomically_across_workers() {
+        let dir = tmpdir("crashes");
+        let mut w0 = SharedCrashes::open(&dir);
+        let mut w1 = SharedCrashes::open(&dir);
+        assert!(w0.record_and_check_novel("crash:fs.rs:unwrap-none:Error:ESTALE"));
+        assert!(!w0.record_and_check_novel("crash:fs.rs:unwrap-none:Error:ESTALE"));
+        assert!(!w1.record_and_check_novel("crash:fs.rs:unwrap-none:Error:ESTALE"));
+        assert!(w1.record_and_check_novel("hang:op:mount"));
+        let mut w2 = SharedCrashes::open(&dir);
+        assert!(!w2.record_and_check_novel("hang:op:mount"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
